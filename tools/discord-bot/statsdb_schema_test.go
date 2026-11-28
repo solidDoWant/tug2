@@ -319,7 +319,9 @@ func TestSchemaFromMigrations(t *testing.T) {
 	defer admin.Close(ctx)
 	migrationRoles(t, ctx, admin, "statsmig", "loadoutmig")
 
-	stats, statsSchemas := botSchemaDoc(t, ctx, migrateDatabase(t, ctx, adminURL, "statsmig", "insurgency-stats", nil))
+	statsDB := migrateDatabase(t, ctx, adminURL, "statsmig", "insurgency-stats", nil)
+	stats, statsSchemas := botSchemaDoc(t, ctx, statsDB)
+	checkFindPlayers(t, ctx, adminURL, statsDB)
 	// Main still has LoadoutSaver's legacy table, which must stay unreadable.
 	loadouts, _ := botSchemaDoc(t, ctx, migrateDatabase(t, ctx, adminURL, "loadoutmig", "loadoutsaver",
 		map[string][]string{"main": {"loadout_saver.sql"}, "test": {"loadout_saver.sql"}}))
@@ -371,4 +373,42 @@ func TestSchemaFromMigrations(t *testing.T) {
 	}
 	t.Logf("stats doc is %d bytes:\n%s", len(stats), stats)
 	t.Logf("loadouts doc is %d bytes:\n%s", len(loadouts), loadouts)
+}
+
+// checkFindPlayers runs find_players' name search as the bot on both servers
+// of a migrated stats database: main reads player_stats, test (stats v2) the
+// v_* views, which include the old totals.
+func checkFindPlayers(t *testing.T, ctx context.Context, adminURL string, db migratedDB) {
+	t.Helper()
+	cfg, _ := pgx.ParseConfig(adminURL)
+	admin, err := pgx.Connect(ctx, strings.Replace(adminURL, "/"+cfg.Database+"?", "/"+db.name+"?", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close(ctx)
+	bot, err := NewPostgresStatsDB(db.urlFor("discord-bot"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bot.Close()
+	for _, schema := range []string{"public", "insurgency-test"} {
+		if err := execAll(ctx, admin, fmt.Sprintf(`INSERT INTO %s.player_stats (steam_id, name, score, kills, deaths, play_time_seconds, updated_at)
+			VALUES ('76561198000000001', 'Jane Doe', 30, 3, 2, 600, '2026-11-10 06:37:04'),
+			       ('76561198000000002', 'J4ne.D0e', 40, 4, 1, 60, '2026-11-11 06:37:04')`,
+			pgx.Identifier{schema}.Sanitize())); err != nil {
+			t.Fatalf("%s: %v", schema, err)
+		}
+		players, total, err := bot.FindPlayers(ctx, schema, "jane doe")
+		if err != nil {
+			t.Fatalf("%s: FindPlayers: %v", schema, err)
+		}
+		if total != 2 || len(players) != 2 {
+			t.Fatalf("%s: FindPlayers found %d (total %d), want 2: %+v", schema, len(players), total, players)
+		}
+		p := players[0]
+		if p.Name != "Jane Doe" || p.NameMatch != "exact" || p.Kills != 3 || p.Deaths != 2 || p.Score != 30 ||
+			p.PlayTimeSeconds != 600 || p.UpdatedAt == nil || players[1].NameMatch != "normalised" {
+			t.Errorf("%s: FindPlayers = %+v", schema, players)
+		}
+	}
 }
