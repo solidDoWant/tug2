@@ -7,9 +7,10 @@ engine loaded (gg2_stats2.sp, "Theater capture"). Both:
   - merge #base as the engine does (tools/theater-build's Loader),
   - resolve "import" within a section the way tools/theater-build and the bot's loadouts do: the
     definition merged over the one it imports, recursively, derived side winning (build.merge),
-  - leave out IsBase definitions, and take a conditional block's definitions ("?nightmap" { ... }) as
-    the section's own, with the condition as a fourth element. The game adds them only on maps where
-    the condition holds; the plugin keeps the ones gg2_theater_items says it added, this keeps all,
+  - leave out IsBase definitions, and take a conditional block ("?nightmap" { ... }) and the
+    definitions in it as the section's own, with the condition as a fourth element. The game registers
+    the block itself as an item named "?nightmap", and its contents only where the condition holds;
+    the plugin keeps the ones gg2_theater_items says the game registered, this keeps all,
   - keep each definition's leaves and only the blocks stats_theater_rows reads, one level deep,
   - number definitions 1.. in file order, which is the engine's id (the plugin takes the id from
     gg2_theater_items instead, after checking the names match).
@@ -46,6 +47,9 @@ def definitions(section):
         if d.children is None:
             continue
         if d.name.startswith("?"):
+            # The game registers the block itself as an item of that name, and its contents when
+            # the condition holds.
+            out.append((d, d.name))
             out.extend((c, d.name) for c in d.children if c.children is not None)
         else:
             out.append((d, None))
