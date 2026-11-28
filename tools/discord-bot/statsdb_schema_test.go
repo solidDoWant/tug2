@@ -407,7 +407,7 @@ func checkFindPlayers(t *testing.T, ctx context.Context, adminURL string, db mig
 		}
 		p := players[0]
 		if p.Name != "Jane Doe" || p.NameMatch != "exact" || p.Kills != 3 || p.Deaths != 2 || p.Score != 30 ||
-			p.PlayTimeSeconds != 600 || p.UpdatedAt == nil || players[1].NameMatch != "normalised" {
+			p.PlaySeconds != 600 || p.LastSeen == nil || players[1].NameMatch != "normalised" {
 			t.Errorf("%s: FindPlayers = %+v", schema, players)
 		}
 	}

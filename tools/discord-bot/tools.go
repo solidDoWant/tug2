@@ -266,7 +266,7 @@ func (ts *Toolset) addStatsTools(serverProp map[string]any, defaultServer string
 	ts.add("find_players",
 		"Search players by name. A player's in-game name is their Steam profile name (the most recent one is kept), so search Steam names here. "+
 			"Use this to turn a name into a steam_id before calling get_player, query_stats or any other tool that takes a player. "+
-			"Returns up to 10 matches per name searched, best first, with headline stats (kills, deaths, score, play_time_seconds, updated_at = last seen, UTC). "+
+			"Returns up to 10 matches per name searched, best first, with headline stats (kills, deaths, score, play_seconds, last_seen, UTC). "+
 			matching+
 			"Each player's name_match says how they matched: exact, substring, normalised or loose (best to worst). "+
 			"The result's confidence and advice say what to do: with exact or clear, use that player; with ambiguous or low, don't pick one: "+
