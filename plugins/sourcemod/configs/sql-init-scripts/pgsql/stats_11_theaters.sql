@@ -81,12 +81,12 @@ CREATE TABLE IF NOT EXISTS theater_weapons (
     weapon_type        weapon_kind,
     cost               SMALLINT,
     weight             SMALLINT,
-    team_access        team[],
+    security_access    BOOLEAN,
+    insurgents_access  BOOLEAN,
     class_restricted   BOOLEAN,
     max_subslot        SMALLINT,
     rounds_per_minute  SMALLINT,
     single_use         BOOLEAN,
-    abilities          TEXT[],
     ammo_type          TEXT,
     clip_max_rounds    SMALLINT,
     explosive_name     TEXT,
@@ -103,10 +103,10 @@ CREATE TABLE IF NOT EXISTS theater_upgrades (
     upgrade_slot       upgrade_slot,
     cost               SMALLINT,
     weight             SMALLINT,
-    team_access        team[],
+    security_access    BOOLEAN,
+    insurgents_access  BOOLEAN,
     class_restricted   BOOLEAN,
     lock_slot          upgrade_slot,
-    abilities          TEXT[],
     ammo_type_override TEXT,
     magsize_override   SMALLINT,
     maxcarry_override  SMALLINT,
@@ -126,7 +126,8 @@ CREATE TABLE IF NOT EXISTS theater_gear (
     gear_slot          gear_slot,
     cost               SMALLINT,
     weight             SMALLINT,
-    team_access        team[],
+    security_access    BOOLEAN,
+    insurgents_access  BOOLEAN,
     class_restricted   BOOLEAN,
     PRIMARY KEY (theater_version_id, gear_name),
     UNIQUE (theater_version_id, engine_id)
@@ -163,8 +164,28 @@ CREATE TABLE IF NOT EXISTS theater_classes (
     theater_version_id INTEGER NOT NULL REFERENCES theater_versions ON DELETE CASCADE,
     class_template     TEXT NOT NULL,
     print_name         TEXT,
-    teams              team[],
+    security_access    BOOLEAN,
+    insurgents_access  BOOLEAN,
     PRIMARY KEY (theater_version_id, class_template)
+);
+
+-- What weapons and upgrades can do (ironsight, bipod, silencer, ...): an open set, like weapon_types.
+CREATE TABLE IF NOT EXISTS weapon_abilities (ability TEXT PRIMARY KEY);
+
+CREATE TABLE IF NOT EXISTS theater_weapon_abilities (
+    theater_version_id INTEGER NOT NULL,
+    weapon_name        TEXT NOT NULL,
+    ability            TEXT NOT NULL REFERENCES weapon_abilities,
+    PRIMARY KEY (theater_version_id, weapon_name, ability),
+    FOREIGN KEY (theater_version_id, weapon_name) REFERENCES theater_weapons ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS theater_upgrade_abilities (
+    theater_version_id INTEGER NOT NULL,
+    upgrade_name       TEXT NOT NULL,
+    ability            TEXT NOT NULL REFERENCES weapon_abilities,
+    PRIMARY KEY (theater_version_id, upgrade_name, ability),
+    FOREIGN KEY (theater_version_id, upgrade_name) REFERENCES theater_upgrades ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS theater_class_weapons (
@@ -211,6 +232,34 @@ ALTER TABLE theater_explosives ADD COLUMN IF NOT EXISTS condition TEXT;
 ALTER TABLE theater_weapons ADD COLUMN IF NOT EXISTS condition TEXT;
 ALTER TABLE theater_upgrades ADD COLUMN IF NOT EXISTS condition TEXT;
 ALTER TABLE theater_gear ADD COLUMN IF NOT EXISTS condition TEXT;
+
+-- The first deploy stored team access and abilities as arrays. They become a boolean per team and
+-- one row per ability; this file's views are dropped first and created again below.
+ALTER TABLE theater_weapons ADD COLUMN IF NOT EXISTS security_access BOOLEAN, ADD COLUMN IF NOT EXISTS insurgents_access BOOLEAN;
+ALTER TABLE theater_upgrades ADD COLUMN IF NOT EXISTS security_access BOOLEAN, ADD COLUMN IF NOT EXISTS insurgents_access BOOLEAN;
+ALTER TABLE theater_gear ADD COLUMN IF NOT EXISTS security_access BOOLEAN, ADD COLUMN IF NOT EXISTS insurgents_access BOOLEAN;
+ALTER TABLE theater_classes ADD COLUMN IF NOT EXISTS security_access BOOLEAN, ADD COLUMN IF NOT EXISTS insurgents_access BOOLEAN;
+DO $$
+DECLARE t text;
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'theater_weapons'::regclass AND attname = 'team_access' AND NOT attisdropped) THEN
+        DROP VIEW IF EXISTS v_map_run_supply, v_map_run_player_team, v_spawn_items, v_kill_weapons, v_class_loadout_items,
+            v_theater_versions, v_theater_item_changes, v_current_loadout_rules;
+        FOREACH t IN ARRAY ARRAY['theater_weapons', 'theater_upgrades', 'theater_gear'] LOOP
+            EXECUTE format('UPDATE %I SET security_access = ''security'' = ANY (team_access), insurgents_access = ''insurgents'' = ANY (team_access)
+                            WHERE team_access IS NOT NULL', t);
+            EXECUTE format('ALTER TABLE %I DROP COLUMN team_access', t);
+        END LOOP;
+        UPDATE theater_classes SET security_access = 'security' = ANY (teams), insurgents_access = 'insurgents' = ANY (teams) WHERE teams IS NOT NULL;
+        ALTER TABLE theater_classes DROP COLUMN teams;
+        INSERT INTO weapon_abilities SELECT DISTINCT unnest(abilities) FROM theater_weapons
+            UNION SELECT DISTINCT unnest(abilities) FROM theater_upgrades ON CONFLICT DO NOTHING;
+        INSERT INTO theater_weapon_abilities SELECT DISTINCT theater_version_id, weapon_name, unnest(abilities) FROM theater_weapons ON CONFLICT DO NOTHING;
+        INSERT INTO theater_upgrade_abilities SELECT DISTINCT theater_version_id, upgrade_name, unnest(abilities) FROM theater_upgrades ON CONFLICT DO NOTHING;
+        ALTER TABLE theater_weapons DROP COLUMN abilities;
+        ALTER TABLE theater_upgrades DROP COLUMN abilities;
+    END IF;
+END $$;
 
 -- List entries that name something the version does not define. The theater does contain these (an
 -- upgrade still listing a removed weapon); the foreign keys above would reject them, so they are kept
@@ -273,12 +322,19 @@ LANGUAGE sql IMMUTABLE AS $$
 $$;
 
 -- team_access and a class's team: "security, insurgent" or "security,insurgents" as a sorted set.
+-- Used only to read them; the tables store a boolean per team (stats_kv_team_access).
 CREATE OR REPLACE FUNCTION stats_kv_teams(v text) RETURNS team[]
 LANGUAGE sql IMMUTABLE AS $$
     SELECT CASE WHEN v IS NULL THEN NULL ELSE
         ARRAY(SELECT DISTINCT CASE WHEN w LIKE 'insurgent%' THEN 'insurgents' ELSE w END::team
               FROM unnest(stats_kv_words(v)) w
               WHERE w LIKE 'insurgent%' OR w IN ('security', 'spectator') ORDER BY 1) END
+$$;
+
+-- Whether a team_access-style list names team. NULL when there is no list.
+CREATE OR REPLACE FUNCTION stats_kv_team_access(v text, which team) RETURNS boolean
+LANGUAGE sql IMMUTABLE AS $$
+    SELECT CASE WHEN v IS NULL THEN NULL ELSE which = ANY (stats_kv_teams(v)) END
 $$;
 
 -- Every row the theater makes, as (table, row) with the row in the form to_jsonb gives a stored row
@@ -349,12 +405,12 @@ SELECT 'theater_weapons', jsonb_build_object(
     'weapon_type', lower(stats_kv(w.p, 'weapon_type'))::weapon_kind,
     'cost', stats_kv_int(stats_kv(w.p, 'weapon_cost'))::smallint,
     'weight', stats_kv_int(stats_kv(w.p, 'weapon_weight'))::smallint,
-    'team_access', stats_kv_teams(stats_kv(w.p, 'team_access')),
+    'security_access', stats_kv_team_access(stats_kv(w.p, 'team_access'), 'security'),
+    'insurgents_access', stats_kv_team_access(stats_kv(w.p, 'team_access'), 'insurgents'),
     'class_restricted', stats_kv_bool(stats_kv(w.p, 'class_restricted')),
     'max_subslot', stats_kv_int(stats_kv(w.p, 'weapon_max_subslot'))::smallint,
     'rounds_per_minute', stats_kv_int(stats_kv(w.p, 'rounds_per_minute'))::smallint,
     'single_use', stats_kv_bool(stats_kv(w.p, 'single_use')),
-    'abilities', stats_kv_words(stats_kv(w.p, 'weapon_abilities')),
     'ammo_type', stats_kv(stats_kv_block(w.p, 'ammo_clip'), 'ammo_type'),
     'clip_max_rounds', stats_kv_int(stats_kv(stats_kv_block(w.p, 'ammo_clip'), 'clip_max_rounds'))::smallint,
     'explosive_name', (SELECT target FROM resolved WHERE list = 'weapon_explosive' AND src = w.name),
@@ -367,10 +423,10 @@ SELECT 'theater_upgrades', jsonb_build_object(
     'upgrade_slot', lower(stats_kv(u.p, 'upgrade_slot'))::upgrade_slot,
     'cost', stats_kv_int(stats_kv(u.p, 'upgrade_cost'))::smallint,
     'weight', stats_kv_int(stats_kv(u.p, 'weight'))::smallint,
-    'team_access', stats_kv_teams(stats_kv(u.p, 'team_access')),
+    'security_access', stats_kv_team_access(stats_kv(u.p, 'team_access'), 'security'),
+    'insurgents_access', stats_kv_team_access(stats_kv(u.p, 'team_access'), 'insurgents'),
     'class_restricted', stats_kv_bool(stats_kv(u.p, 'class_restricted')),
     'lock_slot', lower(stats_kv(u.p, 'lock_slot'))::upgrade_slot,
-    'abilities', stats_kv_words(stats_kv(u.p, 'weapon_abilities')),
     'ammo_type_override', stats_kv(u.p, 'ammo_type_override'),
     'magsize_override', stats_kv_int(stats_kv(u.p, 'magsize_override'))::smallint,
     'maxcarry_override', stats_kv_int(stats_kv(u.p, 'maxcarry_override'))::smallint,
@@ -385,7 +441,8 @@ SELECT 'theater_gear', jsonb_build_object(
     'gear_slot', lower(stats_kv(g.p, 'gear_slot'))::gear_slot,
     'cost', stats_kv_int(stats_kv(g.p, 'gear_cost'))::smallint,
     'weight', stats_kv_int(stats_kv(g.p, 'gear_weight'))::smallint,
-    'team_access', stats_kv_teams(stats_kv(g.p, 'team_access')),
+    'security_access', stats_kv_team_access(stats_kv(g.p, 'team_access'), 'security'),
+    'insurgents_access', stats_kv_team_access(stats_kv(g.p, 'team_access'), 'insurgents'),
     'class_restricted', stats_kv_bool(stats_kv(g.p, 'class_restricted')),
     'condition', g.cond)
 FROM g
@@ -400,8 +457,16 @@ FROM (
 ) gs WHERE gs.change <> 0
 UNION ALL
 SELECT 'theater_classes', jsonb_build_object(
-    'class_template', c.name, 'print_name', stats_kv(c.p, 'print_name'), 'teams', stats_kv_teams(stats_kv(c.p, 'team')))
+    'class_template', c.name, 'print_name', stats_kv(c.p, 'print_name'),
+    'security_access', stats_kv_team_access(stats_kv(c.p, 'team'), 'security'),
+    'insurgents_access', stats_kv_team_access(stats_kv(c.p, 'team'), 'insurgents'))
 FROM c
+UNION ALL
+SELECT 'theater_weapon_abilities', jsonb_build_object('weapon_name', w.name, 'ability', a)
+FROM w, unnest(stats_kv_words(stats_kv(w.p, 'weapon_abilities'))) a
+UNION ALL
+SELECT 'theater_upgrade_abilities', jsonb_build_object('upgrade_name', u.name, 'ability', a)
+FROM u, unnest(stats_kv_words(stats_kv(u.p, 'weapon_abilities'))) a
 UNION ALL
 SELECT DISTINCT 'theater_upgrade_weapons', jsonb_build_object('upgrade_name', src, 'weapon_name', target)
 FROM resolved WHERE list = 'upgrade_weapons' AND target IS NOT NULL
@@ -440,6 +505,8 @@ LANGUAGE sql STABLE AS $$
     UNION ALL SELECT 'theater_gear', to_jsonb(t) - 'theater_version_id' FROM theater_gear t WHERE theater_version_id = v
     UNION ALL SELECT 'theater_gear_weapon_slots', to_jsonb(t) - 'theater_version_id' FROM theater_gear_weapon_slots t WHERE theater_version_id = v
     UNION ALL SELECT 'theater_classes', to_jsonb(t) - 'theater_version_id' FROM theater_classes t WHERE theater_version_id = v
+    UNION ALL SELECT 'theater_weapon_abilities', to_jsonb(t) - 'theater_version_id' FROM theater_weapon_abilities t WHERE theater_version_id = v
+    UNION ALL SELECT 'theater_upgrade_abilities', to_jsonb(t) - 'theater_version_id' FROM theater_upgrade_abilities t WHERE theater_version_id = v
     UNION ALL SELECT 'theater_upgrade_weapons', to_jsonb(t) - 'theater_version_id' FROM theater_upgrade_weapons t WHERE theater_version_id = v
     UNION ALL SELECT 'theater_upgrade_exclusions', to_jsonb(t) - 'theater_version_id' FROM theater_upgrade_exclusions t WHERE theater_version_id = v
     UNION ALL SELECT 'theater_class_weapons', to_jsonb(t) - 'theater_version_id' FROM theater_class_weapons t WHERE theater_version_id = v
@@ -511,6 +578,10 @@ BEGIN
                 UNION ALL SELECT e->1->>'gear_name' FROM jsonb_array_elements(v_rows) e WHERE e->>0 = 'theater_gear') s
             WHERE NOT EXISTS (SELECT 1 FROM items i WHERE i.item_name = s.n)
             ON CONFLICT DO NOTHING;
+            INSERT INTO weapon_abilities (ability)
+            SELECT DISTINCT e->1->>'ability' FROM jsonb_array_elements(v_rows) e
+            WHERE e->>0 IN ('theater_weapon_abilities', 'theater_upgrade_abilities')
+            ON CONFLICT DO NOTHING;
             INSERT INTO weapon_types (weapon_type)
             SELECT DISTINCT e->1->>'weapon_class' FROM jsonb_array_elements(v_rows) e
             WHERE e->>0 = 'theater_weapons' AND e->1->>'weapon_class' IS NOT NULL
@@ -527,6 +598,10 @@ BEGIN
                 FROM jsonb_array_elements(v_rows) e WHERE e->>0 = 'theater_gear';
             INSERT INTO theater_classes SELECT (jsonb_populate_record(NULL::theater_classes, e->1 || jsonb_build_object('theater_version_id', v_version))).*
                 FROM jsonb_array_elements(v_rows) e WHERE e->>0 = 'theater_classes';
+            INSERT INTO theater_weapon_abilities SELECT (jsonb_populate_record(NULL::theater_weapon_abilities, e->1 || jsonb_build_object('theater_version_id', v_version))).*
+                FROM jsonb_array_elements(v_rows) e WHERE e->>0 = 'theater_weapon_abilities';
+            INSERT INTO theater_upgrade_abilities SELECT (jsonb_populate_record(NULL::theater_upgrade_abilities, e->1 || jsonb_build_object('theater_version_id', v_version))).*
+                FROM jsonb_array_elements(v_rows) e WHERE e->>0 = 'theater_upgrade_abilities';
             INSERT INTO theater_gear_weapon_slots SELECT (jsonb_populate_record(NULL::theater_gear_weapon_slots, e->1 || jsonb_build_object('theater_version_id', v_version))).*
                 FROM jsonb_array_elements(v_rows) e WHERE e->>0 = 'theater_gear_weapon_slots';
             INSERT INTO theater_upgrade_weapons SELECT (jsonb_populate_record(NULL::theater_upgrade_weapons, e->1 || jsonb_build_object('theater_version_id', v_version))).*
@@ -557,7 +632,7 @@ DO $$
 DECLARE f text;
 BEGIN
     FOREACH f IN ARRAY ARRAY['stats_kv(jsonb, text)', 'stats_kv_block(jsonb, text)', 'stats_kv_int(text)', 'stats_kv_real(text)',
-                             'stats_kv_bool(text)', 'stats_kv_words(text)', 'stats_kv_teams(text)', 'stats_theater_rows(jsonb)',
+                             'stats_kv_bool(text)', 'stats_kv_words(text)', 'stats_kv_teams(text)', 'stats_kv_team_access(text, team)', 'stats_theater_rows(jsonb)',
                              'stats_theater_stored(integer)', 'stats_theater_recent_versions()', 'stats_record_theater(bigint, text, jsonb)'] LOOP
         EXECUTE format('ALTER FUNCTION %s SET search_path = %I', f, current_schema());
     END LOOP;
@@ -617,7 +692,7 @@ JOIN rounds r ON r.round_id = k.round_id
 JOIN map_runs m ON m.map_run_id = r.map_run_id
 LEFT JOIN theater_weapons tw ON tw.theater_version_id = m.theater_version_id AND lower(tw.weapon_name) = 'weapon_' || lower(k.weapon_name)
 LEFT JOIN theater_explosives tx ON tw.weapon_name IS NULL AND tx.theater_version_id = m.theater_version_id AND lower(tx.explosive_name) = lower(k.weapon_name)
-LEFT JOIN LATERAL (SELECT * FROM theater_weapons f WHERE f.theater_version_id = tx.theater_version_id AND f.explosive_name = tx.explosive_name
+LEFT JOIN LATERAL (SELECT f.weapon_name, f.weapon_class, f.weapon_slot, f.weapon_type, f.cost FROM theater_weapons f WHERE f.theater_version_id = tx.theater_version_id AND f.explosive_name = tx.explosive_name
                    ORDER BY f.engine_id LIMIT 1) fw ON true;
 
 -- Everything a class may buy in a version: items its team can buy that are either open to every class
@@ -625,9 +700,9 @@ LEFT JOIN LATERAL (SELECT * FROM theater_weapons f WHERE f.theater_version_id = 
 -- class_restricted as 0, as the stock kits need.
 CREATE OR REPLACE VIEW v_class_loadout_items AS
 WITH items_all AS (
-    SELECT theater_version_id, 'weapon' AS kind, weapon_name AS item_name, weapon_slot::text AS slot, cost, team_access, class_restricted FROM theater_weapons
-    UNION ALL SELECT theater_version_id, 'upgrade', upgrade_name, upgrade_slot::text, cost, team_access, class_restricted FROM theater_upgrades
-    UNION ALL SELECT theater_version_id, 'gear', gear_name, gear_slot::text, cost, team_access, class_restricted FROM theater_gear
+    SELECT theater_version_id, 'weapon' AS kind, weapon_name AS item_name, weapon_slot::text AS slot, cost, security_access, insurgents_access, class_restricted FROM theater_weapons
+    UNION ALL SELECT theater_version_id, 'upgrade', upgrade_name, upgrade_slot::text, cost, security_access, insurgents_access, class_restricted FROM theater_upgrades
+    UNION ALL SELECT theater_version_id, 'gear', gear_name, gear_slot::text, cost, security_access, insurgents_access, class_restricted FROM theater_gear
 ), listed AS (
     SELECT theater_version_id, class_template, 'weapon' AS kind, weapon_name AS item_name FROM theater_class_weapons
     UNION ALL SELECT theater_version_id, class_template, 'upgrade', upgrade_name FROM theater_class_upgrades
@@ -637,7 +712,8 @@ SELECT c.theater_version_id, c.class_template, i.kind, i.item_name, i.slot, i.co
        COALESCE(i.class_restricted, false) AS class_restricted
 FROM theater_classes c
 JOIN items_all i ON i.theater_version_id = c.theater_version_id
-WHERE (i.team_access IS NULL OR c.teams IS NULL OR i.team_access && c.teams)
+WHERE ((i.security_access IS NULL AND i.insurgents_access IS NULL) OR (c.security_access IS NULL AND c.insurgents_access IS NULL)
+       OR (i.security_access AND c.security_access) OR (i.insurgents_access AND c.insurgents_access))
   AND (NOT COALESCE(i.class_restricted, false)
        OR EXISTS (SELECT 1 FROM listed l WHERE l.theater_version_id = c.theater_version_id AND l.class_template = c.class_template
                   AND l.kind = i.kind AND l.item_name = i.item_name));
@@ -657,9 +733,9 @@ WITH runs AS (
 ), switches AS (
     SELECT * FROM runs WHERE previous_version_id IS NOT NULL AND previous_version_id <> theater_version_id
 ), items_all AS (
-    SELECT theater_version_id, 'weapon' AS kind, weapon_name AS item_name, weapon_slot::text AS slot, cost, team_access, class_restricted FROM theater_weapons
-    UNION ALL SELECT theater_version_id, 'upgrade', upgrade_name, upgrade_slot::text, cost, team_access, class_restricted FROM theater_upgrades
-    UNION ALL SELECT theater_version_id, 'gear', gear_name, gear_slot::text, cost, team_access, class_restricted FROM theater_gear
+    SELECT theater_version_id, 'weapon' AS kind, weapon_name AS item_name, weapon_slot::text AS slot, cost, security_access, insurgents_access, class_restricted FROM theater_weapons
+    UNION ALL SELECT theater_version_id, 'upgrade', upgrade_name, upgrade_slot::text, cost, security_access, insurgents_access, class_restricted FROM theater_upgrades
+    UNION ALL SELECT theater_version_id, 'gear', gear_name, gear_slot::text, cost, security_access, insurgents_access, class_restricted FROM theater_gear
 )
 SELECT s.map_run_id, s.started_at AS changed_at, s.previous_version_id, s.theater_version_id, d.*
 FROM switches s
@@ -668,13 +744,14 @@ CROSS JOIN LATERAL (
            CASE WHEN o.item_name IS NULL THEN 'added' WHEN n.item_name IS NULL THEN 'removed' ELSE 'changed' END AS change,
            o.cost AS old_cost, n.cost AS new_cost, o.slot AS old_slot, n.slot AS new_slot,
            o.class_restricted AS old_class_restricted, n.class_restricted AS new_class_restricted,
-           o.team_access AS old_team_access, n.team_access AS new_team_access
+           o.security_access AS old_security_access, n.security_access AS new_security_access,
+           o.insurgents_access AS old_insurgents_access, n.insurgents_access AS new_insurgents_access
     FROM (SELECT * FROM items_all WHERE theater_version_id = s.previous_version_id) o
     FULL JOIN (SELECT * FROM items_all WHERE theater_version_id = s.theater_version_id) n
          ON n.kind = o.kind AND n.item_name = o.item_name
     WHERE o.item_name IS NULL OR n.item_name IS NULL
        OR o.cost IS DISTINCT FROM n.cost OR o.slot IS DISTINCT FROM n.slot
-       OR o.class_restricted IS DISTINCT FROM n.class_restricted OR o.team_access IS DISTINCT FROM n.team_access
+       OR o.class_restricted IS DISTINCT FROM n.class_restricted OR o.security_access IS DISTINCT FROM n.security_access OR o.insurgents_access IS DISTINCT FROM n.insurgents_access
 ) d;
 
 -- This server's rules now: the latest run with a recorded theater, its supply and the players' team.
@@ -725,12 +802,12 @@ COMMENT ON COLUMN theater_weapons.weapon_class IS 'Weapon category (weapon_types
 COMMENT ON COLUMN theater_weapons.weapon_type IS 'How it works: ballistic (fires bullets), grenade (thrown), projectile (launches an explosive), melee.';
 COMMENT ON COLUMN theater_weapons.cost IS 'Supply cost to buy it.';
 COMMENT ON COLUMN theater_weapons.weight IS 'Weight the game adds to the carried load.';
-COMMENT ON COLUMN theater_weapons.team_access IS 'Teams that may buy it. NULL: the theater does not say, which the game takes as every team.';
+COMMENT ON COLUMN theater_weapons.security_access IS 'Whether Security may buy it. NULL (with insurgents_access): the theater does not say, which the game takes as every team.';
+COMMENT ON COLUMN theater_weapons.insurgents_access IS 'Whether the Insurgents may buy it. NULL (with security_access): the theater does not say, which the game takes as every team.';
 COMMENT ON COLUMN theater_weapons.class_restricted IS 'true: only classes listing it (theater_class_weapons) may buy it. NULL: not set, which means false.';
 COMMENT ON COLUMN theater_weapons.max_subslot IS 'Highest sub-slot it may occupy within its slot (0 = only the first). NULL: no limit set.';
 COMMENT ON COLUMN theater_weapons.rounds_per_minute IS 'Rate of fire.';
 COMMENT ON COLUMN theater_weapons.single_use IS 'true for one-shot weapons that are used up (AT4).';
-COMMENT ON COLUMN theater_weapons.abilities IS 'Abilities it has, e.g. {ironsight, bipod}.';
 COMMENT ON COLUMN theater_weapons.ammo_type IS 'The ammo it loads (the theater''s ammo definition name).';
 COMMENT ON COLUMN theater_weapons.clip_max_rounds IS 'Rounds per magazine.';
 COMMENT ON COLUMN theater_weapons.explosive_name IS 'theater_explosives.explosive_name it fires or throws; NULL for guns and melee.';
@@ -744,10 +821,10 @@ COMMENT ON COLUMN theater_upgrades.print_name IS 'Localisation token of its disp
 COMMENT ON COLUMN theater_upgrades.upgrade_slot IS 'Upgrade slot on the weapon; a weapon takes one upgrade per slot.';
 COMMENT ON COLUMN theater_upgrades.cost IS 'Supply cost to fit it.';
 COMMENT ON COLUMN theater_upgrades.weight IS 'Weight it adds.';
-COMMENT ON COLUMN theater_upgrades.team_access IS 'Teams that may buy it. NULL: the theater does not say, which the game takes as every team.';
+COMMENT ON COLUMN theater_upgrades.security_access IS 'Whether Security may buy it. NULL (with insurgents_access): the theater does not say, which the game takes as every team.';
+COMMENT ON COLUMN theater_upgrades.insurgents_access IS 'Whether the Insurgents may buy it. NULL (with security_access): the theater does not say, which the game takes as every team.';
 COMMENT ON COLUMN theater_upgrades.class_restricted IS 'true: only classes listing it (theater_class_upgrades) may buy it. NULL: not set, which means false.';
 COMMENT ON COLUMN theater_upgrades.lock_slot IS 'Another upgrade slot this one blocks when fitted (e.g. a launcher blocks underbarrel).';
-COMMENT ON COLUMN theater_upgrades.abilities IS 'Abilities it gives the weapon, e.g. {silencer}, {foregrip}.';
 COMMENT ON COLUMN theater_upgrades.ammo_type_override IS 'The ammo the weapon loads with it fitted, for ammo upgrades.';
 COMMENT ON COLUMN theater_upgrades.magsize_override IS 'Magazine size with it fitted.';
 COMMENT ON COLUMN theater_upgrades.maxcarry_override IS 'How many rounds of it can be carried.';
@@ -763,7 +840,8 @@ COMMENT ON COLUMN theater_gear.print_name IS 'Localisation token of its display 
 COMMENT ON COLUMN theater_gear.gear_slot IS 'Gear slot; a player wears one item per slot.';
 COMMENT ON COLUMN theater_gear.cost IS 'Supply cost.';
 COMMENT ON COLUMN theater_gear.weight IS 'Weight it adds.';
-COMMENT ON COLUMN theater_gear.team_access IS 'Teams that may buy it. NULL: every team.';
+COMMENT ON COLUMN theater_gear.security_access IS 'Whether Security may buy it. NULL (with insurgents_access): the theater does not say, which the game takes as every team.';
+COMMENT ON COLUMN theater_gear.insurgents_access IS 'Whether the Insurgents may buy it. NULL (with security_access): the theater does not say, which the game takes as every team.';
 COMMENT ON COLUMN theater_gear.class_restricted IS 'true: only classes listing it (theater_class_gear) may buy it. NULL: not set, which means false.';
 COMMENT ON COLUMN theater_gear.condition IS 'The theater condition block it comes from, e.g. ?nightmap. The game registers the block itself as an item named after it (gear ?nightmap, with no slot or cost), and what is inside only where the condition holds (night maps). NULL: an ordinary definition.';
 
@@ -787,7 +865,19 @@ COMMENT ON TABLE theater_classes IS 'Player classes (class templates) a theater 
 COMMENT ON COLUMN theater_classes.theater_version_id IS 'theater_versions.theater_version_id.';
 COMMENT ON COLUMN theater_classes.class_template IS 'Class template name, as player_spans.class_template records it, e.g. template_rifleman_security_coop.';
 COMMENT ON COLUMN theater_classes.print_name IS 'Localisation token of its display name.';
-COMMENT ON COLUMN theater_classes.teams IS 'Teams that can use the class. NULL: not set.';
+COMMENT ON COLUMN theater_classes.security_access IS 'Whether Security can use the class. NULL (with insurgents_access): the theater does not say.';
+COMMENT ON COLUMN theater_classes.insurgents_access IS 'Whether the Insurgents can use the class. NULL (with security_access): the theater does not say.';
+
+COMMENT ON TABLE weapon_abilities IS 'Abilities theater weapons and upgrades give (ironsight, bipod, silencer, foregrip, ...).';
+COMMENT ON COLUMN weapon_abilities.ability IS 'Ability name, as the theater''s weapon_abilities lists it.';
+COMMENT ON TABLE theater_weapon_abilities IS 'Abilities each weapon has, per theater version (its weapon_abilities).';
+COMMENT ON COLUMN theater_weapon_abilities.theater_version_id IS 'theater_versions.theater_version_id.';
+COMMENT ON COLUMN theater_weapon_abilities.weapon_name IS 'theater_weapons.weapon_name.';
+COMMENT ON COLUMN theater_weapon_abilities.ability IS 'weapon_abilities.ability, e.g. ironsight, bipod.';
+COMMENT ON TABLE theater_upgrade_abilities IS 'Abilities each upgrade gives the weapon it is fitted to, per theater version.';
+COMMENT ON COLUMN theater_upgrade_abilities.theater_version_id IS 'theater_versions.theater_version_id.';
+COMMENT ON COLUMN theater_upgrade_abilities.upgrade_name IS 'theater_upgrades.upgrade_name.';
+COMMENT ON COLUMN theater_upgrade_abilities.ability IS 'weapon_abilities.ability, e.g. silencer, foregrip.';
 
 COMMENT ON TABLE theater_class_weapons IS 'Class-restricted weapons a class may buy (its allowed_items "weapon" entries). Everything a class can buy: v_class_loadout_items.';
 COMMENT ON COLUMN theater_class_weapons.theater_version_id IS 'theater_versions.theater_version_id.';
@@ -882,8 +972,10 @@ COMMENT ON COLUMN v_theater_item_changes.old_slot IS 'Slot before.';
 COMMENT ON COLUMN v_theater_item_changes.new_slot IS 'Slot after.';
 COMMENT ON COLUMN v_theater_item_changes.old_class_restricted IS 'class_restricted before.';
 COMMENT ON COLUMN v_theater_item_changes.new_class_restricted IS 'class_restricted after.';
-COMMENT ON COLUMN v_theater_item_changes.old_team_access IS 'team_access before.';
-COMMENT ON COLUMN v_theater_item_changes.new_team_access IS 'team_access after.';
+COMMENT ON COLUMN v_theater_item_changes.old_security_access IS 'security_access before.';
+COMMENT ON COLUMN v_theater_item_changes.new_security_access IS 'security_access after.';
+COMMENT ON COLUMN v_theater_item_changes.old_insurgents_access IS 'insurgents_access before.';
+COMMENT ON COLUMN v_theater_item_changes.new_insurgents_access IS 'insurgents_access after.';
 
 COMMENT ON VIEW v_current_loadout_rules IS 'This server''s current rules: its latest map run with a recorded theater, with the starting supply and the players'' team. Join theater_version_id to v_class_loadout_items for what each class can buy now.';
 COMMENT ON COLUMN v_current_loadout_rules.map_run_id IS 'map_runs.map_run_id of that run.';

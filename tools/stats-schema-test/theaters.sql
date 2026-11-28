@@ -41,7 +41,12 @@ SELECT pg_temp.check((SELECT count(*) FROM theater_class_gear) > 10, 'class gear
 SELECT pg_temp.check((SELECT weapon_slot = 'primary' AND cost > 0 AND weapon_type = 'ballistic' AND clip_max_rounds > 0
                       FROM theater_weapons WHERE weapon_name = 'weapon_m4a1'), 'weapon_m4a1 resolved through its import');
 SELECT pg_temp.check((SELECT explosive_name = 'rocket_rpg7' FROM theater_weapons WHERE weapon_name = 'weapon_rpg7'), 'the RPG fires its rocket');
-SELECT pg_temp.check((SELECT 'security' = ANY (team_access) FROM theater_weapons WHERE weapon_name = 'weapon_m4a1'), 'team access parsed');
+SELECT pg_temp.check((SELECT security_access FROM theater_weapons WHERE weapon_name = 'weapon_m4a1'), 'team access parsed');
+SELECT pg_temp.check((SELECT count(*) FROM theater_gear WHERE security_access AND NOT insurgents_access) > 0, 'security-only gear');
+SELECT pg_temp.check((SELECT count(*) FROM theater_upgrades WHERE security_access IS NULL AND insurgents_access IS NULL) > 0, 'upgrades without team_access keep NULL');
+SELECT pg_temp.check(EXISTS (SELECT 1 FROM theater_weapon_abilities WHERE weapon_name = 'weapon_m4a1' AND ability = 'ironsight'), 'weapon abilities recorded');
+SELECT pg_temp.check(EXISTS (SELECT 1 FROM theater_upgrade_abilities WHERE ability = 'silencer'), 'upgrade abilities recorded');
+SELECT pg_temp.check((SELECT count(*) FROM theater_classes WHERE security_access) > 10, 'class teams recorded');
 -- List entries spelled differently are stored as defined (the theater has weapon_M107).
 SELECT pg_temp.check(EXISTS (SELECT 1 FROM theater_upgrade_weapons WHERE weapon_name = 'weapon_M107'), 'list names canonicalised to the definition');
 SELECT pg_temp.check(NOT EXISTS (SELECT 1 FROM theater_upgrade_weapons uw WHERE NOT EXISTS
