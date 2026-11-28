@@ -2276,8 +2276,8 @@ void EmitWeaponRows(int client, const char[] values)
 // "import" is then resolved within each section the way tools/theater-build does: a definition is
 // merged over the one it imports, recursively, its own keys winning (MergePairs). Only the keys
 // stats_theater_rows reads are kept: every leaf of a definition, and the blocks in g_keepBlocks. A
-// definition inside a conditional block ("?nightmap") is recorded, with its condition, when the game
-// added it for the map.
+// conditional block ("?nightmap") and the definitions inside it are recorded, with the condition, when
+// the game registered them for the map: it registers the block itself as an item named "?nightmap".
 // tools/stats-schema-test/theater_doc.py builds the same document from a file, for the schema tests.
 //
 // Before anything is sent, the names read are checked against gg2_theater_items, which reads the
@@ -2545,8 +2545,10 @@ bool EmitSection(KeyValues kv, int s, int &count)
                 AddDefinition(kv, s, name, "", names, own, done, index, conds);
                 continue;
             }
-            // A conditional block ("?nightmap"): its definitions are added by the game only when the
-            // condition holds for the map. Which ones it added is read from gg2_theater_items below.
+            // A conditional block ("?nightmap"). The game registers the block itself as an item of
+            // that name (gear 16 "?nightmap" on test, on a day map), and its definitions only when the
+            // condition holds. Both are taken as conditional: recorded if gg2_theater_items has them.
+            AddDefinition(kv, s, name, name, names, own, done, index, conds);
             if (kv.GotoFirstSubKey(false))
             {
                 do

@@ -713,7 +713,7 @@ COMMENT ON COLUMN theater_explosives.rocket_start_speed IS 'Rocket launch speed,
 COMMENT ON COLUMN theater_explosives.rocket_top_speed IS 'Rocket top speed, game units per second.';
 COMMENT ON COLUMN theater_explosives.impact_detonation IS 'Whether it explodes on impact.';
 COMMENT ON COLUMN theater_explosives.cookable IS 'Whether a grenade can be cooked (held after pulling the pin).';
-COMMENT ON COLUMN theater_explosives.condition IS 'The theater condition it is defined under, e.g. ?nightmap (night maps only): the version has it because the condition held on the map that recorded it. NULL: always defined.';
+COMMENT ON COLUMN theater_explosives.condition IS 'The theater condition block it comes from, e.g. ?nightmap. The game registers the block itself as an item named after it (gear ?nightmap, with no slot or cost), and what is inside only where the condition holds (night maps). NULL: an ordinary definition.';
 
 COMMENT ON TABLE theater_weapons IS 'Weapons a theater version defines, with what they cost and who may buy them in that version. For history join the run''s version; for now use v_current_loadout_rules.';
 COMMENT ON COLUMN theater_weapons.theater_version_id IS 'theater_versions.theater_version_id.';
@@ -734,7 +734,7 @@ COMMENT ON COLUMN theater_weapons.abilities IS 'Abilities it has, e.g. {ironsigh
 COMMENT ON COLUMN theater_weapons.ammo_type IS 'The ammo it loads (the theater''s ammo definition name).';
 COMMENT ON COLUMN theater_weapons.clip_max_rounds IS 'Rounds per magazine.';
 COMMENT ON COLUMN theater_weapons.explosive_name IS 'theater_explosives.explosive_name it fires or throws; NULL for guns and melee.';
-COMMENT ON COLUMN theater_weapons.condition IS 'The theater condition it is defined under, e.g. ?nightmap (night maps only): the version has it because the condition held on the map that recorded it. NULL: always defined.';
+COMMENT ON COLUMN theater_weapons.condition IS 'The theater condition block it comes from, e.g. ?nightmap. The game registers the block itself as an item named after it (gear ?nightmap, with no slot or cost), and what is inside only where the condition holds (night maps). NULL: an ordinary definition.';
 
 COMMENT ON TABLE theater_upgrades IS 'Weapon upgrades (optics, ammo types, magazines, underbarrels, ...) a theater version defines. Which weapons each fits: theater_upgrade_weapons.';
 COMMENT ON COLUMN theater_upgrades.theater_version_id IS 'theater_versions.theater_version_id.';
@@ -753,7 +753,7 @@ COMMENT ON COLUMN theater_upgrades.magsize_override IS 'Magazine size with it fi
 COMMENT ON COLUMN theater_upgrades.maxcarry_override IS 'How many rounds of it can be carried.';
 COMMENT ON COLUMN theater_upgrades.explosive_override IS 'theater_explosives.explosive_name the weapon fires with it fitted (e.g. a napalm M79 round).';
 COMMENT ON COLUMN theater_upgrades.attach_weapon IS 'theater_weapons.weapon_name it adds to the weapon (underbarrel launchers); that weapon is not bought on its own.';
-COMMENT ON COLUMN theater_upgrades.condition IS 'The theater condition it is defined under, e.g. ?nightmap (night maps only): the version has it because the condition held on the map that recorded it. NULL: always defined.';
+COMMENT ON COLUMN theater_upgrades.condition IS 'The theater condition block it comes from, e.g. ?nightmap. The game registers the block itself as an item named after it (gear ?nightmap, with no slot or cost), and what is inside only where the condition holds (night maps). NULL: an ordinary definition.';
 
 COMMENT ON TABLE theater_gear IS 'Gear (armor, vests, accessories, night vision) a theater version defines.';
 COMMENT ON COLUMN theater_gear.theater_version_id IS 'theater_versions.theater_version_id.';
@@ -765,7 +765,7 @@ COMMENT ON COLUMN theater_gear.cost IS 'Supply cost.';
 COMMENT ON COLUMN theater_gear.weight IS 'Weight it adds.';
 COMMENT ON COLUMN theater_gear.team_access IS 'Teams that may buy it. NULL: every team.';
 COMMENT ON COLUMN theater_gear.class_restricted IS 'true: only classes listing it (theater_class_gear) may buy it. NULL: not set, which means false.';
-COMMENT ON COLUMN theater_gear.condition IS 'The theater condition it is defined under, e.g. ?nightmap (night maps only): the version has it because the condition held on the map that recorded it. NULL: always defined.';
+COMMENT ON COLUMN theater_gear.condition IS 'The theater condition block it comes from, e.g. ?nightmap. The game registers the block itself as an item named after it (gear ?nightmap, with no slot or cost), and what is inside only where the condition holds (night maps). NULL: an ordinary definition.';
 
 COMMENT ON TABLE theater_upgrade_weapons IS 'Which weapons each upgrade fits, per theater version.';
 COMMENT ON COLUMN theater_upgrade_weapons.theater_version_id IS 'theater_versions.theater_version_id.';
