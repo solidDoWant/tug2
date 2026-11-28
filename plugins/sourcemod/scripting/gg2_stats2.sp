@@ -2275,7 +2275,9 @@ void EmitWeaponRows(int client, const char[] values)
 // engine's file system, so it finds main's workshop copy and merges #base the way the game does.
 // "import" is then resolved within each section the way tools/theater-build does: a definition is
 // merged over the one it imports, recursively, its own keys winning (MergePairs). Only the keys
-// stats_theater_rows reads are kept: every leaf of a definition, and the blocks in g_keepBlocks.
+// stats_theater_rows reads are kept: every leaf of a definition, and the blocks in g_keepBlocks. A
+// definition inside a conditional block ("?nightmap") is recorded, with its condition, when the game
+// added it for the map.
 // tools/stats-schema-test/theater_doc.py builds the same document from a file, for the schema tests.
 //
 // Before anything is sent, the names read are checked against gg2_theater_items, which reads the
@@ -2530,23 +2532,32 @@ bool EmitSection(KeyValues kv, int s, int &count)
     ArrayList own   = new ArrayList();           // each definition's own pairs
     ArrayList done  = new ArrayList();           // its resolved pairs, or null until resolved
     StringMap index = new StringMap();           // lower-case name -> index
-    char name[64], lower[64];
+    ArrayList conds = new ArrayList(ByteCountToCells(64));   // the "?condition" block it is in, or ""
+    char name[64], inner[64];
     if (kv.GotoFirstSubKey(false))
     {
         do
         {
             if (kv.GetDataType(NULL_STRING) != KvData_None) continue;
             kv.GetSectionName(name, sizeof(name));
-            strcopy(lower, sizeof(lower), name);
-            StringToLower(lower);
-            int unused;
-            if (index.GetValue(lower, unused)) continue;    // the first of a name, as the engine finds it
-            index.SetValue(lower, names.Length);
-            names.PushString(name);
-            ArrayList pairs = new ArrayList(sizeof(KvPair));
-            LoadPairs(kv, pairs, g_keepBlocks[s], false);
-            own.Push(pairs);
-            done.Push(0);
+            if (name[0] != '?')
+            {
+                AddDefinition(kv, s, name, "", names, own, done, index, conds);
+                continue;
+            }
+            // A conditional block ("?nightmap"): its definitions are added by the game only when the
+            // condition holds for the map. Which ones it added is read from gg2_theater_items below.
+            if (kv.GotoFirstSubKey(false))
+            {
+                do
+                {
+                    if (kv.GetDataType(NULL_STRING) != KvData_None) continue;
+                    kv.GetSectionName(inner, sizeof(inner));
+                    AddDefinition(kv, s, inner, name, names, own, done, index, conds);
+                }
+                while (kv.GotoNextKey(false));
+                kv.GoBack();
+            }
         }
         while (kv.GotoNextKey(false));
         kv.GoBack();
@@ -2555,16 +2566,24 @@ bool EmitSection(KeyValues kv, int s, int &count)
 
     bool ok = true;
     bool firstOut = true;
-    char value[256];
+    char value[256], cond[64];
     for (int i = 0; i < names.Length && ok; i++)
     {
         names.GetString(i, name, sizeof(name));
+        conds.GetString(i, cond, sizeof(cond));
         ArrayList pairs = own.Get(i);
-        if (name[0] == '?' || (PairValue(pairs, "IsBase", value, sizeof(value)) && !StrEqual(value, "0") && value[0] != '\0'))
+        if (PairValue(pairs, "IsBase", value, sizeof(value)) && !StrEqual(value, "0") && value[0] != '\0')
             continue;
-        ArrayList resolved = Resolve(i, own, done, index, names, 0);
         int id = 0;
-        if (category >= 0)
+        if (cond[0] != '\0')
+        {
+            // Conditional: recorded only if the game added it for this map. Classes cannot be checked.
+            if (category < 0) continue;
+            id = TheaterItem_Find(view_as<TheaterCategory>(category), name);
+            if (id <= 0) continue;
+        }
+        ArrayList resolved = Resolve(i, own, done, index, names, 0);
+        if (category >= 0 && id <= 0)
         {
             id = TheaterItem_Find(view_as<TheaterCategory>(category), name);
             if (id <= 0)
@@ -2591,6 +2610,11 @@ bool EmitSection(KeyValues kv, int s, int &count)
             JsonAppend(",null,");
         }
         EmitPairs(resolved);
+        if (cond[0] != '\0')
+        {
+            JsonAppend(",");
+            JsonString(cond);
+        }
         JsonAppend("]");
     }
     if (ok && category >= 0 && count != TheaterItem_Count(view_as<TheaterCategory>(category)))
@@ -2611,7 +2635,27 @@ bool EmitSection(KeyValues kv, int s, int &count)
     delete own;
     delete done;
     delete index;
+    delete conds;
     return ok;
+}
+
+// Adds the definition at kv's current position, unless one of that name came first (the engine finds
+// the first). cond is the "?condition" block it is in, or "".
+void AddDefinition(KeyValues kv, int s, const char[] name, const char[] cond, ArrayList names, ArrayList own,
+                   ArrayList done, StringMap index, ArrayList conds)
+{
+    char lower[64];
+    strcopy(lower, sizeof(lower), name);
+    StringToLower(lower);
+    int unused;
+    if (index.GetValue(lower, unused)) return;
+    index.SetValue(lower, names.Length);
+    names.PushString(name);
+    conds.PushString(cond);
+    ArrayList pairs = new ArrayList(sizeof(KvPair));
+    LoadPairs(kv, pairs, g_keepBlocks[s], false);
+    own.Push(pairs);
+    done.Push(0);
 }
 
 // The pairs under kv's current section: every leaf, and the blocks named in keep ("|a|b|") with their
