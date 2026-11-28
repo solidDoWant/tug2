@@ -49,6 +49,7 @@ type statsDB interface {
 	Query(ctx context.Context, schema, sql string) (*QueryResult, error)
 	Schema(ctx context.Context, schema string) ([]schemaTable, error)
 	FindPlayers(ctx context.Context, schema, name string) ([]PlayerMatch, int, error)
+	LoadoutRules(ctx context.Context, schema string) (*loadoutRules, error)
 }
 
 // QueryResult is what query_stats returns to the model.

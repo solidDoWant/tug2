@@ -78,13 +78,23 @@ func jsonEqual(a, b any) bool {
 type fakeStatsDB struct {
 	schema, sql string
 	// tables is what Schema returns per schema; schemaErr fails it.
-	tables    map[string][]schemaTable
+	tables map[string][]schemaTable
+	// rules is what LoadoutRules returns per schema.
+	rules     map[string]*loadoutRules
 	schemaErr error
 }
 
 func (f *fakeStatsDB) Query(_ context.Context, schema, sql string) (*QueryResult, error) {
 	f.schema, f.sql = schema, sql
 	return &QueryResult{Columns: []string{"x"}, Rows: [][]any{{1}}}, nil
+}
+
+// LoadoutRules returns rules[schema], or no modes.
+func (f *fakeStatsDB) LoadoutRules(_ context.Context, schema string) (*loadoutRules, error) {
+	if r := f.rules[schema]; r != nil {
+		return r, nil
+	}
+	return &loadoutRules{}, nil
 }
 
 func (f *fakeStatsDB) FindPlayers(context.Context, string, string) ([]PlayerMatch, int, error) {

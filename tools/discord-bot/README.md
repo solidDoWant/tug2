@@ -3,7 +3,7 @@
 A Discord bot that answers questions about the game servers in plain English,
 and helps players file bug reports and feature requests on GitHub. It uses a
 Claude model with a fixed set of tools; the model can only read stats, query
-server state, search and read issues, and draft issues. Filing an issue always needs
+server state, suggest loadouts, search and read issues, and draft issues. Filing an issue always needs
 the reporter to press **Confirm**.
 
 ## What it does
@@ -46,6 +46,20 @@ the reporter to press **Confirm**.
   the Source server query (A2S) on the game port, so it needs no RCON password.
   Round and objective are parsed from the hostname that `gg2_hostname_rounds`
   writes for the server browser, so that plugin must be running.
+- **Loadout suggestions:** "give me a random sniper loadout", "a cheap medic
+  kit on test". The `random_loadout` tool makes random loadouts that the class
+  could actually buy on that server and mode: items it is sold, weapons that
+  fit the slots its gear gives, attachments that fit the weapon and each
+  other, all within the starting supply or a budget. They are text only:
+  nothing is applied in game, and the bot never ties them to a player. The
+  rules are the theater the server last ran in that mode, as `gg2_stats2`
+  recorded it in the stats database (`stats_11_theaters.sql`, issue #87), so a
+  theater change reaches the bot at the next map with no rebuild. It is
+  offered wherever `query_stats` is (`STATS_DB_URL` plus a server's
+  `stats_db_schema`); a server that hasn't recorded a theater yet says so.
+  [`loadouts.go`](loadouts.go) lists which rules are read from the theater and
+  which are assumed. Item names are tidied theater names, since the game's
+  localisation files aren't in the database.
 - **Using the API:** gives people links to the public stats API, its docs and
   curl examples. These come from a built-in endpoint reference that a test
   checks against the stats API's OpenAPI spec, so the bot doesn't invent
