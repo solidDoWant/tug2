@@ -71,6 +71,18 @@ CREATE TABLE IF NOT EXISTS name_changes (
     FOREIGN KEY (steam_id, connected_at) REFERENCES sessions
 );
 
+-- Names recorded before gg2_stats2 stripped bm2_respawn's class tags ([ADMIN], [MEDIC], [SGT], [MG])
+-- had them in front, and every class change recorded a "new" name. Strip them, then drop names that
+-- only repeat the one before them in the same session. Finds nothing once done.
+UPDATE name_changes SET name = regexp_replace(name, '^(\[(ADMIN|MEDIC|SGT|MG)\] ?)+', '')
+WHERE name ~ '^\[(ADMIN|MEDIC|SGT|MG)\]';
+DELETE FROM name_changes n
+USING (SELECT steam_id, changed_at, name,
+              lag(name) OVER (PARTITION BY steam_id, connected_at ORDER BY changed_at) AS prev
+       FROM name_changes) d
+WHERE n.steam_id = d.steam_id AND n.changed_at = d.changed_at
+  AND (d.name = d.prev OR (d.name = '' AND d.prev IS NOT NULL));
+
 -- Server builds and boots.
 CREATE TABLE IF NOT EXISTS server_builds (
     git_commit    TEXT PRIMARY KEY,
