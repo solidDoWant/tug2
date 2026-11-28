@@ -33,9 +33,14 @@ import (
 // becomes part of a pattern: exact and normalised compare with = and strpos,
 // and the substring and loose patterns have LIKE's metacharacters escaped.
 //
-// Cost: player_stats has one row per player ever seen (thousands, not
-// millions), and a %...% ILIKE can't use an index anyway, so this is one
-// sequential scan with a regexp_replace per row.
+// It reads the stats v2 views (v_players for names, v_player_lifetime for the
+// headline stats) where the server has them, and player_stats where it doesn't
+// yet: a server recording stats v2 doesn't grant the bot player_stats.
+//
+// Cost: one row per player ever seen (thousands, not millions), and a %...%
+// ILIKE can't use an index anyway, so this is one sequential scan with a
+// regexp_replace per row; v2 adds the lifetime totals of the players matched
+// (the per-round results cache keeps that to milliseconds).
 
 // nameMatchKinds are the match kinds, best first; a rank is an index into it.
 var nameMatchKinds = []string{"exact", "substring", "normalised", "loose"}
@@ -50,17 +55,15 @@ func normaliseSQL(e string) string {
 	return `regexp_replace(translate(lower(` + e + `), '013457@$', 'oieastas'), '[^[:alnum:]]+', '', 'g')`
 }
 
-// findPlayersSQL ranks every named player against $1 (the search), $2 (its
-// substring pattern) and $3 (its loose pattern, or NULL), and returns the best
-// $4 with the total number of matches. updated_at is the database's local
-// wall-clock time; casting it to timestamptz reads it in the session's zone,
-// the server's default, so it scans as the right instant.
-var findPlayersSQL = `
-SELECT steam_id::text, name, name_rank, COALESCE(kills, 0)::bigint, COALESCE(deaths, 0)::bigint,
-       COALESCE(score, 0)::bigint, COALESCE(play_time_seconds, 0)::bigint, updated_at::timestamptz,
-       count(*) OVER ()
-FROM (
-	SELECT steam_id, name, kills, deaths, score, play_time_seconds, updated_at,
+// findPlayersSQL ranks every named player in players (a query with steam_id,
+// name and last_seen) against $1 (the search), $2 (its substring pattern) and
+// $3 (its loose pattern, or NULL), takes their headline stats from totals (a
+// query with steam_id, kills, deaths, score and play_seconds) and returns
+// the best $4 with the total number of matches.
+func findPlayersSQL(players, totals string) string {
+	return `
+WITH ranked AS (
+	SELECT steam_id, name, last_seen,
 	       CASE
 	           WHEN name IS NULL THEN NULL
 	           WHEN lower(name) = lower($1::text) THEN 0
@@ -69,11 +72,31 @@ FROM (
 	                AND strpos(` + normaliseSQL(`name`) + `, ` + normaliseSQL(`$1::text`) + `) > 0 THEN 2
 	           WHEN name ILIKE $3::text THEN 3
 	       END AS name_rank
-	FROM player_stats
-) AS ranked
-WHERE name_rank IS NOT NULL
-ORDER BY name_rank, score DESC NULLS LAST, steam_id
+	FROM (` + players + `) AS p
+)
+SELECT r.steam_id::text, r.name, r.name_rank, COALESCE(t.kills, 0)::bigint, COALESCE(t.deaths, 0)::bigint,
+       COALESCE(t.score, 0)::bigint, COALESCE(t.play_seconds, 0)::bigint, r.last_seen::timestamptz,
+       count(*) OVER ()
+FROM ranked r
+LEFT JOIN (` + totals + `) AS t ON t.steam_id = r.steam_id
+WHERE r.name_rank IS NOT NULL
+ORDER BY r.name_rank, t.score DESC NULLS LAST, r.steam_id
 LIMIT $4`
+}
+
+var (
+	// findPlayersV2SQL reads the stats v2 views; last_seen is a timestamptz.
+	findPlayersV2SQL = findPlayersSQL(
+		`SELECT steam_id, name, last_seen FROM v_players`,
+		`SELECT steam_id, kills, deaths, score, play_seconds FROM v_player_lifetime`)
+	// findPlayersOldSQL reads player_stats, where a server has no stats v2.
+	// updated_at is the database's local wall-clock time; casting it to
+	// timestamptz reads it in the session's zone, the server's default, so it
+	// scans as the right instant.
+	findPlayersOldSQL = findPlayersSQL(
+		`SELECT steam_id, name, updated_at AS last_seen FROM player_stats`,
+		`SELECT steam_id, kills, deaths, score, play_time_seconds AS play_seconds FROM player_stats`)
+)
 
 // looseWords splits a search into its words: runs of letters and digits.
 func looseWords(name string) []string {
@@ -96,31 +119,31 @@ func loosePattern(name string) *string {
 
 // PlayerMatch is one player found by a name search, with headline stats.
 type PlayerMatch struct {
-	SteamID         string
-	Name            string
-	NameMatch       string
-	Kills           int64
-	Deaths          int64
-	Score           int64
-	PlayTimeSeconds int64
-	UpdatedAt       *time.Time
+	SteamID     string
+	Name        string
+	NameMatch   string
+	Kills       int64
+	Deaths      int64
+	Score       int64
+	PlaySeconds int64
+	LastSeen    *time.Time
 }
 
 // toMap is the player as find_players lists it, in the same shape as a stats
 // API player so both sources merge the same way.
 func (p PlayerMatch) toMap() map[string]any {
 	m := map[string]any{
-		"steam_id":          p.SteamID,
-		"name":              p.Name,
-		"name_match":        p.NameMatch,
-		"kills":             p.Kills,
-		"deaths":            p.Deaths,
-		"score":             p.Score,
-		"play_time_seconds": p.PlayTimeSeconds,
-		"updated_at":        nil,
+		"steam_id":     p.SteamID,
+		"name":         p.Name,
+		"name_match":   p.NameMatch,
+		"kills":        p.Kills,
+		"deaths":       p.Deaths,
+		"score":        p.Score,
+		"play_seconds": p.PlaySeconds,
+		"last_seen":    nil,
 	}
-	if p.UpdatedAt != nil {
-		m["updated_at"] = p.UpdatedAt.UTC().Format("2006-01-02 15:04:05")
+	if p.LastSeen != nil {
+		m["last_seen"] = p.LastSeen.UTC().Format("2006-01-02 15:04:05")
 	}
 	// The stats API's players get name_md in StatsClient.Get; these don't
 	// pass through it.
@@ -136,7 +159,15 @@ func (d *PostgresStatsDB) FindPlayers(ctx context.Context, schema, name string) 
 	var out []PlayerMatch
 	total := 0
 	err := d.inReadOnlyTx(ctx, schema, func(ctx context.Context, tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, findPlayersSQL,
+		var v2 bool
+		if err := tx.QueryRow(ctx, `SELECT to_regclass('v_player_lifetime') IS NOT NULL`).Scan(&v2); err != nil {
+			return err
+		}
+		query := findPlayersOldSQL
+		if v2 {
+			query = findPlayersV2SQL
+		}
+		rows, err := tx.Query(ctx, query,
 			name, "%"+likeEscaper.Replace(name)+"%", loosePattern(name), maxNameMatches)
 		if err != nil {
 			return err
@@ -147,7 +178,7 @@ func (d *PostgresStatsDB) FindPlayers(ctx context.Context, schema, name string) 
 			var rank int32
 			var count int64
 			if err := rows.Scan(&p.SteamID, &p.Name, &rank, &p.Kills, &p.Deaths, &p.Score,
-				&p.PlayTimeSeconds, &p.UpdatedAt, &count); err != nil {
+				&p.PlaySeconds, &p.LastSeen, &count); err != nil {
 				return err
 			}
 			p.NameMatch = nameMatchKinds[rank]
