@@ -27,6 +27,7 @@
 
 #pragma semicolon 1
 #pragma newdecls required
+#pragma dynamic 65536    // the theater capture's statement buffers and recursive merge
 
 #include <sourcemod>
 #include <sdktools>
@@ -132,6 +133,31 @@ bool  g_closingRound;         // CloseAllAndFlush: the round's last rows (map en
 float g_roundLive;            // engine time play started (round_freeze_end); 0 = not yet
 char  g_roundKey[1024];       // stats_round_id(...) for the current round
 
+// Theater capture (issue #87; see "Theater capture" below)
+#define THEATER_PIECE 7000      // raw JSON per statement; escaped it stays under STMT_MAX
+
+enum struct KvPair
+{
+    char key[64];
+    char value[256];
+    ArrayList block;    // child pairs, or null for a leaf
+}
+
+char g_theaterSections[][] = { "explosives", "weapons", "weapon_upgrades", "player_gear", "player_templates" };
+// The blocks kept per section, as "|name|name|". Must match theater_doc.py's SECTIONS.
+char g_keepBlocks[][] = { "||", "|explosives|ammo_clip|", "|allowed_weapons|excluded_upgrades|", "|weapon_slots|", "|allowed_items|" };
+// gg2_theater_items' category per section; -1: none (classes).
+int  g_theaterCategory[] = { 2, 0, 1, 3, -1 };
+
+bool      g_theaterItemsReady;  // TheaterItems_OnReady fired for this map
+bool      g_theaterCaptured;    // this map's theater has been read (or given up on)
+ArrayList g_theaterParts;       // pending set_config statements
+char      g_theaterCall[4096];  // pending stats_record_theater call, after the round key; "" = none
+
+char g_json[THEATER_PIECE + 64];
+int  g_jsonLen;
+ArrayList g_jsonPieces;
+
 // counterattack in progress
 bool  g_counterActive;
 float g_counterStart;
@@ -232,6 +258,7 @@ public void OnPluginStart()
     g_flushBotClasses = new StringMap();
     g_flushItems    = new StringMap();
     g_sessionStart  = new StringMap();
+    ResetTheaterCapture(true);
 
     // Whole seconds of wall time minus engine uptime; a reload can land a second off, which
     // stats_round_id absorbs.
@@ -294,6 +321,8 @@ public void OnPluginStart()
         for (int client = 1; client <= MaxClients; client++)
             if (IsHuman(client) && HaveRound() && !g_roundOver && GetClientTeam(client) >= TEAM_SPECTATOR)
                 OpenSpan(client, GetClientTeam(client), GetEngineTime());
+        // gg2_theater_items read this map's tables before this load, so its forward will not come.
+        CreateTimer(2.0, Timer_LateTheater);
     }
     for (int client = 1; client <= MaxClients; client++)
         if (IsClientInGame(client))
@@ -306,6 +335,8 @@ public Action Cmd_Status(int args)
                   g_ready, g_disabled, g_db != null, g_mapActive, g_round, g_roundOver, IsLive(),
                   GameRules_GetProp("m_iGameState"), g_bufferedRows, g_stmts.Length, g_plainStmts.Length);
     PrintToServer("[STATS2] round key: %s", g_roundKey);
+    PrintToServer("[STATS2] theater: items_ready=%d captured=%d pending=%d pieces=%d file=%s_%s",
+                  g_theaterItemsReady, g_theaterCaptured, g_theaterCall[0] != '\0', g_theaterParts.Length, g_theater, g_mode);
     for (int client = 1; client <= MaxClients; client++)
         if (IsClientInGame(client) && !IsFakeClient(client))
             PrintToServer("[STATS2] client %d: human=%d team=%d", client, IsHuman(client), GetClientTeam(client));
@@ -740,6 +771,8 @@ void Flush()
 
     if (haveRoundRows)
     {
+        // This map's theater, once: its JSON pieces need no round, its call does (after the rows).
+        AddTheaterPieces(queries);
         char head[1100];
         Format(head, sizeof(head), "WITH r AS (SELECT %s AS id) ", g_roundKey);
         for (int t = 0; t < T_COUNT; t++)
@@ -751,6 +784,7 @@ void Flush()
             Format(stmt, sizeof(stmt), "%s%s", head, body);
             queries.PushString(stmt);
         }
+        AddTheaterCall(queries, head);
         // A round that is over gets its cached results (re)computed with everything written for it,
         // in the same transaction (stats_03_results.sql). It never fails the flush.
         if (g_roundOver || g_closingRound)
@@ -933,11 +967,25 @@ void StartMap(float startedAt)
     cv = FindConVar("mp_theater_override");
     if (cv != null) cv.GetString(g_theater, sizeof(g_theater));
     else g_theater[0] = '\0';
+    // gg2_theater_items may have read this map's tables before this ran.
+    ResetTheaterCapture(false);
+    if (g_theaterItemsReady) CaptureTheater();
+}
+
+public Action Timer_LateTheater(Handle timer)
+{
+    if (g_mapActive && TheaterItem_Ready())
+    {
+        g_theaterItemsReady = true;
+        CaptureTheater();
+    }
+    return Plugin_Stop;
 }
 
 public void OnMapEnd()
 {
     CloseAllAndFlush();
+    ResetTheaterCapture(true);
     g_mapActive  = false;
     g_round      = 0;
     g_lastMapEnd = GetEngineTime();
@@ -2212,4 +2260,572 @@ void EmitWeaponRows(int client, const char[] values)
          ... "reloads = w.reloads + EXCLUDED.reloads, deploys = w.deploys + EXCLUDED.deploys, seconds_drawn = w.seconds_drawn + EXCLUDED.seconds_drawn",
            g_sid[client], values);
     AddStmt(stmt);
+}
+
+// ===================================================================================================
+// Theater capture (issue #87)
+// ===================================================================================================
+//
+// Once per map, the theater the engine loaded is read again from its file and sent to
+// stats_record_theater() (stats_11_theaters.sql) with the map run's first flush, together with the
+// values of the cvars listed in configs/gg2_stats2_cvars.txt.
+//
+// The file is scripts/theaters/<mp_theater_override>_<mode>.theater, or <override>.theater when that
+// does not exist, the order the engine tries them in. KeyValues.ImportFromFile reads it through the
+// engine's file system, so it finds main's workshop copy and merges #base the way the game does.
+// "import" is then resolved within each section the way tools/theater-build does: a definition is
+// merged over the one it imports, recursively, its own keys winning (MergePairs). Only the keys
+// stats_theater_rows reads are kept: every leaf of a definition, and the blocks in g_keepBlocks. A
+// conditional block ("?nightmap") and the definitions inside it are recorded, with the condition, when
+// the game registered them for the map: it registers the block itself as an item named "?nightmap".
+// tools/stats-schema-test/theater_doc.py builds the same document from a file, for the schema tests.
+//
+// Before anything is sent, the names read are checked against gg2_theater_items, which reads the
+// engine's own tables: the same names in each category, or the theater is not recorded for that map
+// (the cvars still are). Engine ids come from gg2_theater_items too.
+//
+// The JSON (~230 KB) is too long for one buffered statement, so it is appended in pieces to the
+// transaction-local setting stats.theater, which stats_record_theater() reads. The pieces go into the
+// first flush that has round rows, because the call names the map run through the round key, and a
+// map run exists only once a round with players in it is written.
+
+
+public void TheaterItems_OnReady()
+{
+    g_theaterItemsReady = true;
+    if (g_mapActive) CaptureTheater();
+}
+
+// Called at the end of StartMap and at map end.
+void ResetTheaterCapture(bool mapEnd)
+{
+    if (g_theaterParts == null) g_theaterParts = new ArrayList(ByteCountToCells(STMT_MAX + 1));
+    g_theaterParts.Clear();
+    g_theaterCall[0] = '\0';
+    g_theaterCaptured = false;
+    if (mapEnd) g_theaterItemsReady = false;
+}
+
+// Adds the pending theater statements to a flush that has round rows: the pieces after the plain
+// statements, the call after the round's own statements.
+void AddTheaterPieces(ArrayList queries)
+{
+    if (g_theaterCall[0] == '\0') return;
+    char stmt[STMT_MAX + 1];
+    for (int i = 0; i < g_theaterParts.Length; i++)
+    {
+        g_theaterParts.GetString(i, stmt, sizeof(stmt));
+        queries.PushString(stmt);
+    }
+}
+
+void AddTheaterCall(ArrayList queries, const char[] head)
+{
+    if (g_theaterCall[0] == '\0') return;
+    char stmt[STMT_MAX + 1];
+    Format(stmt, sizeof(stmt), "%s%s", head, g_theaterCall);
+    queries.PushString(stmt);
+    g_theaterParts.Clear();
+    g_theaterCall[0] = '\0';
+}
+
+void CaptureTheater()
+{
+    if (g_theaterCaptured || g_disabled) return;
+    g_theaterCaptured = true;
+
+    char cvars[1400];
+    BuildCvarJson(cvars, sizeof(cvars));
+
+    char path[PLATFORM_MAX_PATH], file[PLATFORM_MAX_PATH + 8];
+    strcopy(file, sizeof(file), "NULL");
+    if (g_theater[0] == '\0')
+    {
+        LogMessage("[STATS2] mp_theater_override is empty: recording cvars only");
+    }
+    else if (!FindTheaterFile(path, sizeof(path)))
+    {
+        LogError("[STATS2] No theater file for %s (mode %s): recording cvars only", g_theater, g_mode);
+    }
+    else if (ReadTheater(path))
+    {
+        Quote(path, file, sizeof(file));
+    }
+
+    char qcvars[2900];
+    Quote(cvars, qcvars, sizeof(qcvars));
+    Format(g_theaterCall, sizeof(g_theaterCall),
+           "SELECT stats_record_theater((SELECT map_run_id FROM rounds WHERE round_id = (SELECT id FROM r)), %s, %s::jsonb)",
+           file, qcvars);
+}
+
+bool FindTheaterFile(char[] path, int maxlen)
+{
+    Format(path, maxlen, "scripts/theaters/%s_%s.theater", g_theater, g_mode);
+    if (FileExists(path, true)) return true;
+    Format(path, maxlen, "scripts/theaters/%s.theater", g_theater);
+    return FileExists(path, true);
+}
+
+// {"cvar": "value", ...} for the cvars in configs/gg2_stats2_cvars.txt that exist.
+void BuildCvarJson(char[] out, int maxlen)
+{
+    strcopy(out, maxlen, "{");
+    char path[PLATFORM_MAX_PATH], line[256], value[512], piece[900], qname[300], qvalue[600];
+    BuildPath(Path_SM, path, sizeof(path), "configs/gg2_stats2_cvars.txt");
+    File f = OpenFile(path, "r");
+    if (f == null)
+    {
+        LogError("[STATS2] %s missing: no cvars recorded", path);
+        StrCat(out, maxlen, "}");
+        return;
+    }
+    bool first = true;
+    while (f.ReadLine(line, sizeof(line)))
+    {
+        int comment = StrContains(line, "//");
+        if (comment != -1) line[comment] = '\0';
+        TrimString(line);
+        if (line[0] == '\0') continue;
+        ConVar cv = FindConVar(line);
+        if (cv == null) continue;
+        cv.GetString(value, sizeof(value));
+        JsonQuote(line, qname, sizeof(qname));
+        JsonQuote(value, qvalue, sizeof(qvalue));
+        Format(piece, sizeof(piece), "%s%s:%s", first ? "" : ",", qname, qvalue);
+        if (strlen(out) + strlen(piece) + 2 >= maxlen) break;
+        StrCat(out, maxlen, piece);
+        first = false;
+    }
+    delete f;
+    StrCat(out, maxlen, "}");
+}
+
+// A JSON string literal. Bytes outside ASCII become \u00XX (the file read as latin-1, as
+// tools/theater-build reads it), so the JSON is plain ASCII and can be split anywhere.
+void JsonQuote(const char[] s, char[] out, int maxlen)
+{
+    int j = 0;
+    out[j++] = '"';
+    for (int i = 0; s[i] != '\0' && j < maxlen - 8; i++)
+    {
+        int c = s[i] & 0xFF;
+        if (c == '"' || c == '\\')
+        {
+            out[j++] = '\\';
+            out[j++] = c;
+        }
+        else if (c < 0x20 || c >= 0x7F)
+        {
+            Format(out[j], maxlen - j, "\\u%04x", c);
+            j += 6;
+        }
+        else
+        {
+            out[j++] = c;
+        }
+    }
+    out[j++] = '"';
+    out[j] = '\0';
+}
+
+void JsonAppend(const char[] s)
+{
+    int n = strlen(s);
+    if (g_jsonLen + n >= THEATER_PIECE)
+        JsonCut();
+    strcopy(g_json[g_jsonLen], sizeof(g_json) - g_jsonLen, s);
+    g_jsonLen += n;
+}
+
+void JsonCut()
+{
+    if (g_jsonLen == 0) return;
+    g_jsonPieces.PushString(g_json);
+    g_json[0] = '\0';
+    g_jsonLen = 0;
+}
+
+void JsonString(const char[] s)
+{
+    char q[600];
+    JsonQuote(s, q, sizeof(q));
+    JsonAppend(q);
+}
+
+// Reads the theater, checks it, and queues its JSON. False if it is not to be recorded.
+bool ReadTheater(const char[] path)
+{
+    KeyValues kv = new KeyValues("theater");
+    if (!kv.ImportFromFile(path))
+    {
+        LogError("[STATS2] Could not read %s: recording cvars only", path);
+        delete kv;
+        return false;
+    }
+
+    g_jsonPieces = new ArrayList(ByteCountToCells(THEATER_PIECE + 64));
+    g_json[0] = '\0';
+    g_jsonLen = 0;
+    bool ok = true;
+    int counts[sizeof(g_theaterSections)];
+
+    JsonAppend("{");
+    for (int s = 0; s < sizeof(g_theaterSections) && ok; s++)
+    {
+        if (s > 0) JsonAppend(",");
+        JsonString(g_theaterSections[s]);
+        JsonAppend(":[");
+        ok = EmitSection(kv, s, counts[s]);
+        JsonAppend("]");
+    }
+    if (ok)
+    {
+        JsonAppend(",\"teams\":");
+        if (kv.JumpToKey("teams"))
+        {
+            EmitTree(kv);
+            kv.GoBack();
+        }
+        else
+        {
+            JsonAppend("[]");
+        }
+        JsonAppend("}");
+        JsonCut();
+    }
+    delete kv;
+
+    if (ok)
+    {
+        char stmt[STMT_MAX + 1], piece[THEATER_PIECE + 64], quoted[2 * THEATER_PIECE + 64];
+        for (int i = 0; i < g_jsonPieces.Length; i++)
+        {
+            g_jsonPieces.GetString(i, piece, sizeof(piece));
+            Quote(piece, quoted, sizeof(quoted));
+            Format(stmt, sizeof(stmt), "SELECT set_config('stats.theater', COALESCE(current_setting('stats.theater', true), '') || %s, true)", quoted);
+            g_theaterParts.PushString(stmt);
+        }
+        LogMessage("[STATS2] Theater %s read: %d weapons, %d upgrades, %d explosives, %d gear, %d classes (%d statements)",
+                   path, counts[1], counts[2], counts[0], counts[3], counts[4], g_jsonPieces.Length);
+    }
+    delete g_jsonPieces;
+    return ok;
+}
+
+// One section's definitions, import resolved. Checks the names against gg2_theater_items.
+bool EmitSection(KeyValues kv, int s, int &count)
+{
+    count = 0;
+    int category = g_theaterCategory[s];
+    if (!kv.JumpToKey(g_theaterSections[s]))
+    {
+        if (category >= 0 && TheaterItem_Count(view_as<TheaterCategory>(category)) > 0)
+        {
+            LogError("[STATS2] %s: the file has no %s section but the game loaded some: not recording it", g_theater, g_theaterSections[s]);
+            return false;
+        }
+        return true;
+    }
+
+    ArrayList names = new ArrayList(ByteCountToCells(64));
+    ArrayList own   = new ArrayList();           // each definition's own pairs
+    ArrayList done  = new ArrayList();           // its resolved pairs, or null until resolved
+    StringMap index = new StringMap();           // lower-case name -> index
+    ArrayList conds = new ArrayList(ByteCountToCells(64));   // the "?condition" block it is in, or ""
+    char name[64], inner[64];
+    if (kv.GotoFirstSubKey(false))
+    {
+        do
+        {
+            if (kv.GetDataType(NULL_STRING) != KvData_None) continue;
+            kv.GetSectionName(name, sizeof(name));
+            if (name[0] != '?')
+            {
+                AddDefinition(kv, s, name, "", names, own, done, index, conds);
+                continue;
+            }
+            // A conditional block ("?nightmap"). The game registers the block itself as an item of
+            // that name (gear 16 "?nightmap" on test, on a day map), and its definitions only when the
+            // condition holds. Both are taken as conditional: recorded if gg2_theater_items has them.
+            AddDefinition(kv, s, name, name, names, own, done, index, conds);
+            if (kv.GotoFirstSubKey(false))
+            {
+                do
+                {
+                    if (kv.GetDataType(NULL_STRING) != KvData_None) continue;
+                    kv.GetSectionName(inner, sizeof(inner));
+                    AddDefinition(kv, s, inner, name, names, own, done, index, conds);
+                }
+                while (kv.GotoNextKey(false));
+                kv.GoBack();
+            }
+        }
+        while (kv.GotoNextKey(false));
+        kv.GoBack();
+    }
+    kv.GoBack();
+
+    bool ok = true;
+    bool firstOut = true;
+    char value[256], cond[64];
+    for (int i = 0; i < names.Length && ok; i++)
+    {
+        names.GetString(i, name, sizeof(name));
+        conds.GetString(i, cond, sizeof(cond));
+        ArrayList pairs = own.Get(i);
+        if (PairValue(pairs, "IsBase", value, sizeof(value)) && !StrEqual(value, "0") && value[0] != '\0')
+            continue;
+        int id = 0;
+        if (cond[0] != '\0')
+        {
+            // Conditional: recorded only if the game added it for this map. Classes cannot be checked.
+            if (category < 0) continue;
+            id = TheaterItem_Find(view_as<TheaterCategory>(category), name);
+            if (id <= 0) continue;
+        }
+        ArrayList resolved = Resolve(i, own, done, index, names, 0);
+        if (category >= 0 && id <= 0)
+        {
+            id = TheaterItem_Find(view_as<TheaterCategory>(category), name);
+            if (id <= 0)
+            {
+                LogError("[STATS2] %s: %s %s is not in the loaded theater: not recording it (file %s read differently from the game)",
+                         g_theater, g_theaterSections[s], name, g_theaterSections[s]);
+                ok = false;
+                break;
+            }
+        }
+        count++;
+        if (!firstOut) JsonAppend(",");
+        firstOut = false;
+        JsonAppend("[");
+        JsonString(name);
+        if (id > 0)
+        {
+            char num[16];
+            Format(num, sizeof(num), ",%d,", id);
+            JsonAppend(num);
+        }
+        else
+        {
+            JsonAppend(",null,");
+        }
+        EmitPairs(resolved);
+        if (cond[0] != '\0')
+        {
+            JsonAppend(",");
+            JsonString(cond);
+        }
+        JsonAppend("]");
+    }
+    if (ok && category >= 0 && count != TheaterItem_Count(view_as<TheaterCategory>(category)))
+    {
+        LogError("[STATS2] %s: read %d %s, the game loaded %d: not recording it",
+                 g_theater, count, g_theaterSections[s], TheaterItem_Count(view_as<TheaterCategory>(category)));
+        ok = false;
+    }
+
+    for (int i = 0; i < own.Length; i++)
+    {
+        ArrayList pairs = own.Get(i);
+        ArrayList resolved = done.Get(i);
+        if (resolved != null && resolved != pairs) DeletePairs(resolved);
+        DeletePairs(pairs);
+    }
+    delete names;
+    delete own;
+    delete done;
+    delete index;
+    delete conds;
+    return ok;
+}
+
+// Adds the definition at kv's current position, unless one of that name came first (the engine finds
+// the first). cond is the "?condition" block it is in, or "".
+void AddDefinition(KeyValues kv, int s, const char[] name, const char[] cond, ArrayList names, ArrayList own,
+                   ArrayList done, StringMap index, ArrayList conds)
+{
+    char lower[64];
+    strcopy(lower, sizeof(lower), name);
+    StringToLower(lower);
+    int unused;
+    if (index.GetValue(lower, unused)) return;
+    index.SetValue(lower, names.Length);
+    names.PushString(name);
+    conds.PushString(cond);
+    ArrayList pairs = new ArrayList(sizeof(KvPair));
+    LoadPairs(kv, pairs, g_keepBlocks[s], false);
+    own.Push(pairs);
+    done.Push(0);
+}
+
+// The pairs under kv's current section: every leaf, and the blocks named in keep ("|a|b|") with their
+// leaves. With all, every block, to any depth (the teams section).
+void LoadPairs(KeyValues kv, ArrayList out, const char[] keep, bool all)
+{
+    if (!kv.GotoFirstSubKey(false)) return;
+    char lower[70];
+    do
+    {
+        KvPair p;
+        kv.GetSectionName(p.key, sizeof(p.key));
+        if (kv.GetDataType(NULL_STRING) == KvData_None)
+        {
+            if (!all)
+            {
+                Format(lower, sizeof(lower), "|%s|", p.key);
+                StringToLower(lower);
+                if (StrContains(keep, lower) == -1) continue;
+            }
+            p.block = new ArrayList(sizeof(KvPair));
+            // Kept blocks are read one level deep, as stats_theater_rows reads them.
+            if (all) LoadPairs(kv, p.block, keep, true);
+            else LoadLeaves(kv, p.block);
+        }
+        else
+        {
+            kv.GetString(NULL_STRING, p.value, sizeof(p.value));
+            p.block = null;
+        }
+        out.PushArray(p);
+    }
+    while (kv.GotoNextKey(false));
+    kv.GoBack();
+}
+
+void LoadLeaves(KeyValues kv, ArrayList out)
+{
+    if (!kv.GotoFirstSubKey(false)) return;
+    do
+    {
+        if (kv.GetDataType(NULL_STRING) == KvData_None) continue;
+        KvPair p;
+        kv.GetSectionName(p.key, sizeof(p.key));
+        kv.GetString(NULL_STRING, p.value, sizeof(p.value));
+        p.block = null;
+        out.PushArray(p);
+    }
+    while (kv.GotoNextKey(false));
+    kv.GoBack();
+}
+
+// The first leaf named key.
+bool PairValue(ArrayList pairs, const char[] key, char[] value, int maxlen)
+{
+    KvPair p;
+    for (int i = 0; i < pairs.Length; i++)
+    {
+        pairs.GetArray(i, p);
+        if (p.block == null && StrEqual(p.key, key, false))
+        {
+            strcopy(value, maxlen, p.value);
+            return true;
+        }
+    }
+    return false;
+}
+
+// A definition with its import merged in (tools/theater-build's resolve: copy, then merge the
+// resolved import into it). Cached in done; depth guards against an import cycle.
+ArrayList Resolve(int i, ArrayList own, ArrayList done, StringMap index, ArrayList names, int depth)
+{
+    ArrayList cached = done.Get(i);
+    if (cached != null) return cached;
+    ArrayList pairs = own.Get(i);
+    ArrayList result = CopyPairs(pairs);
+    char imp[256];
+    int j;
+    if (depth < 32 && PairValue(pairs, "import", imp, sizeof(imp)))
+    {
+        StringToLower(imp);
+        if (index.GetValue(imp, j) && j != i)
+            MergePairs(result, Resolve(j, own, done, index, names, depth + 1));
+    }
+    done.Set(i, result);
+    return result;
+}
+
+// RecursiveMergeKeyValues (build.merge): each base entry merges into the first entry of this with the
+// same name, else is appended. Leaves are never overwritten, so this side wins.
+void MergePairs(ArrayList self, ArrayList base)
+{
+    KvPair b, d;
+    for (int i = 0; i < base.Length; i++)
+    {
+        base.GetArray(i, b);
+        bool found = false;
+        for (int k = 0; k < self.Length; k++)
+        {
+            self.GetArray(k, d);
+            if (StrEqual(d.key, b.key, false))
+            {
+                if (d.block != null && b.block != null) MergePairs(d.block, b.block);
+                found = true;
+                break;
+            }
+        }
+        if (!found)
+        {
+            if (b.block != null) b.block = CopyPairs(b.block);
+            self.PushArray(b);
+        }
+    }
+}
+
+ArrayList CopyPairs(ArrayList pairs)
+{
+    ArrayList out = new ArrayList(sizeof(KvPair));
+    KvPair p;
+    for (int i = 0; i < pairs.Length; i++)
+    {
+        pairs.GetArray(i, p);
+        if (p.block != null) p.block = CopyPairs(p.block);
+        out.PushArray(p);
+    }
+    return out;
+}
+
+void DeletePairs(ArrayList pairs)
+{
+    if (pairs == null) return;
+    KvPair p;
+    for (int i = 0; i < pairs.Length; i++)
+    {
+        pairs.GetArray(i, p);
+        if (p.block != null) DeletePairs(p.block);
+    }
+    delete pairs;
+}
+
+void EmitPairs(ArrayList pairs)
+{
+    KvPair p;
+    JsonAppend("[");
+    for (int i = 0; i < pairs.Length; i++)
+    {
+        pairs.GetArray(i, p);
+        JsonAppend(i > 0 ? ",[" : "[");
+        JsonString(p.key);
+        JsonAppend(",");
+        if (p.block != null) EmitPairs(p.block);
+        else JsonString(p.value);
+        JsonAppend("]");
+    }
+    JsonAppend("]");
+}
+
+// The current section's whole subtree as pairs.
+void EmitTree(KeyValues kv)
+{
+    ArrayList pairs = new ArrayList(sizeof(KvPair));
+    LoadPairs(kv, pairs, "", true);
+    EmitPairs(pairs);
+    DeletePairs(pairs);
+}
+
+void StringToLower(char[] s)
+{
+    for (int i = 0; s[i] != '\0'; i++)
+        s[i] = CharToLower(s[i]);
 }

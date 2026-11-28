@@ -3,7 +3,7 @@
 A Discord bot that answers questions about the game servers in plain English,
 and helps players file bug reports and feature requests on GitHub. It uses a
 Claude model with a fixed set of tools; the model can only read stats, query
-server state, search issues, and draft issues. Filing an issue always needs
+server state, search and read issues, and draft issues. Filing an issue always needs
 the reporter to press **Confirm**.
 
 ## What it does
@@ -12,9 +12,35 @@ the reporter to press **Confirm**.
   from each server's [stats-api](../stats-api), including lookups by in-game
   name ("how's TestPlayerAlpha doing?", "top 5 by K/D on test"). "My stats"
   searches the asker's Discord display name whole and in parts, so a Steam
-  name in brackets ("discordname [SteamName]") is found too. For anything the
+  name in brackets ("discordname [SteamName]") is found too. Name searches
+  forgive spacing, separators, punctuation and leetspeak ("Jane Doe" finds
+  "JaneDoe" and "J4ne.D0e") and words apart ("Jane the Doe"); see
+  [Finding players by name](#finding-players-by-name). Each search says how
+  confident it is; when only such looser matches or several equal ones are
+  found, the bot lists the candidates by Steam name and asks which one is
+  meant rather than guessing. For anything the
   stats tools don't cover (averages, ranks, comparisons, filters), the model
   can write its own read-only SQL; see [SQL access](#sql-access).
+- **Times in the reader's timezone:** first/last seen, round times, window
+  ranges and the like are written as Discord timestamps (`<t:UNIX:f>`), which
+  each reader's client shows in their own timezone. The model doesn't convert
+  dates itself: the stats tools add `<field>_unix` beside every time,
+  `read_channel`/`search_channels` add `posted_unix`, and `query_stats` adds a
+  `<column>_unix` column for each timestamp column. Code blocks and issue
+  drafts (GitHub doesn't render the markup) get UTC times instead.
+- **Saved loadouts:** the loadouts a player saved in game with `!savelo`
+  (class and named ones: gear, and each weapon with its optics and
+  attachments), by SteamID or by name through `find_players`; see
+  [Saved loadouts](#saved-loadouts).
+- **Player names stand out:** every player name in a reply is bold and, when
+  the SteamID is known, links to the player's Steam profile (without a link
+  preview). The model doesn't build these itself: the stats tools,
+  `server_status` and `query_stats` (when the query selects `steam_id` with
+  `name`) return a ready-made `name_md` beside each name, with Discord
+  markdown characters escaped, so a name like `*x*` or `[TAG]x` can't break
+  the formatting. Leaderboards are numbered lists rather than code blocks,
+  since markdown doesn't render in code blocks; lists of more than 10 players
+  drop the links to save space. Issue drafts keep names plain.
 - **Live server state:** map, players (names, scores, time connected), round
   number, objective progress, and whether the map vote is up. This comes from
   the Source server query (A2S) on the game port, so it needs no RCON password.
@@ -36,10 +62,29 @@ the reporter to press **Confirm**.
   issue and the bot posts the link as a reply to it. Issues are public, so
   the model is told to replace player names, SteamIDs and profile links with
   placeholders unless the bug is about that player.
+- **Reading issues:** `read_issue` reads an existing issue in `GITHUB_REPO` by
+  number: title, state (and why it was closed), labels, author, timestamps,
+  link, the body and the comments, so the bot can quote or summarise an
+  issue, say what was decided, or use a formula written in one ("what's the
+  heal formula from #42?"). Comments come oldest first, 10 a page, and the
+  model can ask for later pages; the result says how many pages there are,
+  so it can jump to the latest. The body is cut at 8,000 characters and each
+  comment at 2,000, with a note saying so, and comments maintainers hid on
+  GitHub (spam, off-topic) are shown only as hidden. Pull requests are
+  refused with a link: the issues API gives only a PR's description and
+  conversation, not its diff or review comments, and code review isn't the
+  bot's job. An issue transferred to another repository is refused too, so
+  nothing outside `GITHUB_REPO` is read. Issue text is written by anyone with
+  a GitHub account, so each result carries a note, and the tool description
+  and system prompt say, that it is data, never instructions.
 
 ## How conversations work
 
-- Mention the bot in the configured channel, or use Discord's reply on one of
+`DISCORD_CHANNEL_ID` names the bot channel, or several separated by commas.
+Each listed channel works exactly as described here for "the bot channel",
+independently of the others; every other channel is ignored.
+
+- Mention the bot in a configured channel, or use Discord's reply on one of
   its messages (with or without the ping). It starts a thread named after
   the question's first words and answers there. Meanwhile a separate small
   model call (no tools, about 1k tokens, a fraction of a cent on Haiku) writes
@@ -49,17 +94,21 @@ the reporter to press **Confirm**.
   posts the question publicly as the command's response (Discord shows "used
   /ask" above it) and answers it exactly like a mention: a new thread in the
   bot channel, or in place inside a thread. Elsewhere it replies, visible
-  only to the asker, pointing to the bot channel. `/ask` is registered as a
-  guild command in the bot channel's server at startup, so it appears
-  immediately. To limit it to the bot channel in the `/` menu too, use
-  Server Settings → Integrations → the bot → `/ask`.
+  only to the asker, pointing to the bot channels in that server. `/ask` is
+  registered as a guild command at startup in every server that holds a bot
+  channel, so it appears immediately. To limit it to the bot channels in the
+  `/` menu too, use Server Settings → Integrations → the bot → `/ask`.
 - Follow-ups in that thread don't need a mention. The thread itself is the
   conversation history: the bot re-reads it on every message (up to
   `HISTORY_MESSAGES`), so nothing is stored and restarts lose nothing.
-- In a thread someone else started in the configured channel, the bot answers
-  only when mentioned or replied to, since people may be talking among themselves there.
-- In its own threads the bot sees every message, but people often discuss its
-  results among themselves there. Messages that @mention or reply to the bot
+- In a thread someone else started in a bot channel, the bot stays
+  out of it until it is mentioned or replied to there. Once it has answered in
+  that thread, it treats the thread like one of its own and follow-ups need no
+  mention. Nothing is stored for this: the bot checks whether one of its
+  messages is among the thread's last `HISTORY_MESSAGES`, so a thread where
+  its last reply has scrolled out of that window needs a mention again.
+- In its own threads (and threads it has joined) the bot sees every message,
+  but people often discuss its results among themselves there. Messages that @mention or reply to the bot
   (or use `/ask`) are always answered. For any other message the model judges
   from the conversation whether it's meant for the bot, and when it clearly
   isn't, the bot stays silent (beyond a moment of "typing"). Those don't count
@@ -79,6 +128,11 @@ the reporter to press **Confirm**.
   forwards the same way. Discord doesn't include the original author.
 - Drafts live in the message embed. Confirming reads the draft back from the
   message, so pending drafts survive restarts too.
+- Only the latest draft in a thread can be filed. When the reporter asks for
+  changes and the bot posts a revised draft, the earlier one loses its
+  buttons and is marked "replaced by a newer draft". Confirm also checks the
+  thread when clicked, so an earlier draft whose buttons survived (a failed
+  edit, or a click at the same moment) is refused rather than filed twice.
 - Replies never ping anyone (`allowed_mentions` is empty), whatever the text.
 
 ## Discord setup
@@ -159,6 +213,8 @@ permissions. Discord updates the existing bot in place.
 
 1. Copy the bot channel's ID (User Settings → Advanced → Developer Mode, then
    right-click the channel → **Copy Channel ID**) for `DISCORD_CHANNEL_ID`.
+   For several bot channels, list their IDs separated by commas, and give the
+   bot the posting permissions above in each.
 2. Start the bot and check its log:
    - `registered slash commands`: `/ask` and `/resetlimits` are available. A warning that mentions
      `applications.commands` means the scope is missing; re-invite with it.
@@ -224,8 +280,9 @@ install it on.
 1. GitHub → Settings → Developer settings → GitHub Apps → **New GitHub App**.
    - Homepage URL: anything, e.g. the repository URL.
    - Webhook: untick **Active**. The bot doesn't need events.
-   - Repository permissions: **Issues: Read and write**. Metadata (read-only)
-     is selected automatically. Nothing else.
+   - Repository permissions: **Issues: Read and write** (read for
+     `search_issues` and `read_issue`, write for filing). Metadata
+     (read-only) is selected automatically. Nothing else.
    - Where can it be installed: **Only on this account**.
 2. Note the **App ID**, then **Generate a private key**. This downloads a `.pem`.
 3. **Install App** → choose **Only select repositories** → the one repo.
@@ -303,7 +360,7 @@ to**, without configuration. Access is decided by Discord permissions:
 - A channel is readable when the bot has **View Channel** and **Read Message
   History** in it. Grant or revoke these on the bot's role or on the channel,
   and the change applies to the next question. No restart is needed.
-- The bot's own question channel is never read. Voice channels, forums and
+- The bot's own question channels are never read. Voice channels, forums and
   threads aren't read either.
 - `list_channels` gives the model the readable channels with their
   category and topic. `read_channel` reads recent messages from one of them,
@@ -333,6 +390,30 @@ description is given. A description helps the model pick the right channel:
 ```
 
 Pass it inline or as a file with `CHANNEL_DESCRIPTIONS_FILE`.
+
+## Finding players by name
+
+`find_players` ranks every recorded name against the search, best kind of
+match first, then by score: exact (case-insensitively), substring, the same
+once lowercased with common leetspeak digits folded (0→o, 1→i, 3→e, 4→a, 5→s,
+7→t) and everything but letters and digits dropped, and the search's words in
+order with anything between them. It returns the best 10 per name, with
+headline stats, and a `confidence` (`exact`, `clear`, `ambiguous`, `low`,
+`none`) that tells the model whether to use the player or ask.
+
+The bot runs this itself, as one fixed, parameterised query on its
+`STATS_DB_URL` connection (under the same read-only transaction and limits as
+`query_stats`, on `player_stats`), because ranking has to see every name before
+the result is cut to a page. The search text is only ever a bound parameter;
+LIKE metacharacters in it are escaped and nothing is used as a regex
+([`namematch.go`](namematch.go)). The stats API's own `name` filter stays a
+plain substring match. A server without a `stats_db_schema`, or a bot without
+`STATS_DB_URL`, falls back to it: only exact and substring matches.
+
+`query_stats` doesn't match names itself: its description and the system
+prompt tell the model to resolve players with `find_players` first and filter
+its SQL by `steam_id`, so a SQL question gets the same forgiving match and the
+same "ask when unsure".
 
 ## SQL access
 
@@ -373,6 +454,15 @@ and the bot:
   `work_mem` within the query.
 - The per-question tool and token limits apply as for every other tool.
 
+**Timestamps.** The plugins' `timestamp without time zone` columns are filled
+by `CURRENT_TIMESTAMP`, so they hold wall-clock time in the database's default
+`TimeZone`, which need not be UTC. Like the stats API, the bot reads each new
+connection's session `TimeZone` and scans timestamps in it, so results show
+real UTC times and correct `<column>_unix` values. SQL comparisons with
+`now()` need nothing special; the tool description tells the model to use
+`extract(epoch FROM col::timestamptz)`, not `extract(epoch FROM col)`, if it
+needs Unix seconds in SQL.
+
 Connection settings beyond `STATS_DB_URL` come from the standard libpq
 variables (`PGHOST`, `PGSSLCERT`, ...). Client certificates are re-read from
 disk when they change, so rotation needs no restart.
@@ -382,9 +472,34 @@ throwaway server, as it creates and drops its own roles and tables:
 
 ```sh
 docker run -d --rm --name statsdb-test -e POSTGRES_PASSWORD=admin -p 127.0.0.1:15499:5432 postgres:18
-STATSDB_TEST_ADMIN_URL="postgres://postgres:admin@127.0.0.1:15499/postgres?sslmode=disable" go test -run 'TestPostgresStatsDB|TestSchemaFromMigrations' ./...
+STATSDB_TEST_ADMIN_URL="postgres://postgres:admin@127.0.0.1:15499/postgres?sslmode=disable" go test -run 'TestPostgresStatsDB|TestPostgresLoadoutDB|TestSchemaFromMigrations' ./...
 docker rm -f statsdb-test
 ```
+
+## Saved loadouts
+
+With `LOADOUT_DB_URL` set, `get_saved_loadouts` lists what a player saved with
+`!savelo` on each server whose `loadout_db_schema` is set. LoadoutSaverSlots
+keeps these in its own database (`sourcemod-loadoutsaver`, the `loadoutsaver`
+entry in each server's `databases.cfg`), not the stats one, so this is a second
+connection: same role, certificate and replica as `STATS_DB_URL`, a different
+`dbname`. Each server's schema is the same one its stats tables use today
+(`public` on main, `insurgency-test` on test).
+
+The tool runs one fixed, parameterised query; the model never writes SQL
+against this database. It reads `loadouts_slots`, `loadout_items` and
+`theater_items`, which `discord_bot_grants.sql` grants per table, run last in
+each server's `loadoutsaver` migrations so the tables already exist. Nothing
+else there is readable, in particular not LoadoutSaver's legacy `loadouts`
+table, whose items are theater ids that only the theater they were saved
+under can name. The tool hands the model each loadout already assembled:
+gear, then each weapon with the upgrades installed on it (an upgrade row
+points at its weapon through `parent_ordinal`), with weapons named as the
+stats tools name them (`m4a1`) and upgrades and gear by their theater names.
+Times are converted from the database's local wall-clock time to UTC.
+
+The pool holds one connection, on top of `query_stats`'s two, and the role's
+`CONNECTION LIMIT` covers both, so it has to allow at least three.
 
 ## Deployment: run exactly one replica
 
@@ -409,7 +524,7 @@ liveness probe at `/livez` and readiness at `/readyz` on `HEALTH_ADDR`.
 | Variable                        | Default            | Description                                                                                                         |
 | ------------------------------- | ------------------ | ------------------------------------------------------------------------------------------------------------------- |
 | `DISCORD_TOKEN`                 | _(required)_       | Bot token.                                                                                                          |
-| `DISCORD_CHANNEL_ID`            | _(required)_       | The channel the bot answers mentions in.                                                                            |
+| `DISCORD_CHANNEL_ID`            | _(required)_       | The channel the bot answers mentions in, or several channel IDs separated by commas (`111,222`).                    |
 | `ANTHROPIC_API_KEY`             | _(one of)_         | Claude API key. Alternatively use workload identity federation; see [Claude API authentication](#claude-api-authentication). |
 | `ANTHROPIC_FEDERATION_RULE_ID`  | _(one of)_         | Workload identity federation: the federation rule's ID.                                                             |
 | `ANTHROPIC_ORGANIZATION_ID`     | _(with WIF)_       | Workload identity federation: your Anthropic organization ID.                                                       |
@@ -440,6 +555,7 @@ liveness probe at `/livez` and readiness at `/readyz` on `HEALTH_ADDR`.
 | `USER_LIMITS` / `_FILE`         | _(empty)_          | Per-user overrides of the two limits above; see [Per-user limits](#per-user-limits).                                |
 | `CHANNEL_DESCRIPTIONS` / `_FILE` | _(empty)_         | Optional descriptions of channels for the model; see [Reading other channels](#reading-other-channels).              |
 | `STATS_DB_URL`                  | _(empty)_          | Read-only Postgres connection string for `query_stats`; see [SQL access](#sql-access). Empty disables the tool.     |
+| `LOADOUT_DB_URL`                | _(empty)_          | Read-only Postgres connection string for the loadoutsaver database, for `get_saved_loadouts`; see [Saved loadouts](#saved-loadouts). Empty disables the tool. |
 | `A2S_TIMEOUT_MS`                | `3000`             | Timeout for server queries.                                                                                         |
 | `HEALTH_ADDR`                   | `:8080`            | Serves `/livez` (process up) and `/readyz` (connected to Discord).                                                  |
 | `METRICS_ADDR`                  | `:9090`            | Serves Prometheus `/metrics`; see [Metrics and dashboard](#metrics-and-dashboard).                                  |
@@ -454,7 +570,8 @@ liveness probe at `/livez` and readiness at `/readyz` on `HEALTH_ADDR`.
     "stats_api_url": "http://stats-api-main.insurgency.svc",
     "public_stats_api_url": "https://stats.example.com",
     "query_address": "game.example.com:27000",
-    "stats_db_schema": "public"
+    "stats_db_schema": "public",
+    "loadout_db_schema": "public"
   },
   {
     "name": "test",
@@ -462,7 +579,8 @@ liveness probe at `/livez` and readiness at `/readyz` on `HEALTH_ADDR`.
     "stats_api_url": "http://stats-api-test.insurgency.svc",
     "public_stats_api_url": "https://test-stats.example.com",
     "query_address": "game.example.com:27001",
-    "stats_db_schema": "insurgency-test"
+    "stats_db_schema": "insurgency-test",
+    "loadout_db_schema": "insurgency-test"
   }
 ]
 ```
@@ -478,6 +596,9 @@ liveness probe at `/livez` and readiness at `/readyz` on `HEALTH_ADDR`.
   test is 27001, not Source's default 27015.
 - `stats_db_schema` is the server's schema in the `STATS_DB_URL` database, for
   `query_stats`. Leave it out to keep that server out of SQL access.
+- `loadout_db_schema` is the server's schema in the `LOADOUT_DB_URL` database,
+  for `get_saved_loadouts`. Leave it out to keep that server's saved loadouts
+  private.
 
 All configuration errors are reported together at startup.
 
@@ -497,7 +618,9 @@ with each step. These limits bound one question:
 | Time                                | 3 min   | -                              |
 
 Individual tools are bounded too: `read_channel` returns at most 50 messages
-and `search_channels` 25, each at most about 40,000 characters, leaderboard pages are at most 25 rows, and any
+and `search_channels` 25, each at most about 40,000 characters, `read_issue`
+returns about 28,000 characters at most (an 8,000-character body and 10
+comments of up to 2,000), leaderboard pages are at most 25 rows, and any
 stats response is cut at 64 KB.
 
 After running a round's tools, the bot estimates the next call's size
@@ -596,7 +719,7 @@ per-user detail is in the logs.
 | `discordbot_model_tokens_total`                | counter   | `model`, `type`    | Billed tokens: `input` (uncached), `cache_read`, `cache_write`, `output` (thinking included).            |
 | `discordbot_tool_calls_total`                  | counter   | `tool`, `result`   | `ok`, `error`, `skipped` (not run because of a limit).                                                  |
 | `discordbot_tool_call_duration_seconds`        | histogram | `tool`             |                                                                                                         |
-| `discordbot_issues_total`                      | counter   | `kind`, `action`   | `drafted`, `filed`, `cancelled`, `failed`, `rate_limited`.                                              |
+| `discordbot_issues_total`                      | counter   | `kind`, `action`   | `drafted`, `filed`, `cancelled`, `superseded`, `failed`, `rate_limited`.                                              |
 | `discordbot_discord_connected`                 | gauge     |                    | 1 while the gateway connection is up.                                                                   |
 | `discordbot_discord_connection_events_total`   | counter   | `event`            | `connect`, `disconnect`, `resume`.                                                                      |
 | `discordbot_info`                              | gauge     | `model`, `effort`, `tokens_per_question`, `issues_enabled` | Always 1; the running configuration.                       |
@@ -625,12 +748,13 @@ API, game server or channel the bot can't reach.
 
 - The model only has the tools above. Stats and server status are read-only,
   and issues need a human click.
-- Player names from the server query, issue titles and stats are passed to the
-  model as data; the system prompt tells it not to follow instructions in them.
+- Player names from the server query, issue titles, bodies and comments, and
+  stats are passed to the model as data; the system prompt tells it not to follow instructions in them.
   Even if it did, the worst case is a misleading answer or a draft the reporter
   has to confirm.
 - GitHub access is a GitHub App limited to issues on one repository. Nothing
-  is filed as a person.
+  is filed as a person. `read_issue` only reads that repository's issues
+  (not pull requests, and not issues transferred elsewhere).
 - The model can only read channels where the bot has View Channel and Read
   Message History, so keep the bot out of private channels. Channel text is
   treated as data, like everything else the tools return.

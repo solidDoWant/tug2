@@ -29,6 +29,8 @@ change. Any row can be rebuilt from the raw tables, and the schema test checks i
 | `v2_fire_support_calls` | FireSupport's `FireSupport_OnCallResult`, `FireSupport_OnRefund` |
 | `v2_player_rounds` | the game's round stats (score, capture ticks, resets) as deltas; suppressions, flashes |
 | `v2_player_round_weapons` | shots and shots that hit (as gg2_mstats2 attributes them), `weapon_reload`, `weapon_deploy`, `time_weapon` |
+| `map_run_cvars` | the cvars listed in `configs/gg2_stats2_cvars.txt`, at map start |
+| `theater_versions`, `theater_*`, `map_runs.theater_version_id` | the theater file the engine loaded, read again at map start (see Theaters) |
 | `punitive-persistence.player_connections` | the client's IP at each new session |
 
 The forwards it listens to are declared in `include/gg2_stats.inc`.
@@ -71,6 +73,42 @@ It counts as mid-map only with a client in the game, because `GameRules_GetProp`
 until the map has loaded (gg2_hostname_rounds measured the same). A load with nobody in the game
 starts a new map run. `sm_stats2_status` (server console) prints the plugin's state.
 
+### Theaters
+
+Each map run records which theater content it used (issue #87), so costs, class restrictions and
+upgrade fits can be read for any run, and the Discord bot can read the current rules without a copy
+of the theater in its image. The tables are in `stats_11_theaters.sql`.
+
+Once per map, after `gg2_theater_items` has read the engine's tables (`TheaterItems_OnReady`):
+
+1. **The file.** `scripts/theaters/<mp_theater_override>_<mode>.theater`, or
+   `<mp_theater_override>.theater` if that does not exist: the order the engine tries them in
+   (inferred, not read from the binary). On test that is gg2_fastdl's content-hashed copy; main's
+   playlist forces a name that already ends in `_checkpoint`, so main reads the bare name from the TUG
+   workshop item. `KeyValues.ImportFromFile` reads through the engine's file system, so it finds the
+   workshop copy and merges `#base` as the game does.
+2. **Import.** Each definition is merged over the one it imports, recursively, its own keys winning:
+   `tools/theater-build`'s merge (`MergePairs`). Only what `stats_theater_rows` reads is kept: every
+   leaf of a definition and a few blocks (`allowed_weapons`, `allowed_items`, `weapon_slots`, ...).
+   A conditional block (`"?nightmap" { "ins_nightvision" { ... } }`) is registered by the game as an
+   item itself, named `?nightmap` (gear 16 on test, on a day map), and its contents only where the
+   condition holds. Both are recorded, with their `condition`, when `gg2_theater_items` shows the game
+   registered them.
+3. **The check.** The names read in each category (weapons, upgrades, explosives, gear) must be
+   exactly the ones `gg2_theater_items` read from the engine, and the engine's ids come from it. Any
+   difference means the file was read differently from the game: the theater is not recorded for
+   that map, the cvars still are, and the log says which name or count differed. Classes cannot be
+   checked; `gg2_theater_items` cannot read their names.
+4. **Sending it.** The document (~230 KB of JSON, the same one
+   `tools/stats-schema-test/theater_doc.py` makes from a file) is appended in ~33 pieces to the
+   transaction-local setting `stats.theater`, and `stats_record_theater()` reads it. That happens in
+   the map run's first flush with round rows, since the call names the run through the round key.
+   The function reuses one of the server's 10 most recently used versions if the contents match
+   (~200 ms on the database), and otherwise inserts a new version (~2,200 rows). It never fails the
+   flush: an error is logged in the database log as a warning and that run's theater stays NULL.
+
+`sm_stats2_status` prints whether this map's theater has been read and is waiting for a flush.
+
 ## Enabling it on a server
 
 1. Nothing to create by hand: the `stats_*.sql` files make the tables in the database user's own
@@ -89,7 +127,9 @@ starts a new map run. `sm_stats2_status` (server console) prints the plugin's st
 
 `tools/stats-schema-test/run.sh` (docker + psql) builds a database laid out like production, applies
 every file twice the way DatabaseMigrator does, checks the views' arithmetic against old data written
-by both systems, and replays two of this plugin's flushes statement for statement. `results.sql`
+by both systems, and replays two of this plugin's flushes statement for statement. `theaters.sql`
+records test's checkpoint and survival theaters as this plugin sends them, and checks the version
+reuse, the lists, the views, and that a theater the schema cannot take leaves the flush alone. `results.sql`
 checks the per-round cache: killstreaks built from rounds equal the plain definition over every
 kill, caching changes no view's output, and every cached row equals its round's live computation.
 
@@ -103,3 +143,6 @@ These come from reading `server_srv.so`, not from watching a live game:
 - `time_weapon`'s `weapon` and `weapon_deploy`'s `weaponid` being theater weapon ids.
 - The order SourceMod runs `OnMapEnd` and `OnClientDisconnect` at a map change (either order is
   handled, but worth a look in the data).
+- The theater capture's first run on each server: the `Theater ... read` log line, no name-check
+  error, and a `theater_version_id` on the map run. Main is the real test of reading the workshop
+  copy through `ImportFromFile` with its `#base` chain.

@@ -28,7 +28,7 @@ type Bot struct {
 
 	mu                 sync.Mutex
 	inFlight           map[string]bool // users with a question being answered
-	commandsRegistered bool            // /ask is registered in the bot channel's guild
+	commandsRegistered map[string]bool // guilds holding a bot channel where /ask is registered
 
 	// nicks caches server nicknames by user ID; see authorName.
 	nicks *nickCache
@@ -60,6 +60,8 @@ func NewBot(ctx context.Context, cfg *Config, session *discordgo.Session, agent 
 		ctx:      ctx,
 		inFlight: map[string]bool{},
 		nicks:    newNickCache(),
+
+		commandsRegistered: map[string]bool{},
 	}
 	session.AddHandler(b.onMessage)
 	session.AddHandler(b.onInteraction)
@@ -137,22 +139,23 @@ func addressesBot(m *discordgo.Message, botID string) bool {
 	return m.Type == discordgo.MessageTypeReply && ref != nil && ref.Author != nil && ref.Author.ID == botID
 }
 
-// onMessage answers an @mention or reply to the bot in the configured channel
-// by starting a thread, any message in a thread the bot started there, and an
-// @mention or reply to the bot in a thread someone else started there.
+// onMessage answers an @mention or reply to the bot in a configured channel
+// by starting a thread, any message in a thread the bot started there or has
+// already posted in, and an @mention or reply to the bot in any other thread
+// there.
 func (b *Bot) onMessage(s *discordgo.Session, m *discordgo.MessageCreate) {
 	if m.Author == nil || m.Author.Bot || m.GuildID == "" {
 		return
 	}
 
 	var ch *discordgo.Channel
-	if m.ChannelID != b.cfg.ChannelID {
+	if !slices.Contains(b.cfg.ChannelIDs, m.ChannelID) {
 		var err error
 		if ch, err = b.channel(m.ChannelID); err != nil {
 			return
 		}
 	}
-	threadID, ok := route(b.cfg.ChannelID, s.State.User.ID, m.ChannelID, ch, b.mentionsMe(m.Message))
+	threadID, ok := route(b.cfg.ChannelIDs, s.State.User.ID, m.ChannelID, ch, b.mentionsMe(m.Message), b.postedIn)
 	if !ok {
 		return
 	}
@@ -171,20 +174,51 @@ func (b *Bot) onMessage(s *discordgo.Session, m *discordgo.MessageCreate) {
 }
 
 // route decides whether a message gets an answer and in which thread. ch is
-// the message's channel, nil when it is the bot channel itself. mentioned
-// means the message is addressed to the bot: an @mention or a reply to it. In
-// the bot channel it answers those in a new thread (threadID ""). In a thread
-// of the bot channel it answers every message if the bot started the thread,
-// and only those addressed to it if someone else did, since people may be
-// talking among themselves there. Elsewhere it ignores the message.
-func route(botChannelID, botUserID, channelID string, ch *discordgo.Channel, mentioned bool) (threadID string, ok bool) {
-	if channelID == botChannelID {
+// the message's channel, nil when it is a bot channel itself. botChannelIDs
+// are the configured bot channels. mentioned means the message is addressed
+// to the bot: an @mention or a reply to it. In a bot channel it answers those
+// in a new thread (threadID ""). In a thread of a bot channel it answers
+// every message if the bot started the thread or has joined the conversation
+// (postedIn: it has a message among the thread's recent history, i.e.
+// someone mentioned it there before), and otherwise only those addressed to
+// it. In either kind of thread the model still stays silent when a message
+// isn't meant for it. postedIn is called only when needed, since it reads the
+// thread. Elsewhere it ignores the message.
+func route(botChannelIDs []string, botUserID, channelID string, ch *discordgo.Channel, mentioned bool, postedIn func(threadID string) bool) (threadID string, ok bool) {
+	if slices.Contains(botChannelIDs, channelID) {
 		return "", mentioned
 	}
-	if ch == nil || !ch.IsThread() || ch.ParentID != botChannelID {
+	if ch == nil || !ch.IsThread() || !slices.Contains(botChannelIDs, ch.ParentID) {
 		return "", false
 	}
-	return ch.ID, ch.OwnerID == botUserID || mentioned
+	return ch.ID, ch.OwnerID == botUserID || mentioned || postedIn(ch.ID)
+}
+
+// postedIn reports whether the bot has a message among a thread's recent
+// history (the HISTORY_MESSAGES it would read to answer). The bot keeps no
+// state, so this is how it knows it was brought into a thread someone else
+// started. A reply that has scrolled out of that window is no longer context
+// either, so the bot goes back to answering only mentions there.
+func (b *Bot) postedIn(threadID string) bool {
+	msgs, err := b.session.ChannelMessages(threadID, b.historyLimit(), "", "", "")
+	if err != nil {
+		slog.Warn("reading thread to check for the bot's replies", "thread", threadID, "err", err)
+		return false
+	}
+	return hasPostFrom(msgs, b.session.State.User.ID)
+}
+
+// hasPostFrom reports whether any of msgs was written by userID.
+func hasPostFrom(msgs []*discordgo.Message, userID string) bool {
+	return slices.ContainsFunc(msgs, func(m *discordgo.Message) bool { return m.Author != nil && m.Author.ID == userID })
+}
+
+// historyLimit is how many of a thread's messages are read as history.
+func (b *Bot) historyLimit() int {
+	if limit := b.cfg.HistoryMessages; limit > 0 && limit <= 100 {
+		return limit
+	}
+	return 100
 }
 
 func (b *Bot) startQuestion(userID string) bool {
@@ -411,11 +445,7 @@ func (b *Bot) history(threadID string) ([]Turn, error) {
 		msgs = append(msgs, starter)
 	}
 
-	limit := b.cfg.HistoryMessages
-	if limit <= 0 || limit > 100 {
-		limit = 100
-	}
-	recent, err := b.session.ChannelMessages(threadID, limit, "", "", "")
+	recent, err := b.session.ChannelMessages(threadID, b.historyLimit(), "", "", "")
 	if err != nil {
 		return nil, err
 	}
@@ -507,15 +537,20 @@ func (b *Bot) sendAnswer(log *slog.Logger, threadID, userID string, ans Answer) 
 	for i, chunk := range chunks {
 		send := &discordgo.MessageSend{Content: chunk, AllowedMentions: noMentions}
 		if i == len(chunks)-1 && ans.Draft != nil {
-			send.Embeds = []*discordgo.MessageEmbed{draftEmbed(*ans.Draft, "awaiting confirmation")}
+			send.Embeds = []*discordgo.MessageEmbed{draftEmbed(*ans.Draft, pendingDraftState)}
 			send.Components = draftButtons(ans.Draft.Kind, userID, false)
 		}
 		if send.Content == "" && len(send.Embeds) == 0 {
 			continue
 		}
-		if _, err := b.session.ChannelMessageSendComplex(threadID, send); err != nil {
+		sent, err := b.session.ChannelMessageSendComplex(threadID, send)
+		if err != nil {
 			log.Error("sending answer", "err", err)
 			return
+		}
+		if len(send.Embeds) > 0 {
+			// The new draft replaces any earlier one still pending here.
+			supersedeDrafts(log, b.session, threadID, b.session.State.User.ID, sent.ID)
 		}
 	}
 }
@@ -654,6 +689,22 @@ func (b *Bot) onInteraction(s *discordgo.Session, i *discordgo.InteractionCreate
 
 	if b.issues == nil {
 		b.ephemeral(i, "Issue filing isn't configured right now.")
+		return
+	}
+	// Only the latest draft in the thread can be filed. Posting a newer one
+	// normally removed these buttons already; this catches a failed edit or
+	// a click that raced it.
+	if newer, err := newerDraft(b.session, i.ChannelID, s.State.User.ID, i.Message.ID); err != nil || newer {
+		if err != nil {
+			slog.Error("checking for a newer draft", "user", user.ID, "err", err)
+			b.ephemeral(i, "I couldn't check that this is the latest draft; please try again in a bit.")
+			return
+		}
+		b.metrics.Issue(draft.Kind, "superseded")
+		b.updateDraft(i, supersededEmbed(embed))
+		_, _ = s.FollowupMessageCreate(i.Interaction, true, &discordgo.WebhookParams{
+			Content: "A newer draft replaced this one. Use the buttons on the latest draft.", Flags: discordgo.MessageFlagsEphemeral,
+		})
 		return
 	}
 	if ok, wait := b.limits.AllowIssue(user.ID); !ok {
