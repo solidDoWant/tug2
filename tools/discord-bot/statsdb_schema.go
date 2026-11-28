@@ -36,7 +36,10 @@ const schemaDocLoading = "The table descriptions haven't loaded yet. List the ta
 
 const (
 	schemaDocHeader = "Tables (PostgreSQL; each server has its own copy, selected by the server parameter, so never schema-qualify names). " +
-		"Each table and column is described below; timestamps are shown in UTC."
+		"Each table and column is described below. timestamptz columns (the stats v2 tables) are exact instants; timestamp (without time zone) columns " +
+		"(the old stats tables and the other plugins') hold the database's local wall-clock time, not UTC. Results show both converted to UTC, " +
+		"and every timestamp column in a result also comes as <column>_unix (Unix seconds), appended after your columns. " +
+		"Comparing them with now() in SQL works as is; for Unix seconds in SQL use extract(epoch FROM col::timestamptz), never extract(epoch FROM col)."
 	schemaDocFooter = "Where the v_* views exist (stats v2), use them for any total: v_player_lifetime for all-time totals, v_player_round_stats summed over at for a period, " +
 		"v_kills (not kills) for counting deaths by kind; nothing derived is stored in the tables. Otherwise counts are lifetime totals per server. " +
 		"For K/D, divide by NULLIF(deaths, 0) and say how you treated players with no deaths; " +
