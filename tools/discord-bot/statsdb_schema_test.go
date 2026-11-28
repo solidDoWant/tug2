@@ -118,20 +118,24 @@ func TestRefreshQueryStatsDoc(t *testing.T) {
 	}
 }
 
-// grantedTables reads the allowed table list from discord_bot_grants.sql.
+// grantedTables reads the table lists from discord_bot_grants.sql: the ones
+// granted everywhere, the old stats tables and the stats v2 ones (each granted
+// where it applies).
 func grantedTables(t *testing.T) []string {
 	t.Helper()
 	sql, err := os.ReadFile(filepath.Join(pgsqlScripts, "discord_bot_grants.sql"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	list := regexp.MustCompile(`(?s)allowed text\[\] := ARRAY\[(.*?)\];`).FindSubmatch(sql)
-	if list == nil {
-		t.Fatal("no allowed table list in discord_bot_grants.sql")
-	}
 	var tables []string
-	for _, m := range regexp.MustCompile(`'([a-z0-9_]+)'`).FindAllSubmatch(list[1], -1) {
-		tables = append(tables, string(m[1]))
+	for _, name := range []string{"allowed", "old_stats", "v2"} {
+		list := regexp.MustCompile(`(?s)` + name + ` text\[\] := ARRAY\[(.*?)\];`).FindSubmatch(sql)
+		if list == nil {
+			t.Fatalf("no %s table list in discord_bot_grants.sql", name)
+		}
+		for _, m := range regexp.MustCompile(`'([a-z0-9_]+)'`).FindAllSubmatch(list[1], -1) {
+			tables = append(tables, string(m[1]))
+		}
 	}
 	return tables
 }
@@ -279,7 +283,7 @@ func migrateDatabase(t *testing.T, ctx context.Context, adminURL, dbName, block 
 }
 
 // botSchemaDoc renders what the bot can read in a migrated database.
-func botSchemaDoc(t *testing.T, ctx context.Context, db migratedDB) string {
+func botSchemaDoc(t *testing.T, ctx context.Context, db migratedDB) (string, map[string][]schemaTable) {
 	t.Helper()
 	bot, err := NewPostgresStatsDB(db.urlFor("discord-bot"))
 	if err != nil {
@@ -292,7 +296,7 @@ func botSchemaDoc(t *testing.T, ctx context.Context, db migratedDB) string {
 			t.Fatal(err)
 		}
 	}
-	return renderSchemaDoc([]string{"main", "test"}, schemas)
+	return renderSchemaDoc([]string{"main", "test"}, schemas), schemas
 }
 
 // TestSchemaFromMigrations runs both servers' real migrations for each
@@ -312,9 +316,11 @@ func TestSchemaFromMigrations(t *testing.T) {
 	defer admin.Close(ctx)
 	migrationRoles(t, ctx, admin, "statsmig", "loadoutmig")
 
-	stats := botSchemaDoc(t, ctx, migrateDatabase(t, ctx, adminURL, "statsmig", "insurgency-stats", nil))
+	statsDB := migrateDatabase(t, ctx, adminURL, "statsmig", "insurgency-stats", nil)
+	stats, statsSchemas := botSchemaDoc(t, ctx, statsDB)
+	checkFindPlayers(t, ctx, adminURL, statsDB)
 	// Main still has LoadoutSaver's legacy table, which must stay unreadable.
-	loadouts := botSchemaDoc(t, ctx, migrateDatabase(t, ctx, adminURL, "loadoutmig", "loadoutsaver",
+	loadouts, _ := botSchemaDoc(t, ctx, migrateDatabase(t, ctx, adminURL, "loadoutmig", "loadoutsaver",
 		map[string][]string{"main": {"loadout_saver.sql"}, "test": {"loadout_saver.sql"}}))
 
 	for name, doc := range map[string]string{"insurgency-stats": stats, "loadoutsaver": loadouts} {
@@ -323,6 +329,21 @@ func TestSchemaFromMigrations(t *testing.T) {
 		}
 		if strings.Contains(doc, "connection_log") || strings.Contains(doc, "ip_address") {
 			t.Errorf("%s: the bot can see connection_log", name)
+		}
+	}
+	// Stats v2 (issue #44): a server that records it shows the v2 tables and v_* views, which
+	// include the old history, instead of the old stats tables; old_* views are plumbing.
+	for server, v2 := range map[string]bool{"main": false, "test": true} {
+		has := map[string]bool{}
+		for _, table := range statsSchemas[server] {
+			has[table.Name] = true
+			if strings.HasPrefix(table.Name, "old_") {
+				t.Errorf("%s: the bot can read %s: old_* views must not be granted", server, table.Name)
+			}
+		}
+		if has["kills"] != v2 || has["v_player_lifetime"] != v2 || has["player_stats"] == v2 {
+			t.Errorf("%s: stats v2 = %v, but the bot sees kills=%v v_player_lifetime=%v player_stats=%v",
+				server, v2, has["kills"], has["v_player_lifetime"], has["player_stats"])
 		}
 	}
 	for _, table := range grantedTables(t) {
@@ -348,4 +369,42 @@ func TestSchemaFromMigrations(t *testing.T) {
 	}
 	t.Logf("stats doc is %d bytes:\n%s", len(stats), stats)
 	t.Logf("loadouts doc is %d bytes:\n%s", len(loadouts), loadouts)
+}
+
+// checkFindPlayers runs find_players' name search as the bot on both servers
+// of a migrated stats database: main reads player_stats, test (stats v2) the
+// v_* views, which include the old totals.
+func checkFindPlayers(t *testing.T, ctx context.Context, adminURL string, db migratedDB) {
+	t.Helper()
+	cfg, _ := pgx.ParseConfig(adminURL)
+	admin, err := pgx.Connect(ctx, strings.Replace(adminURL, "/"+cfg.Database+"?", "/"+db.name+"?", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close(ctx)
+	bot, err := NewPostgresStatsDB(db.urlFor("discord-bot"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bot.Close()
+	for _, schema := range []string{"public", "insurgency-test"} {
+		if err := execAll(ctx, admin, fmt.Sprintf(`INSERT INTO %s.player_stats (steam_id, name, score, kills, deaths, play_time_seconds, updated_at)
+			VALUES ('76561198000000001', 'Jane Doe', 30, 3, 2, 600, '2026-11-10 06:37:04'),
+			       ('76561198000000002', 'J4ne.D0e', 40, 4, 1, 60, '2026-11-11 06:37:04')`,
+			pgx.Identifier{schema}.Sanitize())); err != nil {
+			t.Fatalf("%s: %v", schema, err)
+		}
+		players, total, err := bot.FindPlayers(ctx, schema, "jane doe")
+		if err != nil {
+			t.Fatalf("%s: FindPlayers: %v", schema, err)
+		}
+		if total != 2 || len(players) != 2 {
+			t.Fatalf("%s: FindPlayers found %d (total %d), want 2: %+v", schema, len(players), total, players)
+		}
+		p := players[0]
+		if p.Name != "Jane Doe" || p.NameMatch != "exact" || p.Kills != 3 || p.Deaths != 2 || p.Score != 30 ||
+			p.PlayTimeSeconds != 600 || p.UpdatedAt == nil || players[1].NameMatch != "normalised" {
+			t.Errorf("%s: FindPlayers = %+v", schema, players)
+		}
+	}
 }

@@ -403,12 +403,14 @@ headline stats, and a `confidence` (`exact`, `clear`, `ambiguous`, `low`,
 
 The bot runs this itself, as one fixed, parameterised query on its
 `STATS_DB_URL` connection (under the same read-only transaction and limits as
-`query_stats`, on `player_stats`), because ranking has to see every name before
-the result is cut to a page. The search text is only ever a bound parameter;
-LIKE metacharacters in it are escaped and nothing is used as a regex
-([`namematch.go`](namematch.go)). The stats API's own `name` filter stays a
-plain substring match. A server without a `stats_db_schema`, or a bot without
-`STATS_DB_URL`, falls back to it: only exact and substring matches.
+`query_stats`, on the `v_players` and `v_player_lifetime` views where the
+server records stats v2, otherwise on `player_stats`), because ranking has to
+see every name before the result is cut to a page. The search text is only
+ever a bound parameter; LIKE metacharacters in it are escaped and nothing is
+used as a regex ([`namematch.go`](namematch.go)). The stats API's own `name`
+filter stays a plain substring match. A server without a `stats_db_schema`, or
+a bot without `STATS_DB_URL`, falls back to it: only exact and substring
+matches.
 
 `query_stats` doesn't match names itself: its description and the system
 prompt tell the model to resolve players with `find_players` first and filter
