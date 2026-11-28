@@ -48,6 +48,8 @@ SELECT pg_temp.check(NOT EXISTS (SELECT 1 FROM theater_upgrade_weapons uw WHERE 
                      (SELECT 1 FROM theater_weapons w WHERE w.theater_version_id = uw.theater_version_id AND w.weapon_name = uw.weapon_name)),
                      'every listed weapon exists in its version');
 SELECT pg_temp.check((SELECT count(*) FROM theater_unresolved_references WHERE list = 'upgrade_weapons') > 0, 'dangling upgrade entries kept');
+SELECT pg_temp.check((SELECT condition FROM theater_gear WHERE gear_name = 'ins_nightvision') = '?nightmap', 'conditional gear recorded with its condition');
+SELECT pg_temp.check((SELECT count(*) FROM theater_gear WHERE condition IS NULL) = (SELECT count(*) FROM theater_gear) - 1, 'only conditional items have a condition');
 SELECT pg_temp.check((SELECT count(*) FROM items i WHERE i.item_name = 'weapon_m4a1') = 1, 'names added to items');
 SELECT pg_temp.check((SELECT count(*) FROM map_run_cvars) = 3, 'cvars recorded');
 SELECT pg_temp.check((SELECT theater_file FROM map_runs WHERE theater_version_id IS NOT NULL LIMIT 1) = 'scripts/theaters/cp.theater', 'file recorded');

@@ -7,7 +7,9 @@ engine loaded (gg2_stats2.sp, "Theater capture"). Both:
   - merge #base as the engine does (tools/theater-build's Loader),
   - resolve "import" within a section the way tools/theater-build and the bot's loadouts do: the
     definition merged over the one it imports, recursively, derived side winning (build.merge),
-  - leave out IsBase and conditional ("?...") definitions,
+  - leave out IsBase definitions, and take a conditional block's definitions ("?nightmap" { ... }) as
+    the section's own, with the condition as a fourth element. The game adds them only on maps where
+    the condition holds; the plugin keeps the ones gg2_theater_items says it added, this keeps all,
   - keep each definition's leaves and only the blocks stats_theater_rows reads, one level deep,
   - number definitions 1.. in file order, which is the engine's id (the plugin takes the id from
     gg2_theater_items instead, after checking the names match).
@@ -37,11 +39,23 @@ def leaf(kv, name):
     return c.value if c is not None and c.children is None else None
 
 
+def definitions(section):
+    """[(definition, condition or None)] in file order, conditional blocks' contents in place."""
+    out = []
+    for d in section.children or ():
+        if d.children is None:
+            continue
+        if d.name.startswith("?"):
+            out.extend((c, d.name) for c in d.children if c.children is not None)
+        else:
+            out.append((d, None))
+    return out
+
+
 def resolve(section):
     defs = {}
-    for d in section.children or ():
-        if d.children is not None:
-            defs.setdefault(d.name.lower(), d)
+    for d, _ in definitions(section):
+        defs.setdefault(d.name.lower(), d)
     cache = {}
 
     def get(name, seen):
@@ -55,8 +69,14 @@ def resolve(section):
         cache[key] = d
         return d
 
-    return [(d.name, get(d.name, frozenset())) for d in section.children or ()
-            if d.children is not None and not d.name.startswith("?") and not build.is_base(d)]
+    seen = set()
+    out = []
+    for d, cond in definitions(section):
+        if d.name.lower() in seen or build.is_base(d):
+            continue
+        seen.add(d.name.lower())
+        out.append((d.name, get(d.name, frozenset()), cond))
+    return out
 
 
 def pairs(kv, keep):
@@ -78,8 +98,8 @@ def document(root):
     for section, keep in SECTIONS.items():
         s = build.child(root, section)
         defs = resolve(s) if s is not None else []
-        doc[section] = [[name, i + 1 if section in NUMBERED else None, pairs(d, keep)]
-                        for i, (name, d) in enumerate(defs)]
+        doc[section] = [[name, i + 1 if section in NUMBERED else None, pairs(d, keep)] + ([cond] if cond else [])
+                        for i, (name, d, cond) in enumerate(defs)]
     teams = build.child(root, "teams")
     doc["teams"] = tree(teams) if teams is not None else []
     return doc

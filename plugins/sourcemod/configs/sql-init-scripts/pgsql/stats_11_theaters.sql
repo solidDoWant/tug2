@@ -205,6 +205,13 @@ CREATE TABLE IF NOT EXISTS theater_squad_slots (
     FOREIGN KEY (theater_version_id, class_template) REFERENCES theater_classes ON DELETE CASCADE
 );
 
+-- A definition inside a conditional block ("?nightmap" { ... }), which the game adds only on maps where
+-- the condition holds, records the condition. Added after the first deploy, so at the end.
+ALTER TABLE theater_explosives ADD COLUMN IF NOT EXISTS condition TEXT;
+ALTER TABLE theater_weapons ADD COLUMN IF NOT EXISTS condition TEXT;
+ALTER TABLE theater_upgrades ADD COLUMN IF NOT EXISTS condition TEXT;
+ALTER TABLE theater_gear ADD COLUMN IF NOT EXISTS condition TEXT;
+
 -- List entries that name something the version does not define. The theater does contain these (an
 -- upgrade still listing a removed weapon); the foreign keys above would reject them, so they are kept
 -- here, without one.
@@ -218,7 +225,8 @@ CREATE TABLE IF NOT EXISTS theater_unresolved_references (
 );
 
 -- ---------------------------------------------------------------------------------------------------
--- Reading the JSON gg2_stats2 sends. A definition is [name, engine id, pairs] and pairs are KeyValues
+-- Reading the JSON gg2_stats2 sends. A definition is [name, engine id, pairs] (plus its condition, if
+-- it is in a conditional block) and pairs are KeyValues
 -- as [[key, value], [key, [[key, value], ...]], ...], in file order, so repeated keys survive. "import"
 -- is already resolved; IsBase definitions are left out. Keys match case-insensitively, the first one
 -- winning, as the engine reads them.
@@ -279,10 +287,10 @@ $$;
 CREATE OR REPLACE FUNCTION stats_theater_rows(doc jsonb) RETURNS TABLE (tbl text, r jsonb)
 LANGUAGE sql STABLE AS $$
 WITH
-w AS (SELECT d->>0 AS name, (d->>1)::smallint AS engine_id, d->2 AS p FROM jsonb_array_elements(COALESCE(doc->'weapons', '[]')) d),
-u AS (SELECT d->>0 AS name, (d->>1)::smallint AS engine_id, d->2 AS p FROM jsonb_array_elements(COALESCE(doc->'weapon_upgrades', '[]')) d),
-g AS (SELECT d->>0 AS name, (d->>1)::smallint AS engine_id, d->2 AS p FROM jsonb_array_elements(COALESCE(doc->'player_gear', '[]')) d),
-x AS (SELECT d->>0 AS name, (d->>1)::smallint AS engine_id, d->2 AS p FROM jsonb_array_elements(COALESCE(doc->'explosives', '[]')) d),
+w AS (SELECT d->>0 AS name, (d->>1)::smallint AS engine_id, d->2 AS p, d->>3 AS cond FROM jsonb_array_elements(COALESCE(doc->'weapons', '[]')) d),
+u AS (SELECT d->>0 AS name, (d->>1)::smallint AS engine_id, d->2 AS p, d->>3 AS cond FROM jsonb_array_elements(COALESCE(doc->'weapon_upgrades', '[]')) d),
+g AS (SELECT d->>0 AS name, (d->>1)::smallint AS engine_id, d->2 AS p, d->>3 AS cond FROM jsonb_array_elements(COALESCE(doc->'player_gear', '[]')) d),
+x AS (SELECT d->>0 AS name, (d->>1)::smallint AS engine_id, d->2 AS p, d->>3 AS cond FROM jsonb_array_elements(COALESCE(doc->'explosives', '[]')) d),
 c AS (SELECT d->>0 AS name, d->2 AS p FROM jsonb_array_elements(COALESCE(doc->'player_templates', '[]')) d),
 -- References, by the definition they come from: (list, from, key, value).
 refs AS (
@@ -329,7 +337,8 @@ SELECT 'theater_explosives', jsonb_build_object(
     'rocket_start_speed', stats_kv_real(stats_kv(x.p, 'RocketStartSpeed')),
     'rocket_top_speed', stats_kv_real(stats_kv(x.p, 'RocketTopSpeed')),
     'impact_detonation', stats_kv_bool(stats_kv(x.p, 'ImpactDetonation')),
-    'cookable', stats_kv_bool(stats_kv(x.p, 'Cookable')))
+    'cookable', stats_kv_bool(stats_kv(x.p, 'Cookable')),
+    'condition', x.cond)
 FROM x
 UNION ALL
 SELECT 'theater_weapons', jsonb_build_object(
@@ -348,7 +357,8 @@ SELECT 'theater_weapons', jsonb_build_object(
     'abilities', stats_kv_words(stats_kv(w.p, 'weapon_abilities')),
     'ammo_type', stats_kv(stats_kv_block(w.p, 'ammo_clip'), 'ammo_type'),
     'clip_max_rounds', stats_kv_int(stats_kv(stats_kv_block(w.p, 'ammo_clip'), 'clip_max_rounds'))::smallint,
-    'explosive_name', (SELECT target FROM resolved WHERE list = 'weapon_explosive' AND src = w.name))
+    'explosive_name', (SELECT target FROM resolved WHERE list = 'weapon_explosive' AND src = w.name),
+    'condition', w.cond)
 FROM w
 UNION ALL
 SELECT 'theater_upgrades', jsonb_build_object(
@@ -365,7 +375,8 @@ SELECT 'theater_upgrades', jsonb_build_object(
     'magsize_override', stats_kv_int(stats_kv(u.p, 'magsize_override'))::smallint,
     'maxcarry_override', stats_kv_int(stats_kv(u.p, 'maxcarry_override'))::smallint,
     'explosive_override', (SELECT target FROM resolved WHERE list = 'upgrade_explosive' AND src = u.name),
-    'attach_weapon', (SELECT target FROM resolved WHERE list = 'upgrade_attach_weapon' AND src = u.name))
+    'attach_weapon', (SELECT target FROM resolved WHERE list = 'upgrade_attach_weapon' AND src = u.name),
+    'condition', u.cond)
 FROM u
 UNION ALL
 SELECT 'theater_gear', jsonb_build_object(
@@ -375,7 +386,8 @@ SELECT 'theater_gear', jsonb_build_object(
     'cost', stats_kv_int(stats_kv(g.p, 'gear_cost'))::smallint,
     'weight', stats_kv_int(stats_kv(g.p, 'gear_weight'))::smallint,
     'team_access', stats_kv_teams(stats_kv(g.p, 'team_access')),
-    'class_restricted', stats_kv_bool(stats_kv(g.p, 'class_restricted')))
+    'class_restricted', stats_kv_bool(stats_kv(g.p, 'class_restricted')),
+    'condition', g.cond)
 FROM g
 UNION ALL
 SELECT 'theater_gear_weapon_slots', jsonb_build_object('gear_name', gs.gear, 'weapon_slot', gs.slot::weapon_slot, 'change', gs.change)
@@ -701,6 +713,7 @@ COMMENT ON COLUMN theater_explosives.rocket_start_speed IS 'Rocket launch speed,
 COMMENT ON COLUMN theater_explosives.rocket_top_speed IS 'Rocket top speed, game units per second.';
 COMMENT ON COLUMN theater_explosives.impact_detonation IS 'Whether it explodes on impact.';
 COMMENT ON COLUMN theater_explosives.cookable IS 'Whether a grenade can be cooked (held after pulling the pin).';
+COMMENT ON COLUMN theater_explosives.condition IS 'The theater condition it is defined under, e.g. ?nightmap (night maps only): the version has it because the condition held on the map that recorded it. NULL: always defined.';
 
 COMMENT ON TABLE theater_weapons IS 'Weapons a theater version defines, with what they cost and who may buy them in that version. For history join the run''s version; for now use v_current_loadout_rules.';
 COMMENT ON COLUMN theater_weapons.theater_version_id IS 'theater_versions.theater_version_id.';
@@ -721,6 +734,7 @@ COMMENT ON COLUMN theater_weapons.abilities IS 'Abilities it has, e.g. {ironsigh
 COMMENT ON COLUMN theater_weapons.ammo_type IS 'The ammo it loads (the theater''s ammo definition name).';
 COMMENT ON COLUMN theater_weapons.clip_max_rounds IS 'Rounds per magazine.';
 COMMENT ON COLUMN theater_weapons.explosive_name IS 'theater_explosives.explosive_name it fires or throws; NULL for guns and melee.';
+COMMENT ON COLUMN theater_weapons.condition IS 'The theater condition it is defined under, e.g. ?nightmap (night maps only): the version has it because the condition held on the map that recorded it. NULL: always defined.';
 
 COMMENT ON TABLE theater_upgrades IS 'Weapon upgrades (optics, ammo types, magazines, underbarrels, ...) a theater version defines. Which weapons each fits: theater_upgrade_weapons.';
 COMMENT ON COLUMN theater_upgrades.theater_version_id IS 'theater_versions.theater_version_id.';
@@ -739,6 +753,7 @@ COMMENT ON COLUMN theater_upgrades.magsize_override IS 'Magazine size with it fi
 COMMENT ON COLUMN theater_upgrades.maxcarry_override IS 'How many rounds of it can be carried.';
 COMMENT ON COLUMN theater_upgrades.explosive_override IS 'theater_explosives.explosive_name the weapon fires with it fitted (e.g. a napalm M79 round).';
 COMMENT ON COLUMN theater_upgrades.attach_weapon IS 'theater_weapons.weapon_name it adds to the weapon (underbarrel launchers); that weapon is not bought on its own.';
+COMMENT ON COLUMN theater_upgrades.condition IS 'The theater condition it is defined under, e.g. ?nightmap (night maps only): the version has it because the condition held on the map that recorded it. NULL: always defined.';
 
 COMMENT ON TABLE theater_gear IS 'Gear (armor, vests, accessories, night vision) a theater version defines.';
 COMMENT ON COLUMN theater_gear.theater_version_id IS 'theater_versions.theater_version_id.';
@@ -750,6 +765,7 @@ COMMENT ON COLUMN theater_gear.cost IS 'Supply cost.';
 COMMENT ON COLUMN theater_gear.weight IS 'Weight it adds.';
 COMMENT ON COLUMN theater_gear.team_access IS 'Teams that may buy it. NULL: every team.';
 COMMENT ON COLUMN theater_gear.class_restricted IS 'true: only classes listing it (theater_class_gear) may buy it. NULL: not set, which means false.';
+COMMENT ON COLUMN theater_gear.condition IS 'The theater condition it is defined under, e.g. ?nightmap (night maps only): the version has it because the condition held on the map that recorded it. NULL: always defined.';
 
 COMMENT ON TABLE theater_upgrade_weapons IS 'Which weapons each upgrade fits, per theater version.';
 COMMENT ON COLUMN theater_upgrade_weapons.theater_version_id IS 'theater_versions.theater_version_id.';

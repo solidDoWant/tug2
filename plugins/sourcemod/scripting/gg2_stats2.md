@@ -90,6 +90,10 @@ Once per map, after `gg2_theater_items` has read the engine's tables (`TheaterIt
 2. **Import.** Each definition is merged over the one it imports, recursively, its own keys winning:
    `tools/theater-build`'s merge (`MergePairs`). Only what `stats_theater_rows` reads is kept: every
    leaf of a definition and a few blocks (`allowed_weapons`, `allowed_items`, `weapon_slots`, ...).
+   A definition inside a conditional block (`"?nightmap" { "ins_nightvision" { ... } }`) is one the
+   game adds only on maps where the condition holds; it is recorded, with its `condition`, when
+   `gg2_theater_items` shows the game added it, so a night map's version includes the night-vision
+   goggles and a day map's does not.
 3. **The check.** The names read in each category (weapons, upgrades, explosives, gear) must be
    exactly the ones `gg2_theater_items` read from the engine, and the engine's ids come from it. Any
    difference means the file was read differently from the game: the theater is not recorded for
