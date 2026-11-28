@@ -1,7 +1,12 @@
--- Read access for the Discord bot's query_stats tool (tools/discord-bot), which runs SQL written
--- by an LLM against a read replica as the "discord-bot" role. The role is created by the infra
--- repo; this grants it SELECT on the tables (and stats v2 views) below, in this server's own
--- schema, and revokes it from every other table and view there.
+-- Read access for the Discord bot (tools/discord-bot), which reads a read replica as the
+-- "discord-bot" role: query_stats runs SQL written by an LLM against the stats database, and
+-- get_saved_loadouts reads the loadoutsaver database. The role is created by the infra repo; this
+-- grants it SELECT on the tables (and stats v2 views) below, in this server's own schema, and
+-- revokes it from every other table and view there.
+--
+-- One list for every database the bot reads, so there is one place to see what it can read. Each
+-- database lists this file last in its own block of database-migrations.cfg ("insurgency-stats"
+-- and "loadoutsaver"); a name that is not a table in that database matches nothing.
 --
 -- Only list tables with nothing private in them. Never add connection_log: it holds players' IP
 -- addresses. The bot describes the tables it can read to the model from their COMMENTs, so give a
@@ -21,7 +26,12 @@ DECLARE
         'smoke_warning_seen',
         'gg2_messages_rotating_player',
         'gg2_messages_rotating_admin',
-        'gg2_messages_join_player'
+        'gg2_messages_join_player',
+        -- loadoutsaver database (LoadoutSaverSlots). Not `loadouts`, the legacy table, whose items
+        -- are theater ids that only the theater they were saved under can name.
+        'loadouts_slots',
+        'loadout_items',
+        'theater_items'
     ];
     -- Stats v2 (stats_01..03), with every v_* view. The old stats tables are not granted: the v_*
     -- views include their history, one source of truth for the model. The old_* views are plumbing
@@ -31,7 +41,13 @@ DECLARE
         'name_changes', 'server_builds', 'server_boots', 'map_runs', 'rounds', 'survival_levels',
         'counterattacks', 'player_rounds', 'player_round_weapons', 'player_spans', 'spawns',
         'spawn_items', 'kills', 'hits', 'team_kill_forgives', 'revives', 'revive_helpers', 'heals',
-        'heal_holds', 'fire_support_calls', 'objective_events', 'objective_participants'
+        'heal_holds', 'fire_support_calls', 'objective_events', 'objective_participants',
+        -- Theater versions and map run cvars (stats_11_theaters.sql, issue #87).
+        'map_run_cvars', 'theater_versions', 'theater_explosives', 'theater_weapons', 'theater_upgrades',
+        'theater_gear', 'theater_upgrade_weapons', 'theater_upgrade_exclusions', 'theater_gear_weapon_slots',
+        'theater_classes', 'theater_class_weapons', 'theater_class_upgrades', 'theater_class_gear',
+        'theater_squad_slots', 'theater_unresolved_references', 'weapon_abilities',
+        'theater_weapon_abilities', 'theater_upgrade_abilities'
     ];
     r record;
 BEGIN

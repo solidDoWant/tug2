@@ -5,7 +5,8 @@
 # one query inside BEGIN/COMMIT), twice, because the migrator re-runs every file on every boot. Then
 # test.sql seeds old and v2 data as the plugins would and checks the views' arithmetic, and
 # plugin_sql.sql replays two of gg2_stats2's flushes statement for statement, and results.sql checks
-# the per-round results cache.
+# the per-round results cache, and
+# theaters.sql records test's theaters as gg2_stats2 sends them (theater_doc.py builds the same JSON).
 #
 #   tools/stats-schema-test/run.sh             # a new database; needs docker and psql
 #   tools/stats-schema-test/run.sh <git-ref>   # an upgrade: lay out and seed the database with
@@ -113,6 +114,15 @@ else
     psql "$USER_DB" -q -v ON_ERROR_STOP=1 -v old_tables="$OLD_TABLES" -f test.sql
     psql "$USER_DB" -q -v ON_ERROR_STOP=1 -f plugin_sql.sql > /dev/null
     psql "$USER_DB" -q -v ON_ERROR_STOP=1 -f results.sql > /dev/null
+    # Theater versions (issue #87), from test's flat theaters as gg2_stats2 sends them.
+    THEATERS="../../server config/test/opt/insurgency-server/insurgency/scripts/theaters"
+    TMP=$(mktemp -d)
+    python3 theater_doc.py "$THEATERS" theater_tug_nvg_default_checkpoint.theater > "$TMP/checkpoint.json"
+    python3 theater_doc.py "$THEATERS" theater_tug_nvg_default_survival.theater > "$TMP/survival.json"
+    { printf '\\set checkpoint `cat %q`\n\\set survival `cat %q`\n' "$TMP/checkpoint.json" "$TMP/survival.json"; cat theaters.sql; } \
+        | psql "$USER_DB" -q -v ON_ERROR_STOP=1 -f - > /dev/null
+    echo "theaters: ok"
+    rm -rf "$TMP"
     # A boot recomputes rounds cached by an older definition (results.sql marked two).
     apply "$SQL_DIR" stats_03_results.sql
 fi

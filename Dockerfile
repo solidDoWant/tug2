@@ -15,8 +15,8 @@ ARG METAMOD_VERSION=1.12.0.1230
 ARG METAMOD_DIGEST=22dab1bbd312025e700dd526f136e2f6e3efcda6fcf6c1b66c0319488f513882
 # Keep in sync with .devcontainer/Dockerfile (Renovate updates both in one PR).
 # renovate: datasource=custom.alliedmodders depName=alliedmodders/sourcemod versioning=loose
-ARG SOURCEMOD_VERSION=1.12.0.7260
-ARG SOURCEMOD_DIGEST=b01719e6143bc7d5bb63aae8086d031574da6ef838f041ba4b8ab72c8c75b888
+ARG SOURCEMOD_VERSION=1.12.0.7263
+ARG SOURCEMOD_DIGEST=42b2289a0089790661714d661b389135151fd926d309848565e2f7e64f8e7983
 
 # Third-party plugin sources fetched from GitHub by commit.
 # renovate: datasource=git-refs depName=NullifidianSF/insurgency_public branch=main
@@ -602,6 +602,7 @@ RUN --mount=type=bind,source=./plugins/sourcemod,target=/plugin-source \
     mkdir -p /insurgency/addons/sourcemod/configs/sql-init-scripts/pgsql && \
     cp /plugin-source/configs/sql-init-scripts/pgsql/stats_*.sql /insurgency/addons/sourcemod/configs/sql-init-scripts/pgsql/ && \
     cp /plugin-source/configs/sql-init-scripts/pgsql/player_connections.sql /insurgency/addons/sourcemod/configs/sql-init-scripts/pgsql/ && \
+    cp /plugin-source/configs/gg2_stats2_cvars.txt /insurgency/addons/sourcemod/configs/ && \
     # The old stats tables' schema files. Their plugins are retired (issue #44, phase 4), but the
     # tables stay - the only copy of everything recorded before stats v2 - and stats_04_old.sql's
     # views read them, so every server still creates them.

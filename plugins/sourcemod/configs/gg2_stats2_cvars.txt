@@ -1,0 +1,28 @@
+// Cvars gg2_stats2 records at each map start (map_run_cvars, issue #87), one name per line.
+//
+// An allowlist, never every cvar: cvars include rcon_password, sv_password and plugins' API keys and
+// webhook URLs, and the Discord bot's model-written SQL can read this table. Only list cvars that
+// shape gameplay and hold nothing secret. A cvar that does not exist on a server is skipped; one
+// added here is recorded from the next map on, with nothing for earlier runs.
+
+// Starting supply (v_map_run_supply, as LoadoutSaverSlots computes it)
+mp_supply_token_base
+sm_supply_player_tokens
+
+// Not mp_gamemode or mp_theater_override: map_runs already has them (game_mode, theater).
+
+// Bots
+ins_bot_difficulty
+ins_bot_count_checkpoint
+ins_bot_count_checkpoint_default
+ins_bot_count_checkpoint_min
+ins_bot_count_checkpoint_max
+ins_bot_count_hunt_min
+ins_bot_count_hunt_max
+ins_bot_count_survival_max
+mp_coop_lobbysize
+
+// Resupply
+mp_player_resupply_coop_delay_base
+mp_player_resupply_coop_delay_max
+mp_player_resupply_coop_delay_penalty
