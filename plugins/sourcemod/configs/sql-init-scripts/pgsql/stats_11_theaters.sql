@@ -331,7 +331,9 @@ LANGUAGE sql IMMUTABLE AS $$
               WHERE w LIKE 'insurgent%' OR w IN ('security', 'spectator') ORDER BY 1) END
 $$;
 
--- Whether a team_access-style list names team. NULL when there is no list.
+-- Whether a team_access-style list names team. NULL when there is no list. Callers cast the team
+-- ('security'::team): main and test share a database, and test can see main's copy of this function
+-- in public, whose team is public.team; an untyped literal would match both.
 CREATE OR REPLACE FUNCTION stats_kv_team_access(v text, which team) RETURNS boolean
 LANGUAGE sql IMMUTABLE AS $$
     SELECT CASE WHEN v IS NULL THEN NULL ELSE which = ANY (stats_kv_teams(v)) END
@@ -405,8 +407,8 @@ SELECT 'theater_weapons', jsonb_build_object(
     'weapon_type', lower(stats_kv(w.p, 'weapon_type'))::weapon_kind,
     'cost', stats_kv_int(stats_kv(w.p, 'weapon_cost'))::smallint,
     'weight', stats_kv_int(stats_kv(w.p, 'weapon_weight'))::smallint,
-    'security_access', stats_kv_team_access(stats_kv(w.p, 'team_access'), 'security'),
-    'insurgents_access', stats_kv_team_access(stats_kv(w.p, 'team_access'), 'insurgents'),
+    'security_access', stats_kv_team_access(stats_kv(w.p, 'team_access'), 'security'::team),
+    'insurgents_access', stats_kv_team_access(stats_kv(w.p, 'team_access'), 'insurgents'::team),
     'class_restricted', stats_kv_bool(stats_kv(w.p, 'class_restricted')),
     'max_subslot', stats_kv_int(stats_kv(w.p, 'weapon_max_subslot'))::smallint,
     'rounds_per_minute', stats_kv_int(stats_kv(w.p, 'rounds_per_minute'))::smallint,
@@ -423,8 +425,8 @@ SELECT 'theater_upgrades', jsonb_build_object(
     'upgrade_slot', lower(stats_kv(u.p, 'upgrade_slot'))::upgrade_slot,
     'cost', stats_kv_int(stats_kv(u.p, 'upgrade_cost'))::smallint,
     'weight', stats_kv_int(stats_kv(u.p, 'weight'))::smallint,
-    'security_access', stats_kv_team_access(stats_kv(u.p, 'team_access'), 'security'),
-    'insurgents_access', stats_kv_team_access(stats_kv(u.p, 'team_access'), 'insurgents'),
+    'security_access', stats_kv_team_access(stats_kv(u.p, 'team_access'), 'security'::team),
+    'insurgents_access', stats_kv_team_access(stats_kv(u.p, 'team_access'), 'insurgents'::team),
     'class_restricted', stats_kv_bool(stats_kv(u.p, 'class_restricted')),
     'lock_slot', lower(stats_kv(u.p, 'lock_slot'))::upgrade_slot,
     'ammo_type_override', stats_kv(u.p, 'ammo_type_override'),
@@ -441,8 +443,8 @@ SELECT 'theater_gear', jsonb_build_object(
     'gear_slot', lower(stats_kv(g.p, 'gear_slot'))::gear_slot,
     'cost', stats_kv_int(stats_kv(g.p, 'gear_cost'))::smallint,
     'weight', stats_kv_int(stats_kv(g.p, 'gear_weight'))::smallint,
-    'security_access', stats_kv_team_access(stats_kv(g.p, 'team_access'), 'security'),
-    'insurgents_access', stats_kv_team_access(stats_kv(g.p, 'team_access'), 'insurgents'),
+    'security_access', stats_kv_team_access(stats_kv(g.p, 'team_access'), 'security'::team),
+    'insurgents_access', stats_kv_team_access(stats_kv(g.p, 'team_access'), 'insurgents'::team),
     'class_restricted', stats_kv_bool(stats_kv(g.p, 'class_restricted')),
     'condition', g.cond)
 FROM g
@@ -458,8 +460,8 @@ FROM (
 UNION ALL
 SELECT 'theater_classes', jsonb_build_object(
     'class_template', c.name, 'print_name', stats_kv(c.p, 'print_name'),
-    'security_access', stats_kv_team_access(stats_kv(c.p, 'team'), 'security'),
-    'insurgents_access', stats_kv_team_access(stats_kv(c.p, 'team'), 'insurgents'))
+    'security_access', stats_kv_team_access(stats_kv(c.p, 'team'), 'security'::team),
+    'insurgents_access', stats_kv_team_access(stats_kv(c.p, 'team'), 'insurgents'::team))
 FROM c
 UNION ALL
 SELECT 'theater_weapon_abilities', jsonb_build_object('weapon_name', w.name, 'ability', a)
