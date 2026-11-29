@@ -1527,6 +1527,9 @@ public Action Timer_RecordSpawn(Handle timer, DataPack pack)
             AppendItem(seen, item, values, sizeof(values));
         }
     }
+    // Each weapon's upgrades (attachments), as (weapon, upgrade) pairs: their own statements, since a
+    // full loadout's would not fit this one's buffer slot (see AddSpawnUpgrades).
+    ArrayList upgradeWeapons = new ArrayList(ByteCountToCells(96)), upgrades = new ArrayList(ByteCountToCells(96));
     int count = GetEntPropArraySize(client, Prop_Send, "m_hMyWeapons");
     for (int i = 0; i < count; i++)
     {
@@ -1534,6 +1537,8 @@ public Action Timer_RecordSpawn(Handle timer, DataPack pack)
         if (weapon <= 0 || !IsValidEntity(weapon)) continue;
         GetEntityClassname(weapon, item, sizeof(item));
         AppendItem(seen, item, values, sizeof(values));
+        if (TheaterItem_Ready() && HasEntProp(weapon, Prop_Send, "m_upgradeSlots"))
+            CollectUpgrades(weapon, item, upgradeWeapons, upgrades);
     }
     delete seen;
 
@@ -1548,7 +1553,72 @@ public Action Timer_RecordSpawn(Handle timer, DataPack pack)
         StrCat(stmt, sizeof(stmt), "SELECT 1 FROM s");
     }
     AddStmt(stmt);
+    AddSpawnUpgrades(g_sid[client], ts, upgradeWeapons, upgrades);
+    delete upgradeWeapons;
+    delete upgrades;
     return Plugin_Stop;
+}
+
+// The engine's marker for an empty upgrade slot: m_upgradeSlots is an 8-bit SendProp.
+#define UPGRADE_NONE 255
+
+// Appends weapon's upgrades, named by the theater, to upgrades, and its classname to weapons beside
+// each (two parallel lists).
+void CollectUpgrades(int weapon, const char[] weaponName, ArrayList weapons, ArrayList upgrades)
+{
+    char upgrade[96];
+    int n = GetEntPropArraySize(weapon, Prop_Send, "m_upgradeSlots");
+    for (int u = 0; u < n; u++)
+    {
+        int id = GetEntProp(weapon, Prop_Send, "m_upgradeSlots", 4, u);
+        if (id <= 0 || id == UPGRADE_NONE) continue;
+        if (!TheaterItem_Name(TheaterCategory_Upgrade, id, upgrade, sizeof(upgrade))) continue;
+        weapons.PushString(weaponName);
+        upgrades.PushString(upgrade);
+    }
+}
+
+// Queues the spawn's upgrades, found by its key (steam_id, spawned_at) since they run as statements of
+// their own after the spawn's. Each statement takes as many pairs as fit its 4 KB buffer slot.
+void AddSpawnUpgrades(const char[] sid, const char[] ts, ArrayList weapons, ArrayList upgrades)
+{
+    if (upgrades.Length == 0) return;
+    char values[3000], tuple[420], qw[200], qu[200], stmt[4000], weapon[96], upgrade[96];
+    values[0] = '\0';
+    for (int i = 0; i < upgrades.Length; i++)
+    {
+        weapons.GetString(i, weapon, sizeof(weapon));
+        upgrades.GetString(i, upgrade, sizeof(upgrade));
+        g_flushItems.SetValue(weapon, true);
+        g_flushItems.SetValue(upgrade, true);
+        Quote(weapon, qw, sizeof(qw));
+        Quote(upgrade, qu, sizeof(qu));
+        Format(tuple, sizeof(tuple), "(%s,%s)", qw, qu);
+        if (values[0] != '\0' && strlen(values) + strlen(tuple) + 2 >= sizeof(values))
+        {
+            FormatSpawnUpgrades(stmt, sizeof(stmt), sid, ts, values);
+            AddStmt(stmt);
+            values[0] = '\0';
+        }
+        if (values[0] != '\0') StrCat(values, sizeof(values), ",");
+        StrCat(values, sizeof(values), tuple);
+    }
+    FormatSpawnUpgrades(stmt, sizeof(stmt), sid, ts, values);
+    AddStmt(stmt);
+}
+
+// One statement inserting a spawn's (weapon, upgrade) pairs; it continues the "WITH r AS (...)" the
+// flush puts in front. Only weapons recorded in the spawn's items count, which the foreign key needs.
+void FormatSpawnUpgrades(char[] stmt, int maxlen, const char[] sid, const char[] ts, const char[] values)
+{
+    Format(stmt, maxlen,
+           "INSERT INTO spawn_upgrades (spawn_id, weapon_item_id, upgrade_item_id) "
+         ... "SELECT sp.spawn_id, w.item_id, u.item_id FROM spawns sp, (VALUES %s) v(weapon, upgrade) "
+         ... "JOIN items w ON w.item_name = v.weapon JOIN items u ON u.item_name = v.upgrade "
+         ... "WHERE sp.steam_id = %s AND sp.spawned_at = %s "
+         ... "AND EXISTS (SELECT 1 FROM spawn_items si WHERE si.spawn_id = sp.spawn_id AND si.item_id = w.item_id) "
+         ... "ON CONFLICT DO NOTHING",
+           values, sid, ts);
 }
 
 void AppendItem(StringMap seen, const char[] item, char[] values, int maxlen)

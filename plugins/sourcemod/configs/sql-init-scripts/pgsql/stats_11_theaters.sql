@@ -243,7 +243,7 @@ DO $$
 DECLARE t text;
 BEGIN
     IF EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'theater_weapons'::regclass AND attname = 'team_access' AND NOT attisdropped) THEN
-        DROP VIEW IF EXISTS v_map_run_supply, v_map_run_player_team, v_spawn_items, v_kill_weapons, v_class_loadout_items,
+        DROP VIEW IF EXISTS v_map_run_supply, v_map_run_player_team, v_spawn_items, v_spawn_upgrades, v_kill_weapons, v_class_loadout_items,
             v_theater_versions, v_theater_item_changes, v_current_loadout_rules;
         FOREACH t IN ARRAY ARRAY['theater_weapons', 'theater_upgrades', 'theater_gear'] LOOP
             EXECUTE format('UPDATE %I SET security_access = ''security'' = ANY (team_access), insurgents_access = ''insurgents'' = ANY (team_access)
@@ -678,6 +678,18 @@ JOIN map_runs m ON m.map_run_id = r.map_run_id
 LEFT JOIN theater_weapons tw ON tw.theater_version_id = m.theater_version_id AND lower(tw.weapon_name) = lower(i.item_name)
 LEFT JOIN theater_gear tg ON tg.theater_version_id = m.theater_version_id AND lower(tg.gear_name) = lower(i.item_name);
 
+-- Every upgrade on every weapon of every spawn's loadout, with what it was in that run's theater.
+CREATE OR REPLACE VIEW v_spawn_upgrades AS
+SELECT s.spawn_id, s.round_id, s.steam_id, s.spawned_at, w.item_name AS weapon_name, u.item_name AS upgrade_name,
+       m.theater_version_id, tu.upgrade_slot::text AS upgrade_slot, tu.cost
+FROM spawn_upgrades su
+JOIN spawns s ON s.spawn_id = su.spawn_id
+JOIN items w ON w.item_id = su.weapon_item_id
+JOIN items u ON u.item_id = su.upgrade_item_id
+JOIN rounds r ON r.round_id = s.round_id
+JOIN map_runs m ON m.map_run_id = r.map_run_id
+LEFT JOIN theater_upgrades tu ON tu.theater_version_id = m.theater_version_id AND tu.upgrade_name = u.item_name;
+
 -- Each kill with the weapon that made it as that run's theater had it. kills.weapon_name has no
 -- weapon_ prefix, and an explosive kill names the projectile (rocket_rpg7): that is matched to the
 -- weapon that fires it.
@@ -920,6 +932,16 @@ COMMENT ON COLUMN v_map_run_player_team.map_run_id IS 'map_runs.map_run_id.';
 COMMENT ON COLUMN v_map_run_player_team.team IS 'The players'' team.';
 COMMENT ON COLUMN v_map_run_player_team.player_seconds IS 'Total player-seconds spent on that team in the run.';
 
+COMMENT ON VIEW v_spawn_upgrades IS 'Every upgrade (attachment) on every weapon of every spawn''s loadout, with its slot and cost in that run''s theater. Recorded since 2026-11-29.';
+COMMENT ON COLUMN v_spawn_upgrades.spawn_id IS 'spawns.spawn_id.';
+COMMENT ON COLUMN v_spawn_upgrades.round_id IS 'rounds.round_id.';
+COMMENT ON COLUMN v_spawn_upgrades.steam_id IS 'players.steam_id.';
+COMMENT ON COLUMN v_spawn_upgrades.spawned_at IS 'When the player spawned.';
+COMMENT ON COLUMN v_spawn_upgrades.weapon_name IS 'The weapon it was on: its classname (weapon_m4a1).';
+COMMENT ON COLUMN v_spawn_upgrades.upgrade_name IS 'Theater upgrade name (optic_aimpoint).';
+COMMENT ON COLUMN v_spawn_upgrades.theater_version_id IS 'The run''s theater version; NULL before capture.';
+COMMENT ON COLUMN v_spawn_upgrades.upgrade_slot IS 'Upgrade slot in that theater (sight, barrel, ammo, ...); NULL when the run''s theater is not recorded.';
+COMMENT ON COLUMN v_spawn_upgrades.cost IS 'Supply cost in that theater.';
 COMMENT ON VIEW v_spawn_items IS 'Every item in every spawn''s loadout, with its kind, slot and cost in that run''s theater. Cost and slot are NULL for runs without a recorded theater.';
 COMMENT ON COLUMN v_spawn_items.spawn_id IS 'spawns.spawn_id.';
 COMMENT ON COLUMN v_spawn_items.round_id IS 'rounds.round_id.';
