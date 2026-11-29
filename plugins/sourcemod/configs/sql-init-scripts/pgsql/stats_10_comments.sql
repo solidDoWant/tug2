@@ -64,6 +64,7 @@ DECLARE
         'hits_head', 'Hits on enemies'' heads, killing blows included. v2 only.', 'hits_chest', 'Chest hits on enemies, killing blows included. v2 only.',
         'hits_stomach', 'Stomach hits on enemies, killing blows included. v2 only.', 'hits_arms', 'Arm hits on enemies, killing blows included. v2 only.',
         'hits_legs', 'Leg hits on enemies, killing blows included. v2 only.', 'reloads', 'Reloads. v2 only.',
+        'hits_other', 'Hits on enemies on no body part: explosives, fire and other non-bullet damage (and the odd hit on gear), killing blows included. With hits_head..hits_legs, every enemy hit. v2 only.',
         'deploys', 'Times switched to. v2 only.', 'seconds_drawn', 'Seconds in hand. v2 only.',
         'name', 'Current in-game name.', 'first_seen', 'First seen.', 'last_seen', 'Last seen.',
         'map_run_id', 'map_runs.map_run_id; NULL for old rows.', 'map_name', 'Map name.',

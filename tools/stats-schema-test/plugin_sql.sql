@@ -62,7 +62,7 @@ BEGIN
     -- 40 (team kill) to a teammate; one head hit (the kill), one chest hit (the hit, not the team kill).
     SELECT * INTO w FROM v_player_round_weapon_stats WHERE steam_id = 76561198000000011 AND weapon_name = 'm4a1' AND round_id = r.round_id;
     ASSERT w.damage_enemy = 100 AND w.damage_friendly = 40 AND w.hits_head = 1 AND w.hits_chest = 1 AND w.hits_stomach = 0
-           AND w.kills = 1 AND w.shots = 40, format('weapon stats %s', w);
+           AND w.hits_other = 0 AND w.kills = 1 AND w.shots = 40, format('weapon stats %s', w);
     ASSERT (SELECT count(*) FROM v_hits WHERE round_id = r.round_id) = 3 AND (SELECT count(*) FROM v_hits WHERE round_id = r.round_id AND kind = 'world' AND damagebits & 32 <> 0 AND damage = 7) = 1,
            'hits rows, a fall among them';
     ASSERT (SELECT attacker_bot_class FROM v_hits WHERE attacker_bot_name = 'Rifleman O''Neil') = 'template_rifleman_insurgent_coop', 'hit bot class by key';

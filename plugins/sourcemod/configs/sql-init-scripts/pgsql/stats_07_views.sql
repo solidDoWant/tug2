@@ -12,7 +12,8 @@ WITH r AS (
            sum(hits_head) AS hits_head, sum(hits_chest) AS hits_chest, sum(hits_stomach) AS hits_stomach,
            sum(hits_arms) AS hits_arms, sum(hits_legs) AS hits_legs,
            sum(damage_enemy) AS damage_enemy, sum(damage_friendly) AS damage_friendly,
-           sum(reloads) AS reloads, sum(deploys) AS deploys, sum(seconds_drawn) AS seconds_drawn
+           sum(reloads) AS reloads, sum(deploys) AS deploys, sum(seconds_drawn) AS seconds_drawn,
+           sum(hits_other) AS hits_other
     FROM v_player_round_weapon_stats GROUP BY 1, 2
 ),
 oh AS (   -- all old per-round weapon history
@@ -45,7 +46,8 @@ SELECT COALESCE(r.steam_id, pre.steam_id) AS steam_id, COALESCE(r.weapon_name, p
        COALESCE(r.hits_legs, 0) AS hits_legs,
        COALESCE(r.damage_enemy, 0) AS damage_enemy, COALESCE(r.damage_friendly, 0) AS damage_friendly,
        COALESCE(r.reloads, 0) AS reloads, COALESCE(r.deploys, 0) AS deploys,
-       COALESCE(r.seconds_drawn, 0) AS seconds_drawn
+       COALESCE(r.seconds_drawn, 0) AS seconds_drawn,
+       COALESCE(r.hits_other, 0) AS hits_other
 FROM r FULL JOIN pre ON pre.steam_id = r.steam_id AND pre.weapon_name = r.weapon_name;
 
 -- Every player known to v2 or to the old stats, with current name and first/last seen.

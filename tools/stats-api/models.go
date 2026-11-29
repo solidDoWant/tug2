@@ -84,6 +84,7 @@ type PlayerWeapon struct {
 	HitsStomach      *int64   `json:"hits_stomach" db:"hits_stomach"`
 	HitsArms         *int64   `json:"hits_arms" db:"hits_arms"`
 	HitsLegs         *int64   `json:"hits_legs" db:"hits_legs"`
+	HitsOther        *int64   `json:"hits_other" db:"hits_other" doc:"Enemy hits on no body part: explosives, fire and other non-bullet damage. With hits_head..hits_legs, every enemy hit."`
 	DamageEnemy      *int64   `json:"damage_enemy" db:"damage_enemy"`
 	DamageFriendly   *int64   `json:"damage_friendly" db:"damage_friendly"`
 	Reloads          *int64   `json:"reloads" db:"reloads"`
