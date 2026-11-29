@@ -1040,8 +1040,10 @@ public void OnMapStart()
     float now = GetEngineTime();
     g_loadSeconds = g_lastMapEnd >= 0.0 ? now - g_lastMapEnd : -1.0;
     StartMap(now);
-    // A first boot can connect before DatabaseMigrator has created the tables.
-    if (g_disabled && g_db != null)
+    // A first boot can connect before DatabaseMigrator has created the tables, or before a later
+    // migration (stats_13_maps.sql) has: main's 0.0.122 rollout checked a second too early and recorded
+    // no floor plans until gg2_stats2 was reloaded.
+    if ((g_disabled || !g_haveMaps) && g_db != null)
         CheckTables();
 }
 
