@@ -47,7 +47,7 @@ func normName(s string) string {
 	}, s)
 }
 
-// fakeStats serves /api/v1/players?name= from a fixed player list like the
+// fakeStats serves /api/v2/players?name= from a fixed player list like the
 // real API: a case-insensitive substring match.
 func fakeStats(t *testing.T, players map[string]string, searched *[]string) *StatsClient {
 	t.Helper()

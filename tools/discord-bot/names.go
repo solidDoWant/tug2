@@ -52,9 +52,8 @@ func nameCandidates(display string) []string {
 	return out
 }
 
-// playerNameQuery is the /api/v1/players query for a name search, used when
-// there is no stats database to run the forgiving search on: a plain
-// case-insensitive substring match.
+// playerNameQuery is the players query for a name search, used when there is no
+// stats database to run the forgiving search on: a plain case-insensitive substring match.
 func playerNameQuery(name string) url.Values {
 	q := pageQuery(maxNameMatches, 0)
 	q.Set("name", name)
@@ -121,7 +120,7 @@ func (m *nameMatches) judge() {
 			near++
 		}
 	}
-	ask := " List the candidates by their Steam name (name), with a detail that tells them apart such as last seen (updated_at) or score, and ask the user which one they mean. Don't pick one yourself."
+	ask := " List the candidates by their Steam name (name), with a detail that tells them apart such as last seen (last_seen) or score, and ask the user which one they mean. Don't pick one yourself."
 	switch {
 	case best > matchRank("substring"):
 		m.Confidence = confidenceLow
@@ -171,7 +170,7 @@ func (s *playerSearch) search(ctx context.Context, server, name string) ([]map[s
 		}
 		return out, total, nil
 	}
-	res, err := s.stats.Get(ctx, server, "/api/v1/players", playerNameQuery(name))
+	res, err := s.stats.Get(ctx, server, playersPath, playerNameQuery(name))
 	if err != nil {
 		return nil, 0, err
 	}

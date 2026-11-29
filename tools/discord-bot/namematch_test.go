@@ -155,8 +155,8 @@ func TestPostgresFindPlayers(t *testing.T) {
 	}
 	p := players[0]
 	want := time.Date(2026, 11, 10, 6, 37, 4, 0, loc)
-	if p.SteamID != "76561198000000001" || p.Score != 10 || p.Kills != 1 || p.UpdatedAt == nil || !p.UpdatedAt.Equal(want) {
-		t.Errorf("player = %+v, want updated_at %s", p, want)
+	if p.SteamID != "76561198000000001" || p.Score != 10 || p.Kills != 1 || p.LastSeen == nil || !p.LastSeen.Equal(want) {
+		t.Errorf("player = %+v, want last_seen %s", p, want)
 	}
 
 	// More players than a page: the best first, and the total.
