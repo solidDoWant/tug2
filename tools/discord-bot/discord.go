@@ -129,7 +129,15 @@ func (b *Bot) channelName(id string) string {
 }
 
 func (b *Bot) mentionsMe(m *discordgo.Message) bool {
-	return addressesBot(m, b.session.State.User.ID) || b.mentionsOwnRole(m.GuildID, m) ||
+	return b.addressedToMe(m.GuildID, m)
+}
+
+// addressedToMe reports whether m is meant for the bot, in any of the ways
+// people address it: an @mention or reply (addressesBot), a mention of its
+// role, or "@<bot name>" pasted as text. guildID is given separately because
+// messages read over REST don't carry it.
+func (b *Bot) addressedToMe(guildID string, m *discordgo.Message) bool {
+	return addressesBot(m, b.session.State.User.ID) || b.mentionsOwnRole(guildID, m) ||
 		startsWithName(m.Content, b.session.State.User.Username)
 }
 
@@ -507,7 +515,9 @@ func (b *Bot) history(threadID string) ([]Turn, error) {
 		} else {
 			slog.Warn("reading messages before thread start", "thread", threadID, "err", err)
 		}
-		msgs = append(msgs, leadIn(starter, before, me)...)
+		msgs = append(msgs, leadIn(starter, before, func(m *discordgo.Message) bool {
+			return b.addressedToMe(thread.GuildID, m)
+		})...)
 		msgs = append(msgs, starter)
 	}
 
@@ -537,7 +547,7 @@ func (b *Bot) history(threadID string) ([]Turn, error) {
 			continue
 		}
 		turns = append(turns, Turn{Author: b.authorName(thread.GuildID, m), Text: withForwarded(b.cleanContent(m), m, b.channelName), Posted: m.Timestamp,
-			ToBot: addressesBot(m, me) || b.mentionsOwnRole(thread.GuildID, m) || isAsk(m)})
+			ToBot: b.addressedToMe(thread.GuildID, m) || isAsk(m)})
 	}
 	return turns, nil
 }
@@ -555,15 +565,17 @@ const (
 // "@bot what's wrong with this?". before is the parent channel's messages
 // preceding the starter, newest first (with /ask responses already turned
 // into their askers' questions). The run stops at anyone else's message and
-// at a message addressed to the bot (an @mention, a reply to it or an /ask),
-// which is a question of its own.
-func leadIn(starter *discordgo.Message, before []*discordgo.Message, botID string) []*discordgo.Message {
+// at a message that is a question of its own: one addressed to the bot
+// (addressed: an @mention, a reply to it, its role, "@<bot name>"), an /ask,
+// or one that has its own thread (every question the bot answers there starts
+// one, so a question it failed to recognise still can't leak into the next).
+func leadIn(starter *discordgo.Message, before []*discordgo.Message, addressed func(*discordgo.Message) bool) []*discordgo.Message {
 	var run []*discordgo.Message
 	next := starter.Timestamp
 	for _, m := range before {
 		if m.Author == nil || starter.Author == nil || m.Author.ID != starter.Author.ID ||
 			next.Sub(m.Timestamp) > leadInGap ||
-			addressesBot(m, botID) || isAsk(m) {
+			addressed(m) || isAsk(m) || hasThread(m) {
 			break
 		}
 		run = append(run, m)
@@ -576,6 +588,11 @@ func leadIn(starter *discordgo.Message, before []*discordgo.Message, botID strin
 		run = append([]*discordgo.Message{ref}, run...)
 	}
 	return run
+}
+
+// hasThread reports whether a message started a thread.
+func hasThread(m *discordgo.Message) bool {
+	return m.Thread != nil || m.Flags&discordgo.MessageFlagsHasThread != 0
 }
 
 // botMessageText is what the model sees of one of the bot's own messages,
