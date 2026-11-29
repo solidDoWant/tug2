@@ -51,6 +51,7 @@ type statsDB interface {
 	FindPlayers(ctx context.Context, schema, name string) ([]PlayerMatch, int, error)
 	LoadoutRules(ctx context.Context, schema string) (*loadoutRules, error)
 	LoadoutStats(ctx context.Context, schema string, w loadoutWindow) (*loadoutStats, error)
+	HeatmapData(ctx context.Context, schema string, q heatQuery) (*heatData, error)
 }
 
 // QueryResult is what query_stats returns to the model.

@@ -643,6 +643,9 @@ func (b *Bot) sendAnswer(log *slog.Logger, threadID, userID string, ans Answer) 
 			supersedeDrafts(log, b.session, threadID, b.session.State.User.ID, sent.ID)
 		}
 	}
+	if ans.Heatmap != nil {
+		b.sendHeatmap(log, threadID, userID, ans.Heatmap)
+	}
 }
 
 // splitMessage breaks text into chunks of at most max runes, preferring line
@@ -748,6 +751,10 @@ func (b *Bot) onInteraction(s *discordgo.Session, i *discordgo.InteractionCreate
 		return
 	}
 	if i.Type != discordgo.InteractionMessageComponent || i.Message == nil {
+		return
+	}
+	if strings.HasPrefix(i.MessageComponentData().CustomID, heatPrefix+":") {
+		b.onHeatmapInteraction(s, i)
 		return
 	}
 	action, rest, _ := strings.Cut(i.MessageComponentData().CustomID, ":")

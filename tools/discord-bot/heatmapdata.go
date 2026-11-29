@@ -1,0 +1,526 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// Heatmaps (map_heatmap) draw where things happen on a map over its floor
+// plan. Everything comes from the stats database: the floor plan from the map's
+// nav mesh (map_versions, map_nav_areas), the objectives and spawn zones a
+// round was played with (objective_layouts), and the positions every kill, hit
+// and explosion recorded. See stats_13_maps.sql.
+
+const (
+	heatmapStatementTimeout = 8 * time.Second
+	heatmapDeadline         = 15 * time.Second
+	// maxHeatEvents caps the rows read per kind of event; a longer window
+	// draws the most recent ones and says so.
+	maxHeatEvents = 200000
+)
+
+// heatEventKind is what an event is, from the players' side.
+type heatEventKind uint8
+
+const (
+	// A bot killed by a human (an enemy kill).
+	evBotKilled heatEventKind = iota
+	// A human killed by a bot.
+	evPlayerKilledByBot
+	// A human's other deaths: team kills, suicides, the world.
+	evPlayerDiedOther
+	// A hit on a human that did not kill.
+	evPlayerHit
+	// A grenade, rocket or other explosive going off.
+	evExplosion
+)
+
+// heatEvent is one kill, hit or explosion: where the victim (or the
+// explosion) was, and where the killer was when there is one.
+type heatEvent struct {
+	Round   int64
+	At      float64 // Unix seconds
+	Kind    heatEventKind
+	VX, VY  float32
+	VZ      float32
+	KX, KY  float32
+	KZ      float32
+	HasK    bool
+	KHuman  bool // the killer (or thrower) is a human
+	Phase   int  // the objective under attack (control point), or -1 if unknown
+	Counter bool // during a counterattack
+}
+
+type navArea struct {
+	X0, Y0, X1, Y1 float32
+	Z              float32 // mean of the four corners
+}
+
+type layoutObjective struct {
+	CP      int
+	Name    string
+	Cache   bool
+	X, Y, Z float32
+	Zone    *[6]float32 // min x, y, z, max x, y, z
+}
+
+type layoutZone struct {
+	CP       int
+	Security bool
+	Box      [6]float32
+}
+
+// heatData is everything one heatmap request draws from. It is read once and
+// kept while the map's buttons are in use.
+type heatData struct {
+	Server, Map, Mode string
+	From, To          time.Time
+	Version           int
+	MinX, MinY        float64
+	MaxX, MaxY        float64
+	MinZ, MaxZ        float64
+	Areas             []navArea
+	Events            []heatEvent
+	Objectives        []layoutObjective
+	Zones             []layoutZone
+	// Phased is set when the mode plays its objectives in order (checkpoint),
+	// so events have a phase.
+	Phased bool
+	Rounds int
+	// Truncated names the kinds of event cut at maxHeatEvents.
+	Truncated []string
+	// Filter describes a player or weapon filter, for the image's subtitle.
+	Filter string
+}
+
+// heatQuery selects the events of one map.
+type heatQuery struct {
+	Map      string // as the user wrote it; matched against recorded maps
+	Mode     string // game mode; empty for the map's most played one
+	From, To time.Time
+	Player   int64  // SteamID64; 0 for everyone
+	Weapon   string // part of a weapon name; empty for all
+}
+
+var errNoFloorPlans = errors.New("map floor plans aren't recorded on this server yet")
+
+// matchMapName picks the recorded map a user means: an exact name (any case),
+// then the only one containing what they wrote, then the only one whose
+// letters and digits contain it.
+func matchMapName(query string, maps []string) (string, error) {
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
+		return "", errors.New("name a map")
+	}
+	for _, m := range maps {
+		if strings.ToLower(m) == q {
+			return m, nil
+		}
+	}
+	squash := func(s string) string {
+		return strings.Map(func(r rune) rune {
+			if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' {
+				return r
+			}
+			return -1
+		}, strings.ToLower(s))
+	}
+	for _, match := range []func(string) bool{
+		func(m string) bool { return strings.HasPrefix(strings.ToLower(m), q) },
+		func(m string) bool { return strings.Contains(strings.ToLower(m), q) },
+		func(m string) bool { return strings.Contains(squash(m), squash(q)) },
+	} {
+		var found []string
+		for _, m := range maps {
+			if match(m) {
+				found = append(found, m)
+			}
+		}
+		// Prefer the coop version of a map when there is exactly one.
+		if len(found) > 1 {
+			var coop []string
+			for _, m := range found {
+				if strings.Contains(strings.ToLower(m), "coop") {
+					coop = append(coop, m)
+				}
+			}
+			if len(coop) == 1 {
+				return coop[0], nil
+			}
+		}
+		switch {
+		case len(found) == 1:
+			return found[0], nil
+		case len(found) > 1:
+			slices.Sort(found)
+			if len(found) > 8 {
+				found = append(found[:8], "...")
+			}
+			return "", fmt.Errorf("%q matches several maps: %s; say which", query, strings.Join(found, ", "))
+		}
+	}
+	return "", fmt.Errorf("no floor plan is recorded for a map called %q; recorded maps include %s", query, sampleMaps(maps))
+}
+
+func sampleMaps(maps []string) string {
+	s := slices.Clone(maps)
+	slices.Sort(s)
+	if len(s) > 12 {
+		return strings.Join(s[:12], ", ") + " and more"
+	}
+	if len(s) == 0 {
+		return "none yet (a map's floor plan is recorded the first time it loads)"
+	}
+	return strings.Join(s, ", ")
+}
+
+// objectiveRounds is what a round's phases come from: the objectives it
+// completed, in order, and its counterattacks.
+type objectiveRounds map[int64]*roundPhases
+
+type roundPhases struct {
+	done     []phaseMark // completions, by time
+	counters []counterSpan
+}
+
+type phaseMark struct {
+	At float64
+	CP int
+}
+
+type counterSpan struct {
+	From, To float64
+	CP       int
+}
+
+// phaseAt is the objective under attack at t (0 before the first completes)
+// and whether a counterattack was on.
+func (r *roundPhases) phaseAt(t float64) (int, bool) {
+	if r == nil {
+		return -1, false
+	}
+	for _, c := range r.counters {
+		if t >= c.From && t <= c.To {
+			return c.CP, true
+		}
+	}
+	phase := 0
+	for _, d := range r.done {
+		if d.At > t {
+			break
+		}
+		phase = d.CP + 1
+	}
+	return phase, false
+}
+
+// assignPhases sets each event's phase from its round's objective events.
+func assignPhases(events []heatEvent, rounds objectiveRounds) {
+	for _, r := range rounds {
+		sort.Slice(r.done, func(i, j int) bool { return r.done[i].At < r.done[j].At })
+	}
+	for i := range events {
+		events[i].Phase, events[i].Counter = rounds[events[i].Round].phaseAt(events[i].At)
+	}
+}
+
+// HeatmapData reads one map's floor plan, objectives and events.
+func (d *PostgresStatsDB) HeatmapData(ctx context.Context, schema string, q heatQuery) (*heatData, error) {
+	var out *heatData
+	err := d.inReadOnlyTxFor(ctx, schema, heatmapStatementTimeout, heatmapDeadline, func(ctx context.Context, tx pgx.Tx) error {
+		var err error
+		out, err = loadHeatData(ctx, tx, q)
+		return err
+	})
+	if err != nil {
+		if isQueryError(err) {
+			return nil, fmt.Errorf("reading the map: %w", describeQueryError(err))
+		}
+		return nil, err
+	}
+	return out, nil
+}
+
+func loadHeatData(ctx context.Context, tx pgx.Tx, q heatQuery) (*heatData, error) {
+	var have, haveExplosions, haveHits bool
+	if err := tx.QueryRow(ctx, `SELECT to_regclass('map_versions') IS NOT NULL AND to_regclass('objective_layouts') IS NOT NULL,
+		to_regclass('explosions') IS NOT NULL, to_regclass('hits') IS NOT NULL`).Scan(&have, &haveExplosions, &haveHits); err != nil {
+		return nil, err
+	}
+	if !have {
+		return nil, errNoFloorPlans
+	}
+
+	var maps []string
+	rows, err := tx.Query(ctx, `SELECT DISTINCT map_name FROM map_versions`)
+	if err != nil {
+		return nil, err
+	}
+	maps, err = pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, err
+	}
+	name, err := matchMapName(q.Map, maps)
+	if err != nil {
+		return nil, err
+	}
+	d := &heatData{Map: name, From: q.From, To: q.To, Mode: q.Mode}
+
+	if d.Mode == "" {
+		// The mode the map was played in most in the window, else ever.
+		err = tx.QueryRow(ctx, `SELECT game_mode FROM map_runs WHERE map_name = $1 GROUP BY game_mode
+			ORDER BY count(*) FILTER (WHERE started_at >= $2 AND started_at < $3) DESC, count(*) DESC, game_mode
+			LIMIT 1`, name, q.From, q.To).Scan(&d.Mode)
+		if errors.Is(err, pgx.ErrNoRows) {
+			d.Mode = "checkpoint"
+		} else if err != nil {
+			return nil, err
+		}
+	}
+	d.Phased = d.Mode == "checkpoint"
+
+	// The floor plan the window's games were played on, else the latest.
+	err = tx.QueryRow(ctx, `SELECT COALESCE(
+			(SELECT map_version_id FROM map_runs WHERE map_name = $1 AND map_version_id IS NOT NULL AND started_at < $3
+			 ORDER BY (started_at >= $2) DESC, started_at DESC LIMIT 1),
+			(SELECT map_version_id FROM map_versions WHERE map_name = $1 ORDER BY recorded_at DESC LIMIT 1))`,
+		name, q.From, q.To).Scan(&d.Version)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.QueryRow(ctx, `SELECT min_x, min_y, max_x, max_y, min_z, max_z FROM map_versions WHERE map_version_id = $1`,
+		d.Version).Scan(&d.MinX, &d.MinY, &d.MaxX, &d.MaxY, &d.MinZ, &d.MaxZ); err != nil {
+		return nil, err
+	}
+	rows, err = tx.Query(ctx, `SELECT nw_x, nw_y, se_x, se_y, (nw_z + se_z + ne_z + sw_z) / 4 FROM map_nav_areas WHERE map_version_id = $1`, d.Version)
+	if err != nil {
+		return nil, err
+	}
+	d.Areas, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (navArea, error) {
+		var a navArea
+		err := r.Scan(&a.X0, &a.Y0, &a.X1, &a.Y1, &a.Z)
+		return a, err
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	if q.Player != 0 {
+		var player string
+		if err := tx.QueryRow(ctx, `SELECT name FROM name_changes WHERE steam_id = $1 ORDER BY changed_at DESC LIMIT 1`, q.Player).Scan(&player); err == nil {
+			d.Filter = player
+		} else {
+			d.Filter = "one player"
+		}
+	}
+	if q.Weapon != "" {
+		if d.Filter != "" {
+			d.Filter += ", "
+		}
+		d.Filter += q.Weapon
+	}
+
+	// Kills with a human on either side; positions are recorded for every kill
+	// since positions were added.
+	args := []any{name, d.Mode, q.From, q.To, q.Player, q.Weapon, maxHeatEvents + 1}
+	const scope = `JOIN rounds r USING (round_id) JOIN map_runs m USING (map_run_id)
+		WHERE m.map_name = $1 AND m.game_mode = $2`
+	rows, err = tx.Query(ctx, `SELECT k.round_id, extract(epoch FROM k.killed_at)::float8, k.victim_x, k.victim_y, k.victim_z,
+			k.attacker_x, k.attacker_y, k.attacker_z, k.victim_steam_id IS NOT NULL, k.attacker_steam_id IS NOT NULL,
+			k.attacker_bot_name IS NOT NULL, k.victim_team IS NOT DISTINCT FROM k.attacker_team
+		FROM kills k `+scope+` AND k.killed_at >= $3 AND k.killed_at < $4 AND k.victim_x IS NOT NULL
+		  AND ($5::bigint = 0 OR k.attacker_steam_id = $5::bigint OR k.victim_steam_id = $5::bigint)
+		  AND ($6::text = '' OR k.weapon_name ILIKE '%' || $6::text || '%')
+		ORDER BY k.killed_at DESC LIMIT $7::int`, args...)
+	if err != nil {
+		return nil, err
+	}
+	kills, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (heatEvent, error) {
+		var e heatEvent
+		var kx, ky, kz *float32
+		var victimHuman, attackerHuman, attackerBot, sameTeam bool
+		if err := r.Scan(&e.Round, &e.At, &e.VX, &e.VY, &e.VZ, &kx, &ky, &kz, &victimHuman, &attackerHuman, &attackerBot, &sameTeam); err != nil {
+			return e, err
+		}
+		if kx != nil && ky != nil && kz != nil {
+			e.KX, e.KY, e.KZ, e.HasK = *kx, *ky, *kz, true
+		}
+		e.KHuman = attackerHuman
+		switch {
+		case victimHuman && attackerBot:
+			e.Kind = evPlayerKilledByBot
+		case victimHuman:
+			e.Kind = evPlayerDiedOther
+		case attackerHuman && !sameTeam:
+			e.Kind = evBotKilled
+		default:
+			e.Kind = 255 // a bot team kill by a human, or the like: not drawn
+		}
+		return e, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(kills) > maxHeatEvents {
+		kills, d.Truncated = kills[:maxHeatEvents], append(d.Truncated, "kills")
+	}
+	d.Events = append(d.Events, kills...)
+
+	if haveHits {
+		rows, err = tx.Query(ctx, `SELECT h.round_id, extract(epoch FROM h.hit_at)::float8, h.victim_x, h.victim_y, h.victim_z,
+				h.attacker_x, h.attacker_y, h.attacker_z, h.attacker_steam_id IS NOT NULL
+			FROM hits h `+scope+` AND h.hit_at >= $3 AND h.hit_at < $4 AND h.victim_steam_id IS NOT NULL AND h.victim_x IS NOT NULL
+			  AND ($5::bigint = 0 OR h.attacker_steam_id = $5::bigint OR h.victim_steam_id = $5::bigint)
+			  AND ($6::text = '' OR h.weapon_name ILIKE '%' || $6::text || '%')
+			ORDER BY h.hit_at DESC LIMIT $7::int`, args...)
+		if err != nil {
+			return nil, err
+		}
+		hits, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (heatEvent, error) {
+			e := heatEvent{Kind: evPlayerHit}
+			var kx, ky, kz *float32
+			if err := r.Scan(&e.Round, &e.At, &e.VX, &e.VY, &e.VZ, &kx, &ky, &kz, &e.KHuman); err != nil {
+				return e, err
+			}
+			if kx != nil && ky != nil && kz != nil {
+				e.KX, e.KY, e.KZ, e.HasK = *kx, *ky, *kz, true
+			}
+			return e, nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if len(hits) > maxHeatEvents {
+			hits, d.Truncated = hits[:maxHeatEvents], append(d.Truncated, "hits")
+		}
+		d.Events = append(d.Events, hits...)
+	}
+
+	if haveExplosions {
+		rows, err = tx.Query(ctx, `SELECT x.round_id, extract(epoch FROM x.exploded_at)::float8, x.x, x.y, x.z, x.thrower_steam_id IS NOT NULL
+			FROM explosions x `+scope+` AND x.exploded_at >= $3 AND x.exploded_at < $4
+			  AND ($5::bigint = 0 OR x.thrower_steam_id = $5::bigint)
+			  AND ($6::text = '' OR x.explosive ILIKE '%' || $6::text || '%')
+			ORDER BY x.exploded_at DESC LIMIT $7::int`, args...)
+		if err != nil {
+			return nil, err
+		}
+		exps, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (heatEvent, error) {
+			e := heatEvent{Kind: evExplosion}
+			err := r.Scan(&e.Round, &e.At, &e.VX, &e.VY, &e.VZ, &e.KHuman)
+			return e, err
+		})
+		if err != nil {
+			return nil, err
+		}
+		if len(exps) > maxHeatEvents {
+			exps, d.Truncated = exps[:maxHeatEvents], append(d.Truncated, "explosions")
+		}
+		d.Events = append(d.Events, exps...)
+	}
+
+	// The objectives: the layout of the latest round in the window, else the
+	// latest of the map and mode.
+	var layout *int
+	err = tx.QueryRow(ctx, `SELECT r.objective_layout_id FROM rounds r JOIN map_runs m USING (map_run_id)
+		WHERE m.map_name = $1 AND m.game_mode = $2 AND r.objective_layout_id IS NOT NULL AND r.started_at < $4
+		ORDER BY (r.started_at >= $3) DESC, r.started_at DESC LIMIT 1`, name, d.Mode, q.From, q.To).Scan(&layout)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return nil, err
+	}
+	if layout != nil {
+		rows, err = tx.Query(ctx, `SELECT control_point, COALESCE(name, ''), kind = 'cache', x, y, z,
+				zone_min_x, zone_min_y, zone_min_z, zone_max_x, zone_max_y, zone_max_z
+			FROM layout_objectives WHERE objective_layout_id = $1 ORDER BY control_point`, *layout)
+		if err != nil {
+			return nil, err
+		}
+		d.Objectives, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (layoutObjective, error) {
+			var o layoutObjective
+			var z [6]*float32
+			if err := r.Scan(&o.CP, &o.Name, &o.Cache, &o.X, &o.Y, &o.Z, &z[0], &z[1], &z[2], &z[3], &z[4], &z[5]); err != nil {
+				return o, err
+			}
+			if z[0] != nil && z[1] != nil && z[2] != nil && z[3] != nil && z[4] != nil && z[5] != nil {
+				o.Zone = &[6]float32{*z[0], *z[1], *z[2], *z[3], *z[4], *z[5]}
+			}
+			return o, nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		rows, err = tx.Query(ctx, `SELECT control_point, team = 'security', min_x, min_y, min_z, max_x, max_y, max_z
+			FROM layout_spawn_zones WHERE objective_layout_id = $1 ORDER BY control_point, team, zone`, *layout)
+		if err != nil {
+			return nil, err
+		}
+		d.Zones, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (layoutZone, error) {
+			var z layoutZone
+			err := r.Scan(&z.CP, &z.Security, &z.Box[0], &z.Box[1], &z.Box[2], &z.Box[3], &z.Box[4], &z.Box[5])
+			return z, err
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// Phases: each round's completed objectives and counterattacks.
+	roundIDs := map[int64]bool{}
+	for _, e := range d.Events {
+		roundIDs[e.Round] = true
+	}
+	d.Rounds = len(roundIDs)
+	if d.Phased && len(roundIDs) > 0 {
+		ids := make([]int64, 0, len(roundIDs))
+		for id := range roundIDs {
+			ids = append(ids, id)
+		}
+		phases := objectiveRounds{}
+		for _, id := range ids {
+			phases[id] = &roundPhases{}
+		}
+		rows, err = tx.Query(ctx, `SELECT round_id, extract(epoch FROM at)::float8, control_point FROM objective_events
+			WHERE round_id = ANY($1) AND kind IN ('captured', 'cache_destroyed') AND control_point IS NOT NULL`, ids)
+		if err != nil {
+			return nil, err
+		}
+		var round int64
+		var at float64
+		var cp int
+		if _, err := pgx.ForEachRow(rows, []any{&round, &at, &cp}, func() error {
+			phases[round].done = append(phases[round].done, phaseMark{at, cp})
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		var to *float64
+		rows, err = tx.Query(ctx, `SELECT round_id, extract(epoch FROM started_at)::float8, extract(epoch FROM ended_at)::float8, control_point
+			FROM counterattacks WHERE round_id = ANY($1)`, ids)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := pgx.ForEachRow(rows, []any{&round, &at, &to, &cp}, func() error {
+			end := at + 600
+			if to != nil {
+				end = *to
+			}
+			phases[round].counters = append(phases[round].counters, counterSpan{at, end, cp})
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		assignPhases(d.Events, phases)
+	} else {
+		for i := range d.Events {
+			d.Events[i].Phase = -1
+		}
+	}
+	return d, nil
+}
