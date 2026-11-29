@@ -94,7 +94,7 @@ DECLARE v text;
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'kills'::regclass AND attname = 'damage' AND NOT attisdropped) THEN
         FOR v IN SELECT viewname FROM pg_views WHERE schemaname = current_schema() AND (viewname LIKE 'v\_%' OR viewname LIKE '%\_current') LOOP
-            EXECUTE format('DROP VIEW IF EXISTS %I CASCADE', v);
+            EXECUTE format('DROP VIEW IF EXISTS %I.%I CASCADE', current_schema(), v);
         END LOOP;
         ALTER TABLE kills ADD COLUMN damage SMALLINT CHECK (damage >= 0);
     END IF;
@@ -149,13 +149,16 @@ CREATE INDEX IF NOT EXISTS idx_hits_victim ON hits (victim_steam_id) WHERE victi
 -- The direction each victim faced, added after the first deploy at the end of kills and hits, as damage
 -- was: every stats view is dropped first (v_kills and v_hits select k.* and h.*), and stats_05..07
 -- create them again in this same boot.
+-- Views are dropped by schema-qualified name: CASCADE drops some before the loop reaches them, and an
+-- unqualified name would then find the other server's view of that name through search_path (test's
+-- search_path includes public, where main's views are), which this role does not own.
 DO $$
 DECLARE v text;
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'kills'::regclass AND attname = 'victim_yaw' AND NOT attisdropped)
        OR NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'hits'::regclass AND attname = 'victim_yaw' AND NOT attisdropped) THEN
         FOR v IN SELECT viewname FROM pg_views WHERE schemaname = current_schema() AND (viewname LIKE 'v\_%' OR viewname LIKE '%\_current') LOOP
-            EXECUTE format('DROP VIEW IF EXISTS %I CASCADE', v);
+            EXECUTE format('DROP VIEW IF EXISTS %I.%I CASCADE', current_schema(), v);
         END LOOP;
         ALTER TABLE kills ADD COLUMN IF NOT EXISTS victim_yaw REAL;
         ALTER TABLE hits ADD COLUMN IF NOT EXISTS victim_yaw REAL;
