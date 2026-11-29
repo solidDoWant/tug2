@@ -264,7 +264,7 @@ COMMENT ON COLUMN map_versions.map_version_id IS 'Version key.';
 COMMENT ON COLUMN map_versions.map_name IS 'v2_maps.map_name.';
 COMMENT ON COLUMN map_versions.content_md5 IS 'Hash of the version''s areas; two nav files with the same areas share a version.';
 COMMENT ON COLUMN map_versions.nav_version IS 'Nav file format version (16 for Insurgency).';
-COMMENT ON COLUMN map_versions.nav_subversion IS 'Insurgency''s nav format revision (3 or 4 so far).';
+COMMENT ON COLUMN map_versions.nav_subversion IS 'Insurgency''s nav format revision (2 to 4 so far). A nav whose header holds something else (some packed navs hold the map's size) is recorded with the revision its layout matches: 3 for 17-byte hiding spots, 4 for 19.';
 COMMENT ON COLUMN map_versions.area_count IS 'Number of nav areas.';
 COMMENT ON COLUMN map_versions.min_x IS 'Bounds of all areas, world units (about an inch each).';
 COMMENT ON COLUMN map_versions.min_y IS 'Bounds of all areas, world units.';
