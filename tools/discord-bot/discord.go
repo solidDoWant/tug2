@@ -32,6 +32,8 @@ type Bot struct {
 
 	// nicks caches server nicknames by user ID; see authorName.
 	nicks *nickCache
+	// notes remembers the tools behind each reply; see replyNotes.
+	notes *replyNotes
 }
 
 // NewSession creates the Discord session shared by the bot and the
@@ -60,6 +62,7 @@ func NewBot(ctx context.Context, cfg *Config, session *discordgo.Session, agent 
 		ctx:      ctx,
 		inFlight: map[string]bool{},
 		nicks:    newNickCache(),
+		notes:    newReplyNotes(),
 
 		commandsRegistered: map[string]bool{},
 	}
@@ -460,7 +463,11 @@ func (b *Bot) history(threadID string) ([]Turn, error) {
 			continue
 		}
 		if m.Author.ID == me {
-			turns = append(turns, Turn{FromBot: true, Text: botMessageText(m)})
+			text := botMessageText(m)
+			if note := b.notes.get(m.ID); note != "" {
+				text += "\n" + note
+			}
+			turns = append(turns, Turn{FromBot: true, Text: text})
 			continue
 		}
 		if m.Author.Bot {
@@ -547,6 +554,9 @@ func (b *Bot) sendAnswer(log *slog.Logger, threadID, userID string, ans Answer) 
 		if err != nil {
 			log.Error("sending answer", "err", err)
 			return
+		}
+		if i == 0 {
+			b.notes.put(sent.ID, toolNote(ans.ToolsUsed))
 		}
 		if len(send.Embeds) > 0 {
 			// The new draft replaces any earlier one still pending here.
