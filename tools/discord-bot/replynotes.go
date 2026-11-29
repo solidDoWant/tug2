@@ -115,33 +115,38 @@ func collectNameMarkdown(encoded string, into map[string]string) {
 	walk(v)
 }
 
-// linkPlayerNames writes each player name the model left plain as its name_md
-// (bold, linked to the Steam profile), since the model doesn't reliably copy
-// name_md. Only whole-word, unformatted occurrences outside code are changed:
-// a name already in bold was left that way on purpose (long lists drop the
-// links), and names shorter than 3 characters are too likely to be words.
+// maxLinkedNames is how many different players a reply can link: a longer
+// list drops the links to save space (the system prompt says so), keeping
+// the names bold.
+const maxLinkedNames = 10
+
+// linkPlayerNames writes each player name the model left plain, or only bold,
+// as its name_md (bold, linked to the Steam profile), since the model doesn't
+// reliably copy name_md. Only whole-word occurrences outside code change, and
+// names shorter than 3 characters are too likely to be words. In a reply that
+// names more than maxLinkedNames players, bold names are left as they are.
 func linkPlayerNames(text string, names map[string]string) string {
 	if len(names) == 0 {
 		return text
 	}
 	// Longest first, so a name inside a longer one doesn't take its place.
 	keys := make([]string, 0, len(names))
-	for k := range names {
-		if utf8.RuneCountInString(k) >= 3 {
-			keys = append(keys, k)
+	mentioned := 0
+	for k, md := range names {
+		if utf8.RuneCountInString(k) < 3 {
+			continue
+		}
+		keys = append(keys, k)
+		if strings.Contains(text, k) || strings.Contains(text, md) || strings.Contains(text, escapeMarkdown(k)) {
+			mentioned++
 		}
 	}
 	slices.SortFunc(keys, func(a, b string) int { return len(b) - len(a) })
-
-	// Code spans are left alone: split on backticks, edit the even parts.
-	parts := strings.Split(text, "`")
-	for i := 0; i < len(parts); i += 2 {
-		parts[i] = linkNamesIn(parts[i], keys, names)
-	}
-	return strings.Join(parts, "`")
+	upgradeBold := mentioned <= maxLinkedNames
+	return outsideCode(text, func(s string) string { return linkNamesIn(s, keys, names, upgradeBold) })
 }
 
-func linkNamesIn(s string, keys []string, names map[string]string) string {
+func linkNamesIn(s string, keys []string, names map[string]string, upgradeBold bool) string {
 	// Everything already written as name_md, and each replacement, becomes a
 	// placeholder until the end, so no later (shorter) name matches inside it.
 	var held []string
@@ -152,6 +157,15 @@ func linkNamesIn(s string, keys []string, names map[string]string) string {
 	for _, k := range keys {
 		if md := names[k]; strings.Contains(s, md) {
 			s = strings.ReplaceAll(s, md, hold(md))
+		}
+	}
+	if upgradeBold {
+		for _, k := range keys {
+			for _, form := range []string{k, escapeMarkdown(k)} {
+				if bold := "**" + form + "**"; strings.Contains(s, bold) {
+					s = strings.ReplaceAll(s, bold, hold(names[k]))
+				}
+			}
 		}
 	}
 	for _, k := range keys {

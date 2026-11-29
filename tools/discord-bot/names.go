@@ -131,13 +131,13 @@ func (m *nameMatches) judge() {
 		m.Advice = "Several players match equally well." + ask
 	case best == matchRank("exact"):
 		m.Confidence = confidenceExact
-		m.Advice = "One player has exactly this name; use them, and say which name matched."
+		m.Advice = "One player has exactly this name; use them."
 	case near > 1:
 		m.Confidence = confidenceAmbiguous
 		m.Advice = "One player's name contains the search, but others match once spaces, separators, punctuation or leetspeak are ignored." + ask
 	default:
 		m.Confidence = confidenceClear
-		m.Advice = "One player's name contains the search and no other comes close; use them, and say which name matched. The others listed match less well."
+		m.Advice = "One player's name contains the search and no other comes close; use them. The others listed match less well."
 	}
 	if m.More {
 		m.Advice += " There were more matches than listed; if none is right, ask for the full name."

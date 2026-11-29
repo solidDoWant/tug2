@@ -81,8 +81,9 @@ type Config struct {
 	// MaxToolRounds caps model<->tool round trips per question.
 	MaxToolRounds int
 	// TokensPerQuestion caps the tokens processed for one question across all
-	// rounds; 0 means no cap. Reaching it ends the lookups and the model
-	// answers with what it has.
+	// rounds, with cache reads counted at a tenth (see weightedTokens); 0 means
+	// no cap. Reaching it ends the lookups and the model answers with what it
+	// has.
 	TokensPerQuestion int
 	// MaxContextTokens caps the size of any single model call's input. The
 	// default keeps every call under the 100K-token prompt size above which
