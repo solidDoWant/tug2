@@ -59,7 +59,7 @@ DECLARE
         'v2_maps', 'game_modes', 'theaters', 'weapon_types', 'weapons', 'bot_classes', 'items', 'players', 'sessions',
         'name_changes', 'server_builds', 'server_boots', 'map_runs', 'rounds', 'survival_levels',
         'counterattacks', 'v2_player_rounds', 'v2_player_round_weapons', 'player_spans', 'spawns',
-        'spawn_items', 'kills', 'hits', 'team_kill_forgives', 'revives', 'revive_helpers', 'heals',
+        'spawn_items', 'spawn_upgrades', 'kills', 'hits', 'team_kill_forgives', 'revives', 'revive_helpers', 'heals',
         'heal_holds', 'v2_fire_support_calls', 'objective_events', 'objective_participants',
         -- Theater versions and map run cvars (stats_11_theaters.sql, issue #87).
         'map_run_cvars', 'theater_versions', 'theater_explosives', 'theater_weapons', 'theater_upgrades',

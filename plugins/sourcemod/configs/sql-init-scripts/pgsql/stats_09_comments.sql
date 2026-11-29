@@ -16,7 +16,11 @@ COMMENT ON COLUMN spawns.spawn_id IS 'Spawn key.';
 COMMENT ON COLUMN spawns.round_id IS 'rounds.round_id.';
 COMMENT ON COLUMN spawns.steam_id IS 'players.steam_id.';
 COMMENT ON COLUMN spawns.spawned_at IS 'When they spawned.';
-COMMENT ON TABLE spawn_items IS 'The loadout carried at each spawn: weapons, gear and upgrades by theater item name.';
+COMMENT ON TABLE spawn_items IS 'The loadout carried at each spawn: weapons and gear by theater item name. Their upgrades (attachments): spawn_upgrades.';
+COMMENT ON TABLE spawn_upgrades IS 'The upgrades (attachments: optics, grips, ammo types...) on each weapon at each spawn. Recorded since 2026-11-29; earlier spawns have none.';
+COMMENT ON COLUMN spawn_upgrades.spawn_id IS 'spawns.spawn_id.';
+COMMENT ON COLUMN spawn_upgrades.weapon_item_id IS 'items.item_id of the weapon (its spawn_items row).';
+COMMENT ON COLUMN spawn_upgrades.upgrade_item_id IS 'items.item_id of the upgrade: join items for its theater name.';
 COMMENT ON COLUMN spawn_items.spawn_id IS 'spawns.spawn_id.';
 COMMENT ON COLUMN spawn_items.item_id IS 'items.item_id: join items for the theater item name.';
 

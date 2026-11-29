@@ -33,6 +33,16 @@ CREATE TABLE IF NOT EXISTS spawn_items (
     PRIMARY KEY (spawn_id, item_id)
 );
 
+-- The upgrades (attachments) on each weapon of a spawn's loadout. The weapon is one of the spawn's
+-- items; an upgrade on two weapons is a row for each.
+CREATE TABLE IF NOT EXISTS spawn_upgrades (
+    spawn_id        BIGINT NOT NULL,
+    weapon_item_id  SMALLINT NOT NULL,
+    upgrade_item_id SMALLINT NOT NULL REFERENCES items,
+    PRIMARY KEY (spawn_id, weapon_item_id, upgrade_item_id),
+    FOREIGN KEY (spawn_id, weapon_item_id) REFERENCES spawn_items
+);
+
 -- Every player_death with a human on either side. Each side's team is as the game had it at the death
 -- (humans and bots alike), so a kill's kind needs nothing but its own row.
 CREATE TABLE IF NOT EXISTS kills (
