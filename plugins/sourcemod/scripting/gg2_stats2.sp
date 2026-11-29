@@ -24,6 +24,9 @@
 //   - Recording is off until the stats_*.sql migrations have created the v2 tables in the server's
 //     schema (checked at connect and each map start), so a server that does not list them records
 //     nothing.
+//   - Once per map, the theater it runs (stats_11_theaters.sql) and the English text of the names that
+//     theater's items show players, read from the mounted localisation files (stats_12_names.sql).
+//     See "Theater capture" and "Localised names" below.
 
 #pragma semicolon 1
 #pragma newdecls required
@@ -157,6 +160,27 @@ char      g_theaterCall[4096];  // pending stats_record_theater call, after the 
 char g_json[THEATER_PIECE + 64];
 int  g_jsonLen;
 ArrayList g_jsonPieces;
+
+// Localised names (see "Localised names" below)
+#define LOC_TOKEN_MAX 1024      // code points kept of one quoted string in a localisation file
+#define LOC_TEXT_MAX  200       // code points of text recorded per token (item names are short)
+#define LOC_ESC_MAX   (LOC_TEXT_MAX * 9 + 8)   // that text as the body of a U&'' literal
+
+StringMap g_locWanted;          // print_name tokens of the theater being read: lower case, no '#'
+StringMap g_locText;            // token -> its text, as the body of a U&'' literal
+ArrayList g_locFiles;           // localisation files to read, in order (later ones win)
+StringMap g_locFileSeen;        // lower-case paths already in g_locFiles
+ArrayList g_locQueries;         // pending localised_names upserts, sent in their own transaction
+
+File g_locFile;                 // the file being read, through the engine's file system
+bool g_locUtf16;
+int  g_locBuf[4096];            // bytes read ahead
+int  g_locBufLen;
+int  g_locBufPos;
+int  g_locUnitBack = -1;        // a code unit read ahead (an unpaired surrogate's successor)
+int  g_locCharBack = -1;        // a code point read ahead (the end of a bare word)
+int  g_tok[LOC_TOKEN_MAX];      // the current token's code points
+int  g_tokLen;
 
 // counterattack in progress
 bool  g_counterActive;
@@ -747,6 +771,7 @@ public Action Timer_Flush(Handle timer)
 void Flush()
 {
     if (!g_ready || g_db == null) return;
+    SendLocalisedNames();
     if (g_bufferedRows == 0 && g_plainStmts.Length == 0) return;
 
     bool haveRoundRows = g_stmts.Length > 0;
@@ -2581,6 +2606,7 @@ bool ReadTheater(const char[] path)
     }
 
     g_jsonPieces = new ArrayList(ByteCountToCells(THEATER_PIECE + 64));
+    g_locWanted = new StringMap();
     g_json[0] = '\0';
     g_jsonLen = 0;
     bool ok = true;
@@ -2609,6 +2635,7 @@ bool ReadTheater(const char[] path)
         }
         JsonAppend("}");
         JsonCut();
+        FindLocalisationFiles(kv);
     }
     delete kv;
 
@@ -2626,6 +2653,10 @@ bool ReadTheater(const char[] path)
                    path, counts[1], counts[2], counts[0], counts[3], counts[4], g_jsonPieces.Length);
     }
     delete g_jsonPieces;
+    if (ok) RecordLocalisedNames();
+    delete g_locWanted;
+    delete g_locFiles;
+    delete g_locFileSeen;
     return ok;
 }
 
@@ -2713,6 +2744,9 @@ bool EmitSection(KeyValues kv, int s, int &count)
             }
         }
         count++;
+        // Weapons, upgrades, gear and classes: the token of the name players see.
+        if (s >= 1 && PairValue(resolved, "print_name", value, sizeof(value)))
+            WantLocalisedName(value);
         if (!firstOut) JsonAppend(",");
         firstOut = false;
         JsonAppend("[");
@@ -2944,4 +2978,516 @@ void StringToLower(char[] s)
 {
     for (int i = 0; s[i] != '\0'; i++)
         s[i] = CharToLower(s[i]);
+}
+
+// ===================================================================================================
+// Localised names
+// ===================================================================================================
+//
+// With each theater it records, the English text of every print_name token the recorded weapons,
+// upgrades, gear and classes use (#M4A1 -> "M4A1") is upserted into localised_names
+// (stats_12_names.sql), one row per token, so readers such as the Discord bot need no copy of the
+// game's text. Only those tokens are kept, never whole files.
+//
+// The text is in the localisation files the server mounts, read through the engine's file system
+// (use_valve_fs), which sees the stock VPKs and workshop items as KeyValues.ImportFromFile does. The
+// files, in the order read, later ones winning a token both define:
+//   1. resource/insurgency_english.txt, the stock text;
+//   2. every *english*.txt directly in resource/ and resource/ui/, by name (closecaption_* and
+//      subtitles_* skipped: they are large and name no items);
+//   3. the files the theater's core/precache block names with "localize" (%language% -> english),
+//      which is how a mod's text reaches clients; one the server does not have is skipped.
+//
+// The files are UTF-16 LE with a byte order mark (UTF-8 is also read, with or without one), in the
+// KeyValues-like form "lang" { "Language" "English" "Tokens" { "token" "text" ... } }, with //
+// comments. A pair followed by a condition is kept only when it holds on a Windows client
+// ([$WIN32], [!$X360]; console ones are dropped). The text is decoded to code points here (surrogate
+// pairs joined, anything malformed U+FFFD) and sent as U&'' escapes, so the statement is plain ASCII
+// and can never carry invalid UTF-8.
+//
+// The upserts go in their own transaction with the next flush, so a problem with them can never
+// drop recorded stats.
+
+void WantLocalisedName(const char[] printName)
+{
+    if (printName[0] != '#' || printName[1] == '\0') return;
+    char token[128];
+    strcopy(token, sizeof(token), printName[1]);
+    StringToLower(token);
+    g_locWanted.SetValue(token, true);
+}
+
+// The files to read, in order. kv is at the theater's root.
+void FindLocalisationFiles(KeyValues kv)
+{
+    g_locFiles = new ArrayList(ByteCountToCells(PLATFORM_MAX_PATH));
+    g_locFileSeen = new StringMap();
+    AddLocalisationFile("resource/insurgency_english.txt");
+    AddLocalisationDir("resource");
+    AddLocalisationDir("resource/ui");
+
+    char key[64], value[PLATFORM_MAX_PATH];
+    if (kv.JumpToKey("core"))
+    {
+        if (kv.JumpToKey("precache"))
+        {
+            if (kv.GotoFirstSubKey(false))
+            {
+                do
+                {
+                    if (kv.GetDataType(NULL_STRING) == KvData_None) continue;
+                    kv.GetSectionName(key, sizeof(key));
+                    if (!StrEqual(key, "localize", false)) continue;
+                    kv.GetString(NULL_STRING, value, sizeof(value));
+                    ReplaceString(value, sizeof(value), "%language%", "english", false);
+                    AddLocalisationFile(value);
+                }
+                while (kv.GotoNextKey(false));
+                kv.GoBack();
+            }
+            kv.GoBack();
+        }
+        kv.GoBack();
+    }
+}
+
+void AddLocalisationFile(const char[] path)
+{
+    char lower[PLATFORM_MAX_PATH];
+    strcopy(lower, sizeof(lower), path);
+    StringToLower(lower);
+    ReplaceString(lower, sizeof(lower), "\\", "/");
+    if (g_locFileSeen.ContainsKey(lower)) return;
+    g_locFileSeen.SetValue(lower, true);
+    if (!FileExists(path, true))
+    {
+        LogMessage("[STATS2] Localisation file %s not found: its names are not recorded", path);
+        return;
+    }
+    g_locFiles.PushString(path);
+}
+
+void AddLocalisationDir(const char[] dir)
+{
+    DirectoryListing listing = OpenDirectory(dir, true);
+    if (listing == null) return;
+    ArrayList names = new ArrayList(ByteCountToCells(PLATFORM_MAX_PATH));
+    char name[PLATFORM_MAX_PATH], lower[PLATFORM_MAX_PATH], path[PLATFORM_MAX_PATH];
+    FileType type;
+    while (listing.GetNext(name, sizeof(name), type))
+    {
+        if (type != FileType_File) continue;
+        strcopy(lower, sizeof(lower), name);
+        StringToLower(lower);
+        int n = strlen(lower);
+        if (n < 4 || !StrEqual(lower[n - 4], ".txt") || StrContains(lower, "english") == -1) continue;
+        if (StrContains(lower, "closecaption") == 0 || StrContains(lower, "subtitles") == 0) continue;
+        names.PushString(name);
+    }
+    delete listing;
+    names.Sort(Sort_Ascending, Sort_String);
+    for (int i = 0; i < names.Length; i++)
+    {
+        names.GetString(i, name, sizeof(name));
+        Format(path, sizeof(path), "%s/%s", dir, name);
+        AddLocalisationFile(path);
+    }
+    delete names;
+}
+
+// Reads the files and queues the upserts.
+void RecordLocalisedNames()
+{
+    if (g_locWanted.Size == 0 || g_locFiles == null) return;
+    float started = GetEngineTime();
+    g_locText = new StringMap();
+    char path[PLATFORM_MAX_PATH], used[1024], piece[PLATFORM_MAX_PATH + 16];
+    used[0] = '\0';
+    for (int i = 0; i < g_locFiles.Length; i++)
+    {
+        g_locFiles.GetString(i, path, sizeof(path));
+        int found = ReadLocalisationFile(path);
+        if (found < 0)
+        {
+            LogError("[STATS2] Could not read localisation file %s", path);
+            continue;
+        }
+        if (found == 0) continue;
+        Format(piece, sizeof(piece), "%s%s (%d)", used[0] == '\0' ? "" : ", ", path, found);
+        StrCat(used, sizeof(used), piece);
+    }
+
+    // The tokens no file defines, for the log.
+    char missing[600], token[128], text[LOC_ESC_MAX];
+    missing[0] = '\0';
+    int nMissing = 0;
+    StringMapSnapshot snap = g_locWanted.Snapshot();
+    for (int i = 0; i < snap.Length; i++)
+    {
+        snap.GetKey(i, token, sizeof(token));
+        if (g_locText.ContainsKey(token)) continue;
+        if (nMissing++ < 20)
+        {
+            if (missing[0] != '\0') StrCat(missing, sizeof(missing), " ");
+            StrCat(missing, sizeof(missing), token);
+        }
+    }
+    delete snap;
+
+    // INSERT ... ON CONFLICT, split to fit STMT_MAX.
+    char head[] = "INSERT INTO localised_names (token, english, recorded_at) VALUES ";
+    char tail[] = " ON CONFLICT (token) DO UPDATE SET english = EXCLUDED.english, recorded_at = EXCLUDED.recorded_at";
+    char stmt[STMT_MAX + 1], tuple[LOC_ESC_MAX + 300], qtoken[300];
+    stmt[0] = '\0';
+    if (g_locQueries == null) g_locQueries = new ArrayList(ByteCountToCells(STMT_MAX + 1));
+    g_locQueries.Clear();
+    snap = g_locText.Snapshot();
+    for (int i = 0; i < snap.Length; i++)
+    {
+        snap.GetKey(i, token, sizeof(token));
+        g_locText.GetString(token, text, sizeof(text));
+        Quote(token, qtoken, sizeof(qtoken));
+        Format(tuple, sizeof(tuple), "(%s,U&'%s',now())", qtoken, text);
+        if (stmt[0] != '\0' && strlen(stmt) + strlen(tuple) + sizeof(tail) + 2 >= STMT_MAX)
+        {
+            StrCat(stmt, sizeof(stmt), tail);
+            g_locQueries.PushString(stmt);
+            stmt[0] = '\0';
+        }
+        if (stmt[0] == '\0') strcopy(stmt, sizeof(stmt), head);
+        else StrCat(stmt, sizeof(stmt), ",");
+        StrCat(stmt, sizeof(stmt), tuple);
+    }
+    delete snap;
+    if (stmt[0] != '\0')
+    {
+        StrCat(stmt, sizeof(stmt), tail);
+        g_locQueries.PushString(stmt);
+    }
+
+    LogMessage("[STATS2] Localised names: %d of %d tokens found in %d files in %.2f s (%d statements); from: %s",
+               g_locText.Size, g_locWanted.Size, g_locFiles.Length, GetEngineTime() - started, g_locQueries.Length,
+               used[0] == '\0' ? "none" : used);
+    if (nMissing > 0)
+        LogMessage("[STATS2] Localised names: %d tokens defined by no file, e.g. %s", nMissing, missing);
+    delete g_locText;
+}
+
+// Sends the queued upserts, in their own transaction (Execute retries a lost connection).
+void SendLocalisedNames()
+{
+    if (g_locQueries == null || g_locQueries.Length == 0) return;
+    ArrayList queries = g_locQueries;
+    g_locQueries = null;
+    Execute(queries, 0);
+}
+
+// Reads one file, keeping the text of wanted tokens in g_locText. The number kept, or -1 if it
+// could not be opened.
+int ReadLocalisationFile(const char[] path)
+{
+    g_locFile = OpenFile(path, "rb", true);
+    if (g_locFile == null) return -1;
+    g_locBufLen = 0;
+    g_locBufPos = 0;
+    g_locUnitBack = -1;
+    g_locCharBack = -1;
+
+    // Byte order mark: FF FE is UTF-16 LE, EF BB BF (or none) UTF-8.
+    int b0 = LocByte(), b1 = LocByte();
+    g_locUtf16 = b0 == 0xFF && b1 == 0xFE;
+    if (!g_locUtf16 && !(b0 == 0xEF && b1 == 0xBB && LocByte() == 0xBF))
+        g_locBufPos = 0;    // no mark: still the first buffer, so start again
+
+    int depth = 0, found = 0, type;
+    bool inTokens, haveKey, havePending;
+    char key[128], pendingKey[128], pendingText[LOC_ESC_MAX];
+    while ((type = LocToken()) != 0)
+    {
+        if (type == 4)
+        {
+            // A condition after a pair applies to that pair.
+            if (havePending && !LocConditionHolds()) havePending = false;
+            continue;
+        }
+        if (havePending)
+        {
+            g_locText.SetString(pendingKey, pendingText);
+            found++;
+            havePending = false;
+        }
+        if (type == 2)
+        {
+            depth++;
+            inTokens = depth == 2 && haveKey && StrEqual(key, "tokens");
+            haveKey = false;
+        }
+        else if (type == 3)
+        {
+            if (depth == 2) inTokens = false;
+            if (depth > 0) depth--;
+            haveKey = false;
+        }
+        else if (!haveKey)
+        {
+            TokenAsKey(key, sizeof(key));
+            haveKey = true;
+        }
+        else
+        {
+            haveKey = false;
+            int unused;
+            if (inTokens && depth == 2 && key[0] != '\0' && g_locWanted.GetValue(key, unused))
+            {
+                TokenAsLiteral(pendingText, sizeof(pendingText));
+                if (pendingText[0] != '\0')
+                {
+                    strcopy(pendingKey, sizeof(pendingKey), key);
+                    havePending = true;
+                }
+            }
+        }
+    }
+    if (havePending)
+    {
+        g_locText.SetString(pendingKey, pendingText);
+        found++;
+    }
+    delete g_locFile;
+    return found;
+}
+
+int LocByte()
+{
+    if (g_locBufPos >= g_locBufLen)
+    {
+        g_locBufLen = g_locFile.Read(g_locBuf, sizeof(g_locBuf), 1);
+        g_locBufPos = 0;
+        if (g_locBufLen <= 0)
+        {
+            g_locBufLen = 0;
+            return -1;
+        }
+    }
+    return g_locBuf[g_locBufPos++] & 0xFF;
+}
+
+// The next UTF-16 code unit, or byte for UTF-8; -1 at the end.
+int LocUnit()
+{
+    if (g_locUnitBack >= 0)
+    {
+        int u = g_locUnitBack;
+        g_locUnitBack = -1;
+        return u;
+    }
+    int lo = LocByte();
+    if (lo < 0 || !g_locUtf16) return lo;
+    int hi = LocByte();
+    if (hi < 0) return -1;
+    return lo | (hi << 8);
+}
+
+// The next code point, or -1 at the end. Malformed input gives U+FFFD, never a surrogate.
+int LocChar()
+{
+    if (g_locCharBack >= 0)
+    {
+        int c = g_locCharBack;
+        g_locCharBack = -1;
+        return c;
+    }
+    int u = LocUnit();
+    if (u < 0) return -1;
+    if (g_locUtf16)
+    {
+        if (u >= 0xD800 && u <= 0xDBFF)
+        {
+            int v = LocUnit();
+            if (v >= 0xDC00 && v <= 0xDFFF)
+                return 0x10000 + ((u - 0xD800) << 10) + (v - 0xDC00);
+            if (v >= 0) g_locUnitBack = v;
+            return 0xFFFD;
+        }
+        if (u >= 0xDC00 && u <= 0xDFFF) return 0xFFFD;
+        return u;
+    }
+    if (u < 0x80) return u;
+    int more, cp, min;
+    if (u >= 0xC2 && u <= 0xDF)      { more = 1; cp = u & 0x1F; min = 0x80; }
+    else if (u >= 0xE0 && u <= 0xEF) { more = 2; cp = u & 0x0F; min = 0x800; }
+    else if (u >= 0xF0 && u <= 0xF4) { more = 3; cp = u & 0x07; min = 0x10000; }
+    else return 0xFFFD;
+    for (int i = 0; i < more; i++)
+    {
+        int b = LocUnit();
+        if (b < 0x80 || b > 0xBF)
+        {
+            if (b >= 0) g_locUnitBack = b;
+            return 0xFFFD;
+        }
+        cp = (cp << 6) | (b & 0x3F);
+    }
+    if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return 0xFFFD;
+    return cp;
+}
+
+void TokenPush(int c)
+{
+    if (g_tokLen < LOC_TOKEN_MAX) g_tok[g_tokLen++] = c;
+}
+
+bool LocSpace(int c)
+{
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == 0xFEFF;
+}
+
+// The next token into g_tok: 0 end, 1 quoted string, 2 '{', 3 '}', 4 condition ([...], without
+// the brackets), 5 bare word.
+int LocToken()
+{
+    int c;
+    g_tokLen = 0;
+    for (;;)
+    {
+        c = LocChar();
+        if (c < 0) return 0;
+        if (LocSpace(c)) continue;
+        if (c == '/')
+        {
+            int d = LocChar();
+            if (d == '/')
+            {
+                while ((c = LocChar()) >= 0 && c != '\n') {}
+                continue;
+            }
+            if (d >= 0) g_locCharBack = d;
+        }
+        break;
+    }
+    if (c == '{') return 2;
+    if (c == '}') return 3;
+    if (c == '"')
+    {
+        while ((c = LocChar()) >= 0 && c != '"')
+        {
+            if (c == '\\')
+            {
+                int e = LocChar();
+                if (e < 0) break;
+                if (e == 'n') c = '\n';
+                else if (e == 't') c = '\t';
+                else if (e == '"' || e == '\\') c = e;
+                else
+                {
+                    TokenPush('\\');
+                    c = e;
+                }
+            }
+            TokenPush(c);
+        }
+        return 1;
+    }
+    if (c == '[')
+    {
+        while ((c = LocChar()) >= 0 && c != ']' && c != '\n') TokenPush(c);
+        return 4;
+    }
+    TokenPush(c);
+    while ((c = LocChar()) >= 0)
+    {
+        if (LocSpace(c) || c == '"' || c == '{' || c == '}')
+        {
+            g_locCharBack = c;
+            break;
+        }
+        TokenPush(c);
+    }
+    return 5;
+}
+
+// The token as a lower-case key; "" if it is not plain ASCII or too long.
+void TokenAsKey(char[] out, int maxlen)
+{
+    out[0] = '\0';
+    if (g_tokLen >= maxlen) return;
+    for (int i = 0; i < g_tokLen; i++)
+    {
+        int c = g_tok[i];
+        if (c <= 0 || c >= 0x80)
+        {
+            out[0] = '\0';
+            return;
+        }
+        out[i] = CharToLower(c);
+    }
+    out[g_tokLen] = '\0';
+}
+
+// The token, trimmed and cut to LOC_TEXT_MAX code points, as the body of a U&'' literal: printable
+// ASCII as is (' and \ doubled), everything else \XXXX or \+XXXXXX.
+void TokenAsLiteral(char[] out, int maxlen)
+{
+    int first = 0, last = g_tokLen - 1;
+    while (first <= last && g_tok[first] <= ' ') first++;
+    while (last >= first && g_tok[last] <= ' ') last--;
+    if (last - first + 1 > LOC_TEXT_MAX) last = first + LOC_TEXT_MAX - 1;
+    int j = 0;
+    for (int i = first; i <= last && j < maxlen - 10; i++)
+    {
+        int c = g_tok[i];
+        if (c == 0) continue;
+        if (c == '\'' || c == '\\')
+        {
+            out[j++] = c;
+            out[j++] = c;
+        }
+        else if (c >= 0x20 && c < 0x7F)
+        {
+            out[j++] = c;
+        }
+        else if (c < 0x10000)
+        {
+            Format(out[j], maxlen - j, "\\%04X", c);
+            j += 5;
+        }
+        else
+        {
+            Format(out[j], maxlen - j, "\\+%06X", c);
+            j += 8;
+        }
+    }
+    out[j] = '\0';
+}
+
+// Whether the condition in g_tok holds on a Windows PC client: terms joined by || and &&, each
+// optionally negated with !. $WIN32 and $WINDOWS hold; every other ($X360, $PS3, $OSX, ...) not.
+bool LocConditionHolds()
+{
+    char cond[128];
+    int j = 0;
+    for (int i = 0; i < g_tokLen && j < sizeof(cond) - 1; i++)
+    {
+        int c = g_tok[i];
+        if (c > ' ' && c < 0x80) cond[j++] = CharToUpper(c);
+    }
+    cond[j] = '\0';
+
+    char alts[8][128], terms[8][64];
+    int nAlts = ExplodeString(cond, "||", alts, sizeof(alts), sizeof(alts[]));
+    for (int a = 0; a < nAlts; a++)
+    {
+        int nTerms = ExplodeString(alts[a], "&&", terms, sizeof(terms), sizeof(terms[]));
+        bool all = nTerms > 0;
+        for (int t = 0; t < nTerms && all; t++)
+        {
+            bool neg = terms[t][0] == '!';
+            char name[64];
+            strcopy(name, sizeof(name), terms[t][neg ? 1 : 0]);
+            bool holds = StrEqual(name, "$WIN32") || StrEqual(name, "$WINDOWS");
+            all = holds != neg;
+        }
+        if (all) return true;
+    }
+    return false;
 }

@@ -49,6 +49,8 @@ type statsDB interface {
 	Query(ctx context.Context, schema, sql string) (*QueryResult, error)
 	Schema(ctx context.Context, schema string) ([]schemaTable, error)
 	FindPlayers(ctx context.Context, schema, name string) ([]PlayerMatch, int, error)
+	LoadoutRules(ctx context.Context, schema string) (*loadoutRules, error)
+	LoadoutStats(ctx context.Context, schema string, w loadoutWindow) (*loadoutStats, error)
 }
 
 // QueryResult is what query_stats returns to the model.
@@ -123,7 +125,13 @@ func (d *PostgresStatsDB) Query(ctx context.Context, schema, sql string) (*Query
 // resets the connection. errRowLimit from fn is returned as is, with the
 // connection dropped rather than reset.
 func (d *PostgresStatsDB) inReadOnlyTx(ctx context.Context, schema string, fn func(context.Context, pgx.Tx) error) error {
-	ctx, cancel := context.WithTimeout(ctx, queryDeadline)
+	return d.inReadOnlyTxFor(ctx, schema, queryStatementTimeout, queryDeadline, fn)
+}
+
+// inReadOnlyTxFor is inReadOnlyTx with its own limits, for the bot's fixed
+// queries that are known to need longer than the model's (and are cached).
+func (d *PostgresStatsDB) inReadOnlyTxFor(ctx context.Context, schema string, statementTimeout, deadline time.Duration, fn func(context.Context, pgx.Tx) error) error {
+	ctx, cancel := context.WithTimeout(ctx, deadline)
 	defer cancel()
 
 	conn, err := d.pool.Acquire(ctx)
@@ -146,8 +154,8 @@ func (d *PostgresStatsDB) inReadOnlyTx(ctx context.Context, schema string, fn fu
 	_, err = tx.Exec(ctx,
 		"SELECT set_config('statement_timeout', $1, true), set_config('lock_timeout', $2, true), "+
 			"set_config('idle_in_transaction_session_timeout', $3, true), set_config('search_path', $4, true)",
-		fmt.Sprint(queryStatementTimeout.Milliseconds()), fmt.Sprint(queryLockTimeout.Milliseconds()),
-		fmt.Sprint(queryDeadline.Milliseconds()), pgx.Identifier{schema}.Sanitize())
+		fmt.Sprint(statementTimeout.Milliseconds()), fmt.Sprint(queryLockTimeout.Milliseconds()),
+		fmt.Sprint(deadline.Milliseconds()), pgx.Identifier{schema}.Sanitize())
 	if err == nil {
 		err = fn(ctx, tx)
 	}

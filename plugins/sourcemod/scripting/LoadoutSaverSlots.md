@@ -9,7 +9,7 @@ one stage or the other, never both.
 
 Player-facing behaviour is unchanged — `!savelo`, `!loadlo`, `!clearlo`, `!listlo`, `!dello`, named
 loadouts, the cap, the cooldowns and the supply check all work exactly as documented in
-[LoadoutSaver.md](LoadoutSaver.md).
+[LoadoutSaver.md](LoadoutSaver.md). The one addition is `!loadcode`, below.
 
 ## What was actually wrong
 
@@ -176,6 +176,78 @@ No new purchase path is involved, so nothing can be bought that a live load coul
 item still goes through `inventory_buy_*`, which applies class restrictions and supply cost, and the
 usual "N item(s) could not be equipped" read-back runs after it. The automatic class-pick and
 `inventory_reset` loads are not held — they were dropped while dead before and still are.
+
+## Loadout codes (`!loadcode`)
+
+The Discord bot suggests loadouts as text and attaches a short code. `!loadcode <code>` (console
+`sm_loadcode <code>`) buys that loadout for the player's **current** class. The bot never applies
+anything; the player chooses to. Nothing is saved.
+
+A code is decoded into the same in-memory item list a saved loadout is read into and handed to
+`ApplyLoadout`, so there is no second purchase path: the same `inventory_sell_all` /
+`inventory_buy_*` sequence, gear before weapons, upgrades bought onto their weapon's purchase index,
+the same load cooldown, the same hold-until-respawn when typed while dead (the code is re-decoded on
+spawn), and the same "N item(s) could not be equipped" read-back for anything the class refuses or
+the player cannot afford. The two differences are both about there being no saved set behind it: the
+read-back does not say "your saved loadout is unchanged", and a short code load clears the save
+guard instead of arming it.
+
+No class needs to be known first and no Steam id is needed, since there is no set to pick and no
+database involved.
+
+### Format, version 1
+
+Fixed - the bot encodes to exactly this.
+
+- Text is base64url (RFC 4648 §5, `A-Z a-z 0-9 - _`), **no padding**. Surrounding whitespace (and
+  console quotes) is ignored; any other character is rejected.
+- Decoded bytes:
+  - byte 0: version, `1`.
+  - then 2-byte records `[tag][engine id]`. Tag `1` gear, `2` weapon, `3` upgrade, which goes on
+    the most recent weapon record before it. The id (1..255) is the item's id in that category in
+    the **loaded** theater - the id `TheaterItem_Name` / `TheaterItem_Find` from
+    [`gg2_theater_items`](gg2_theater_items.md) use, which is the engine's own.
+  - last 2 bytes: big-endian CRC-16/CCITT-FALSE (poly `0x1021`, init `0xFFFF`, no reflection, xorout
+    0) over each record's theater name, lower-cased, joined with `\n`, no trailing newline, in record
+    order. Check value: `"123456789"` → `0x29B1`, asserted when the plugin starts.
+- Records are bought in order, so a stack of grenades is the same weapon record repeated.
+
+Storing theater ids is exactly what the [storage section](#why-names-rather-than-ids) warns against,
+and it is acceptable here only because of the checksum. A code is short-lived, and the checksum is
+over **names**: after a theater edit an id either names nothing or names a different item, and either
+way the recomputed checksum differs, so a stale code is refused whole rather than buying the wrong
+kit.
+
+### Worked example
+
+Gear 5 `sec_heavy_armor`, weapon 12 `weapon_m4a1`, upgrade 40 `optic_aimpoint` on it:
+
+```
+checksum over  "sec_heavy_armor\nweapon_m4a1\noptic_aimpoint"  = 0x6759
+bytes          01  01 05  02 0C  03 28  67 59
+code           AQEFAgwDKGdZ
+```
+
+so `!loadcode AQEFAgwDKGdZ` - on a theater where those three ids have those three names.
+
+### What a code cannot do
+
+| Input | Behaviour |
+| --- | --- |
+| Empty | Usage message |
+| Not base64url, wrong version, odd length, no records, unknown tag, id 0, upgrade before any weapon | "That isn't a valid loadout code (reason)" plus usage; nothing bought |
+| Any id the loaded theater does not define, or the checksum does not match | "That code was made for a different theater version. Ask the bot for a fresh one." Nothing bought, logged with the code |
+| Theater not read yet | Same "Loading is unavailable right now" as `!loadlo` |
+| Items the class cannot have or the player cannot afford | Skipped by the game, reported by the read-back, as for `!loadlo` |
+
+Two things for the encoder to know:
+
+- **Leave melee out.** Saved loadouts never contain slot 2 (see above) because the knife survives
+  `inventory_sell_all`. The plugin cannot tell a weapon's slot from its theater id alone, so a code
+  that includes the knife makes it buy a second one or have it refused.
+- **Mind chat length.** A Source chat line is cut at about 127 characters, and `!loadcode ` takes 10,
+  so a code typed in chat should stay under roughly 115 characters (about 40 records). The console
+  takes up to 512.
 
 ## Failure modes
 

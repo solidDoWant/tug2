@@ -5,7 +5,8 @@
 # (the whole file as one query inside BEGIN/COMMIT), twice, because the migrator re-runs every file on
 # every boot. Then test.sql seeds old and v2 data as the dual-writing plugins would and checks the
 # views' arithmetic, and plugin_sql.sql replays two of gg2_stats2's flushes statement for statement, and
-# theaters.sql records test's theaters as gg2_stats2 sends them (theater_doc.py builds the same JSON).
+# theaters.sql records test's theaters as gg2_stats2 sends them (theater_doc.py builds the same JSON),
+# and names.sql upserts localised names as gg2_stats2 does and checks the discord-bot role can read them.
 #
 #   tools/stats-schema-test/run.sh            # needs docker and psql
 #
@@ -26,6 +27,7 @@ for _ in $(seq 60); do psql "$ADMIN dbname=postgres" -Atc 'select 1' > /dev/null
 
 psql "$ADMIN dbname=postgres" -q -v ON_ERROR_STOP=1 <<'EOF'
 CREATE ROLE "insurgency-test" LOGIN PASSWORD 't';
+CREATE ROLE "discord-bot" NOLOGIN;
 CREATE DATABASE "sourcemod-insurgency-stats";
 EOF
 psql "$ADMIN dbname=sourcemod-insurgency-stats" -q -v ON_ERROR_STOP=1 <<'EOF'
@@ -67,6 +69,13 @@ python3 theater_doc.py "$THEATERS" theater_tug_nvg_default_survival.theater > "$
     | psql "$USER_DB" -q -v ON_ERROR_STOP=1 -f - > /dev/null
 echo "theaters: ok"
 rm -rf "$TMP"
+# Localised names (stats_12_names.sql), then the bot's grants as DatabaseMigrator applies them last.
+psql "$USER_DB" -q -v ON_ERROR_STOP=1 -f names.sql > /dev/null
+apply discord_bot_grants.sql
+if [ "$(psql "$ADMIN dbname=sourcemod-insurgency-stats" -Atc "SELECT has_table_privilege('discord-bot', '\"insurgency-test\".localised_names', 'SELECT')")" != t ]; then
+    echo "FAIL: discord-bot cannot read localised_names"; exit 1
+fi
+echo "names: ok"
 # A boot recomputes rounds cached by an older definition (results.sql marked two).
 apply stats_03_results.sql
 if [ "$(psql "$USER_DB" -Atc "SELECT count(*) FROM round_results_done WHERE def_hash <> stats_results_hash()")" != 0 ]; then

@@ -3,7 +3,7 @@
 A Discord bot that answers questions about the game servers in plain English,
 and helps players file bug reports and feature requests on GitHub. It uses a
 Claude model with a fixed set of tools; the model can only read stats, query
-server state, search and read issues, and draft issues. Filing an issue always needs
+server state, suggest loadouts, search and read issues, and draft issues. Filing an issue always needs
 the reporter to press **Confirm**.
 
 ## What it does
@@ -46,6 +46,89 @@ the reporter to press **Confirm**.
   the Source server query (A2S) on the game port, so it needs no RCON password.
   Round and objective are parsed from the hostname that `gg2_hostname_rounds`
   writes for the server browser, so that plugin must be running.
+- **Loadout suggestions:** "best medic loadout", "a good cheap sniper build
+  for Ministry", "something underrated for support", "a long-range kit", "a
+  random kit on test". The `suggest_loadout` tool only makes loadouts the class
+  could actually buy on that server and mode: items it is sold, weapons that
+  fit the slots its gear gives, attachments that fit the weapon and each other,
+  all within the starting supply or a budget. The rules are the theater the
+  server last ran in that mode, as `gg2_stats2` recorded it
+  (`stats_11_theaters.sql`, issue #87), so a theater change reaches the bot at
+  the next map with no rebuild. [`loadouts.go`](loadouts.go) lists which rules
+  are read and which assumed. Free cosmetic attachments (skins) are never
+  suggested.
+
+  Which valid loadout it picks comes from play. [`loadoutstats.go`](loadoutstats.go)
+  reads it:
+  - Every spawn's loadout (`spawn_items`, `spawn_upgrades`) is a life, which
+    lasts until the death, the next spawn or the round's end.
+  - Each life gets six measures: enemy kills, time alive, damage dealt,
+    objective captures, revives and heals given, and team kills. Each is divided
+    by that player's own average, so an item gets no credit for the player who
+    carries it.
+  - Lives are weighted by age (60-day half-life).
+  - An item's lives from before its theater definition last changed are left
+    out (a cost, rate of fire or magazine change starts its record afresh).
+  - Lives are summed for the mode, the class, the class on maps of one
+    engagement range, and the class on one map. A map's range is close, medium
+    or long, from the median distance of player kills there.
+
+  [`loadoutmodel.go`](loadoutmodel.go) fits the model:
+  - Weapons and gear are rated by a ridge regression over all items together,
+    with an intercept. An item carried alongside a good one doesn't take its
+    credit, and one everyone carries doesn't take the baseline. Attachments are
+    rated against their weapon's lives.
+  - Each scope is shrunk toward the one above it, using only its own lives, so
+    a few lives move little and nothing counts twice.
+  - Items used by fewer than 3 players count as no data, and their stats aren't
+    shown.
+  - `focus` picks which measures count: balanced (default) weighs them all,
+    with revives and heals counting most for medics; or kills, survival,
+    damage, objectives or teamwork alone.
+  - `pick` is best (default), popular, underrated or random. Popularity is only
+    a bounded tie-breaker in best.
+  - Each suggestion is the best of 40 candidates under one Thompson draw from
+    every item's uncertainty. Asking again gives something else, and untested
+    items are tried now and then. `variety` scales the draws.
+  - A budget below the starting supply, or a cheap build, makes cheaper items
+    win near-ties.
+
+  The stats cover the last 120 days. They are read in one query (20 s limit)
+  and cached for an hour per server and mode, refreshed in the background. If
+  they can't be read, the picks ignore them and say so.
+
+  `check_loadout` takes a loadout someone describes, with items by name in
+  part. It reports whether the class can buy it, its cost and each item's
+  stats. It also lists the single changes the model rates best (swap or drop
+  a weapon, gear item or attachment), each with its estimated gain and new
+  cost.
+
+  Item and class names are the game's English names. `gg2_stats2` records them
+  from the server's own localisation files into `localised_names`
+  (`stats_12_names.sql`). Where a name is missing, the bot shows a tidied
+  theater name. Nothing about items is built into the bot.
+
+  With `loadout_codes` set for a server (see below), each loadout also gets a
+  code. Players type `!loadcode <code>` in game to buy it for their current
+  class (LoadoutSaverSlots' `sm_loadcode`; knives aren't in codes). The bot
+  never applies anything itself.
+
+  Suggestions are text only, and the bot never ties them to a player. The
+  tools are offered wherever `query_stats` is (`STATS_DB_URL` plus a server's
+  `stats_db_schema`). A server that hasn't recorded a theater yet says so.
+
+  **Checking the model** (`loadout-backtest`): fits the model on older lives
+  and tests it on the most recent ones it hasn't seen, for several ridge
+  strengths and half-lives. For each setting it reports the rank correlation
+  of predicted and actual results (0 is no better than chance) and the actual
+  result by fifth of prediction. Use it to tell whether "best" beats random,
+  and to choose `ridgeLambda` and `loadoutHalfLifeDays` once there is data.
+  It only reads, but runs long queries, so run it off-peak:
+
+  ```sh
+  STATS_DB_URL=... discord-bot loadout-backtest -schema public -mode checkpoint \
+    -test-days 21 -train-days 120 -lambda 5,10,30,100 -half-life 30,60,120
+  ```
 - **Using the API:** gives people links to the public stats API, its docs and
   curl examples. These come from a built-in endpoint reference that a test
   checks against the stats API's OpenAPI spec, so the bot doesn't invent
@@ -582,10 +665,15 @@ liveness probe at `/livez` and readiness at `/readyz` on `HEALTH_ADDR`.
     "public_stats_api_url": "https://test-stats.example.com",
     "query_address": "game.example.com:27001",
     "stats_db_schema": "insurgency-test",
-    "loadout_db_schema": "insurgency-test"
+    "loadout_db_schema": "insurgency-test",
+    "loadout_codes": true
   }
 ]
 ```
+
+- `loadout_codes` adds a `!loadcode` code to each suggested loadout. Set it
+  only once the server runs a LoadoutSaverSlots with `sm_loadcode`, or players
+  get an unknown command.
 
 - `stats_api_url` is the address the bot itself calls, typically in-cluster.
   It is never shown to users or to the model.
