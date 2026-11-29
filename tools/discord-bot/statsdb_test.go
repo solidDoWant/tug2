@@ -80,8 +80,10 @@ type fakeStatsDB struct {
 	// tables is what Schema returns per schema; schemaErr fails it.
 	tables map[string][]schemaTable
 	// rules and stats are what LoadoutRules and LoadoutStats return per schema.
-	rules     map[string]*loadoutRules
-	stats     map[string]*loadoutStats
+	rules map[string]*loadoutRules
+	stats map[string]*loadoutStats
+	// heat is what HeatmapData returns per schema.
+	heat      map[string]*heatData
 	schemaErr error
 }
 
@@ -104,6 +106,14 @@ func (f *fakeStatsDB) LoadoutStats(_ context.Context, schema string, w loadoutWi
 		return st, nil
 	}
 	return newLoadoutStats(w.From, w.To), nil
+}
+
+func (f *fakeStatsDB) HeatmapData(_ context.Context, schema string, q heatQuery) (*heatData, error) {
+	if d := f.heat[schema]; d != nil {
+		c := *d
+		return &c, nil
+	}
+	return nil, errNoFloorPlans
 }
 
 func (f *fakeStatsDB) FindPlayers(context.Context, string, string) ([]PlayerMatch, int, error) {

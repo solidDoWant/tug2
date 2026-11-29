@@ -68,7 +68,11 @@ DECLARE
         'theater_squad_slots', 'theater_unresolved_references', 'weapon_abilities',
         'theater_weapon_abilities', 'theater_upgrade_abilities',
         -- English text of theater print_name tokens (stats_12_names.sql).
-        'localised_names'
+        'localised_names',
+        -- Explosions (stats_02_events.sql), map floor plans and objective layouts (stats_13_maps.sql),
+        -- for the heatmaps. Not map_nav_upload, which is staging.
+        'explosions', 'map_versions', 'map_nav_files', 'map_nav_areas', 'objective_layouts',
+        'layout_objectives', 'layout_spawn_zones'
     ];
     have_v2 boolean := to_regproc('stats_round_id') IS NOT NULL;
     r record;

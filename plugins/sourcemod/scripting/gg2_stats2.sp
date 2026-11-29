@@ -27,6 +27,9 @@
 //   - Once per map, the theater it runs (stats_11_theaters.sql) and the English text of the names that
 //     theater's items show players, read from the mounted localisation files (stats_12_names.sql).
 //     See "Theater capture" and "Localised names" below.
+//   - Once per map version, the map's floor plan from its nav mesh, and per round the objectives and
+//     spawn zones it was played with (stats_13_maps.sql), for the Discord bot's heatmaps. See
+//     "Map floor plan" and "Objective layouts" below.
 
 #pragma semicolon 1
 #pragma newdecls required
@@ -77,16 +80,18 @@ enum
     T_LEVELS,
     T_COUNTERATTACKS,
     T_HITS,
+    T_EXPLOSIONS,
     T_COUNT
 };
 
 char g_tableInsert[T_COUNT][] = {
-    "INSERT INTO kills (round_id, killed_at, victim_steam_id, victim_bot_name, victim_team, victim_bot_class_id, victim_x, victim_y, victim_z, attacker_steam_id, attacker_bot_name, attacker_team, attacker_bot_class_id, attacker_x, attacker_y, attacker_z, assister_steam_id, assister_bot_name, weapon_name, hitgroup, headshot, domination, revenge, savior, offensive, defensive, damagebits, customkill, attacker_stance, attacker_aim, damage) VALUES ",
+    "INSERT INTO kills (round_id, killed_at, victim_steam_id, victim_bot_name, victim_team, victim_bot_class_id, victim_x, victim_y, victim_z, attacker_steam_id, attacker_bot_name, attacker_team, attacker_bot_class_id, attacker_x, attacker_y, attacker_z, assister_steam_id, assister_bot_name, weapon_name, hitgroup, headshot, domination, revenge, savior, offensive, defensive, damagebits, customkill, attacker_stance, attacker_aim, damage, victim_yaw) VALUES ",
     "INSERT INTO player_spans (round_id, steam_id, started_at, ended_at, team, squad, squad_slot, class_template) VALUES ",
     "INSERT INTO v2_fire_support_calls (round_id, called_at, steam_id, support_type, target_x, target_y, target_z, failure_reason, refunded_at) VALUES ",
     "INSERT INTO survival_levels (round_id, level, reached_at) VALUES ",
     "INSERT INTO counterattacks (round_id, control_point, started_at, ended_at, finale) VALUES ",
-    "INSERT INTO hits (round_id, hit_at, victim_steam_id, victim_bot_name, victim_team, victim_bot_class_id, victim_x, victim_y, victim_z, attacker_steam_id, attacker_bot_name, attacker_team, attacker_bot_class_id, attacker_x, attacker_y, attacker_z, weapon_name, hitgroup, damage, health_after, damagebits, attacker_stance, attacker_aim) VALUES "
+    "INSERT INTO hits (round_id, hit_at, victim_steam_id, victim_bot_name, victim_team, victim_bot_class_id, victim_x, victim_y, victim_z, attacker_steam_id, attacker_bot_name, attacker_team, attacker_bot_class_id, attacker_x, attacker_y, attacker_z, weapon_name, hitgroup, damage, health_after, damagebits, attacker_stance, attacker_aim, victim_yaw) VALUES ",
+    "INSERT INTO explosions (round_id, exploded_at, explosive, thrower_steam_id, thrower_bot_name, thrower_team, x, y, z, enemies_affected) VALUES "
 };
 
 char g_tableSuffix[T_COUNT][] = {
@@ -95,6 +100,7 @@ char g_tableSuffix[T_COUNT][] = {
     "",
     " ON CONFLICT DO NOTHING",
     " ON CONFLICT DO NOTHING",
+    "",
     ""
 };
 
@@ -182,6 +188,41 @@ int  g_locCharBack = -1;        // a code point read ahead (the end of a bare wo
 int  g_tok[LOC_TOKEN_MAX];      // the current token's code points
 int  g_tokLen;
 
+// Map floor plan (see "Map floor plan" below)
+#define NAV_MAGIC           0xFEEDFACE
+#define NAV_AREAS_PER_TICK  1500        // areas read per timer tick while uploading a new nav
+
+bool      g_haveMaps;           // stats_13_maps.sql is applied: map versions and layouts are recorded
+bool      g_navStarted;         // this map's nav was looked at (or given up on)
+bool      g_navKnown;           // its fingerprint is in map_nav_files, so map runs can be linked to it
+int       g_navSerial;          // bumped at each map change, so a late callback is ignored
+int       g_navSize, g_navBspSize, g_navAreaCount, g_navVersion, g_navSubversion, g_bspSize;
+int       g_navAreasRead;
+File      g_navFile;
+ArrayList g_navStmts;           // upload statements, filled as the areas are read
+char      g_navStmt[STMT_MAX + 1];
+char      g_navTupleHead[400];  // the fingerprint columns every staging row starts with
+
+// Objective layouts (see "Objective layouts" below)
+#define LAYOUT_MAX_POINTS 32
+#define LAYOUT_MAX_ZONES  64
+#define LAYOUT_SETTLE     1.5       // seconds an active objective must hold before its spawn zones are read
+
+bool  g_layoutSeen[LAYOUT_MAX_POINTS];
+bool  g_layoutCache[LAYOUT_MAX_POINTS];
+bool  g_layoutHasZone[LAYOUT_MAX_POINTS];
+float g_layoutPos[LAYOUT_MAX_POINTS][3];
+float g_layoutZone[LAYOUT_MAX_POINTS][6];
+char  g_layoutName[LAYOUT_MAX_POINTS][64];
+int   g_layoutZoneCount;
+int   g_layoutZoneCp[LAYOUT_MAX_ZONES];
+int   g_layoutZoneTeam[LAYOUT_MAX_ZONES];
+float g_layoutZoneBox[LAYOUT_MAX_ZONES][6];
+bool  g_layoutZonesRead[LAYOUT_MAX_POINTS];
+int   g_layoutPending = -1;          // the active objective, waiting LAYOUT_SETTLE before its zones are read
+float g_layoutPendingSince;
+char  g_layoutCall[STMT_MAX - 1200]; // pending stats_record_layout call, after the round key; "" = none
+
 // counterattack in progress
 bool  g_counterActive;
 float g_counterStart;
@@ -256,6 +297,7 @@ bool  g_healOpen[MAXPLAYERS + 1];
 int   g_healPatient[MAXPLAYERS + 1];
 float g_healStart[MAXPLAYERS + 1];
 float g_healLast[MAXPLAYERS + 1];
+float g_healPos[MAXPLAYERS + 1][3];   // where the patient was when the heal started
 int   g_healHp[MAXPLAYERS + 1];
 bool  g_healFull[MAXPLAYERS + 1];
 ArrayList g_healHolds[MAXPLAYERS + 1];    // {start, end, reason} rows
@@ -285,6 +327,7 @@ public void OnPluginStart()
     g_flushItems    = new StringMap();
     g_sessionStart  = new StringMap();
     g_sessionName   = new StringMap();
+    g_navStmts      = new ArrayList(ByteCountToCells(STMT_MAX + 1));
     ResetTheaterCapture(true);
 
     // Whole seconds of wall time minus engine uptime; a reload can land a second off, which
@@ -314,6 +357,7 @@ public void OnPluginStart()
     HookEvent("time_weapon", Event_TimeWeapon);
     HookEvent("grenade_thrown", Event_GrenadeThrown);
     HookEvent("grenade_detonate", Event_GrenadeDetonate);
+    HookEvent("missile_detonate", Event_MissileDetonate);
     HookEvent("controlpoint_captured", Event_ControlPointCaptured);
     HookEvent("controlpoint_neutralized", Event_ControlPointNeutralized);
     HookEvent("object_destroyed", Event_ObjectDestroyed);
@@ -364,6 +408,9 @@ public Action Cmd_Status(int args)
     PrintToServer("[STATS2] round key: %s", g_roundKey);
     PrintToServer("[STATS2] theater: items_ready=%d captured=%d pending=%d pieces=%d file=%s_%s",
                   g_theaterItemsReady, g_theaterCaptured, g_theaterCall[0] != '\0', g_theaterParts.Length, g_theater, g_mode);
+    PrintToServer("[STATS2] maps: schema=%d nav_started=%d known=%d reading=%d areas=%d/%d size=%d bsp=%d/%d sub=%d; layout: zones=%d pending_call=%d",
+                  g_haveMaps, g_navStarted, g_navKnown, g_navFile != null, g_navAreasRead, g_navAreaCount, g_navSize,
+                  g_navBspSize, g_bspSize, g_navSubversion, g_layoutZoneCount, g_layoutCall[0] != '\0');
     for (int client = 1; client <= MaxClients; client++)
         if (IsClientInGame(client) && !IsFakeClient(client))
             PrintToServer("[STATS2] client %d: human=%d team=%d", client, IsHuman(client), GetClientTeam(client));
@@ -463,7 +510,8 @@ public void OnDatabaseConnected(Database db, const char[] error, any data)
 // a PostgreSQL boolean as 0.
 void CheckTables()
 {
-    g_db.Query(OnTablesChecked, "SELECT (to_regproc('stats_round_id') IS NOT NULL)::int, current_schema()");
+    g_db.Query(OnTablesChecked, "SELECT (to_regproc('stats_round_id') IS NOT NULL)::int, current_schema(), "
+                              ... "(to_regproc('stats_record_layout') IS NOT NULL AND to_regproc('stats_map_nav_finish') IS NOT NULL)::int");
 }
 
 public Action Timer_Reconnect(Handle timer)
@@ -491,12 +539,16 @@ public void OnTablesChecked(Database db, DBResultSet results, const char[] error
         return;
     }
     g_disabled = false;
-    LogMessage("[STATS2] Recording into schema %s", schema);
+    g_haveMaps = results.FetchInt(2) != 0;
+    LogMessage("[STATS2] Recording into schema %s%s", schema, g_haveMaps ? "" : " (no stats_13_maps.sql: no floor plans or objective layouts)");
     CloseEarlierBootsSessions();
     if (g_resuming)
         ResumeFromDatabase();
     else
+    {
         g_ready = true;
+        StartNavCapture();
+    }
 }
 
 // A restart or crash ends every session without a player_disconnect, so sessions an earlier boot left
@@ -605,6 +657,7 @@ void FinishResume()
             StartSessionIfNew(client);
     g_ready = true;
     LogMessage("[STATS2] Late load: resumed round %d", g_round);
+    StartNavCapture();
 }
 
 public void OnAdminDatabaseConnected(Database db, const char[] error, any data)
@@ -820,6 +873,7 @@ void Flush()
             queries.PushString(stmt);
         }
         AddTheaterCall(queries, head);
+        AddMapStatements(queries, head);
         // A round that is over gets its cached results (re)computed with everything written for it,
         // in the same transaction (stats_03_results.sql). It never fails the flush.
         if (g_roundOver || g_closingRound)
@@ -1005,6 +1059,8 @@ void StartMap(float startedAt)
     // gg2_theater_items may have read this map's tables before this ran.
     ResetTheaterCapture(false);
     if (g_theaterItemsReady) CaptureTheater();
+    ResetNavCapture();
+    StartNavCapture();
 }
 
 public Action Timer_LateTheater(Handle timer)
@@ -1021,6 +1077,7 @@ public void OnMapEnd()
 {
     CloseAllAndFlush();
     ResetTheaterCapture(true);
+    ResetNavCapture();
     g_mapActive  = false;
     g_round      = 0;
     g_lastMapEnd = GetEngineTime();
@@ -1039,6 +1096,7 @@ void CloseAllAndFlush()
         }
         EndCounterattack(now);
         EmitAllCounters();
+        if (!g_roundOver && g_roundHumans) QueueLayoutCall();
     }
     g_closingRound = true;
     Flush();
@@ -1062,6 +1120,7 @@ void StartRound(bool fresh)
     g_roundHumans = false;
     g_roundLive   = fresh ? 0.0 : (GameRules_GetProp("m_iGameState") == GAME_STATE_RUNNING ? g_roundStart : 0.0);
     g_counterActive = false;
+    ResetLayout();
     BuildRoundKey();
 
     // The game resets its round stats at round start; a late load keeps what is there.
@@ -1133,6 +1192,7 @@ public void Event_RoundEnd(Event event, const char[] name, bool dontBroadcast)
                "UPDATE rounds SET ended_at = %s, live_at = COALESCE(live_at, %s), winner = %s, end_reason = %s, mvp_steam_id = %s WHERE round_id = (SELECT id FROM r)",
                ts, live, winner, reason, mvp);
         AddStmt(stmt);
+        QueueLayoutCall();
     }
 
     for (int client = 1; client <= MaxClients; client++)
@@ -1198,6 +1258,8 @@ public Action Timer_Second(Handle timer)
         if (g_healOpen[healer] && (g_healFull[healer] || now - g_healLast[healer] > HEAL_GAP))
             CloseHeal(healer);
     }
+
+    if (!g_roundOver) LayoutTick(now);
 
     // Counterattacks (checkpoint): the game exposes only whether one is on.
     if (!g_roundOver)
@@ -1520,6 +1582,12 @@ public void Event_PlayerSpawn(Event event, const char[] name, bool dontBroadcast
     DataPack pack = new DataPack();
     pack.WriteCell(GetClientUserId(client));
     pack.WriteFloat(GetEngineTime());
+    // Where the game placed them; the loadout is read a moment later, by when they may have moved.
+    float pos[3];
+    GetClientAbsOrigin(client, pos);
+    pack.WriteFloat(pos[0]);
+    pack.WriteFloat(pos[1]);
+    pack.WriteFloat(pos[2]);
     // The game hands the loadout out just after the spawn event.
     CreateTimer(0.5, Timer_RecordSpawn, pack, TIMER_FLAG_NO_MAPCHANGE | TIMER_DATA_HNDL_CLOSE);
 }
@@ -1529,14 +1597,18 @@ public Action Timer_RecordSpawn(Handle timer, DataPack pack)
     pack.Reset();
     int   client  = GetClientOfUserId(pack.ReadCell());
     float spawned = pack.ReadFloat();
+    float pos[3];
+    pos[0] = pack.ReadFloat();
+    pos[1] = pack.ReadFloat();
+    pos[2] = pack.ReadFloat();
     if (!IsHuman(client) || !IsPlayerAlive(client) || !HaveRound()) return Plugin_Stop;
 
     char ts[64], stmt[4096], item[96];
     Ts(spawned, ts, sizeof(ts));
     // Continues the "WITH r AS (...)" the flush puts in front.
     Format(stmt, sizeof(stmt),
-           ", s AS (INSERT INTO spawns (round_id, steam_id, spawned_at) SELECT id, %s, %s FROM r ON CONFLICT DO NOTHING RETURNING spawn_id) ",
-           g_sid[client], ts);
+           ", s AS (INSERT INTO spawns (round_id, steam_id, spawned_at, x, y, z) SELECT id, %s, %s, %.1f, %.1f, %.1f FROM r ON CONFLICT DO NOTHING RETURNING spawn_id) ",
+           g_sid[client], ts, pos[0], pos[1], pos[2]);
 
     // Items: gear by theater name, weapons by classname. One row each; duplicates collapse.
     StringMap seen  = new StringMap();
@@ -1724,19 +1796,33 @@ public Action Event_PlayerDeath(Event event, const char[] name, bool dontBroadca
         IntToString(g_killDamage[victim], damage, sizeof(damage));
     g_killDamageTick[victim] = -1;
 
+    char yaw[16];
+    VictimYaw(victim, yaw, sizeof(yaw));
+
     int flags = event.GetInt("deathflags");
     char tuple[1536];
     Format(tuple, sizeof(tuple),
-           "%s,%s,%s,%s,%s,%.1f,%.1f,%.1f,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%d,%d,%s,%s,%s",
+           "%s,%s,%s,%s,%s,%.1f,%.1f,%.1f,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%d,%d,%s,%s,%s,%s",
            ts, vsid, vbot, vteam, vcls,
            event.GetFloat("x"), event.GetFloat("y"), event.GetFloat("z"),
            asid, abot, ateam, acls, ax, ay, az, ssid, sbot, qweapon, hitgroup,
            (flags & 0x10) ? "true" : "false", (flags & 0x04) ? "true" : "false",
            (flags & 0x08) ? "true" : "false", (flags & 0x20) ? "true" : "false",
            (flags & 0x40) ? "true" : "false", (flags & 0x80) ? "true" : "false",
-           event.GetInt("damagebits"), event.GetInt("customkill"), stance, aim, damage);
+           event.GetInt("damagebits"), event.GetInt("customkill"), stance, aim, damage, yaw);
     AddRow(T_KILLS, tuple);
     return Plugin_Continue;
+}
+
+// The direction a player faces, in degrees (0 = +x, 90 = +y), from their view angles.
+void VictimYaw(int client, char[] out, int maxlen)
+{
+    float ang[3];
+    GetClientEyeAngles(client, ang);
+    float yaw = ang[1];
+    while (yaw > 180.0) yaw -= 360.0;
+    while (yaw < -180.0) yaw += 360.0;
+    Format(out, maxlen, "%.1f", yaw);
 }
 
 // One side of a kill: a human's SteamID, or a bot's name, team and class.
@@ -1889,11 +1975,13 @@ void AddHitRow(int victim, int attacker, Event event, int hitgroup, int dmg, int
     }
     char group[24] = "NULL";
     HitgroupName(hitgroup, group, sizeof(group));
+    char yaw[16];
+    VictimYaw(victim, yaw, sizeof(yaw));
 
     char tuple[1536];
-    Format(tuple, sizeof(tuple), "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%d,%d,%d,%s,%s",
+    Format(tuple, sizeof(tuple), "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%d,%d,%d,%s,%s,%s",
            ts, vsid, vbot, vteam, vcls, vx, vy, vz, asid, abot, ateam, acls, ax, ay, az, qweapon, group,
-           dmg, health, event.GetInt("damagebits"), stance, aim);
+           dmg, health, event.GetInt("damagebits"), stance, aim, yaw);
     AddRow(T_HITS, tuple);
 }
 
@@ -2018,6 +2106,7 @@ public void Event_PlayerBlind(Event event, const char[] name, bool dontBroadcast
 
 public void Event_GrenadeDetonate(Event event, const char[] name, bool dontBroadcast)
 {
+    RecordExplosion(event, true);
     int tick     = GetGameTickCount();
     int thrower  = GetClientOfUserId(event.GetInt("userid"));
     bool counted = HaveRound() && IsHuman(thrower);
@@ -2030,6 +2119,46 @@ public void Event_GrenadeDetonate(Event event, const char[] name, bool dontBroad
         if (GetClientTeam(i) == team) g_teammatesFlashed[thrower]++;
         else g_enemiesFlashed[thrower]++;
     }
+}
+
+public void Event_MissileDetonate(Event event, const char[] name, bool dontBroadcast)
+{
+    RecordExplosion(event, false);
+}
+
+// One explosions row: where a grenade, rocket or other explosive went off, and who threw or fired it.
+// Smoke grenades are left out (nothing explodes). Only rounds a human plays are written, so a bots-only
+// server records nothing.
+void RecordExplosion(Event event, bool grenade)
+{
+    if (!HaveRound() || g_roundOver || !g_roundHumans) return;
+    char explosive[64], qexplosive[140] = "NULL";
+    explosive[0] = '\0';
+    int ent = event.GetInt("entityid");
+    if (ent > MaxClients && IsValidEntity(ent))
+        GetEntityClassname(ent, explosive, sizeof(explosive));
+    if (StrContains(explosive, "smoke", false) != -1) return;
+    if (explosive[0] != '\0')
+    {
+        NoteWeapon(explosive);
+        Quote(explosive, qexplosive, sizeof(qexplosive));
+    }
+
+    char sid[24] = "NULL", bot[140] = "NULL", team[24] = "NULL", cls[200] = "NULL";
+    int thrower = GetClientOfUserId(event.GetInt("userid"));
+    if (thrower >= 1 && thrower <= MaxClients && IsClientInGame(thrower) && (IsHuman(thrower) || IsFakeClient(thrower)))
+        DescribeSide(thrower, sid, bot, team, cls);
+
+    char ts[64], enemies[12] = "NULL", tuple[600];
+    Ts(GetEngineTime(), ts, sizeof(ts));
+    if (grenade)
+    {
+        int n = event.GetInt("effectedEnemies");
+        IntToString(n < 0 ? 0 : (n > 32767 ? 32767 : n), enemies, sizeof(enemies));
+    }
+    Format(tuple, sizeof(tuple), "%s,%s,%s,%s,%s,%.1f,%.1f,%.1f,%s",
+           ts, qexplosive, sid, bot, team, event.GetFloat("x"), event.GetFloat("y"), event.GetFloat("z"), enemies);
+    AddRow(T_EXPLOSIONS, tuple);
 }
 
 // ===================================================================================================
@@ -2131,9 +2260,11 @@ public void Stats_OnRevive(int reviver, int revived, float startedAt, int method
     }
     NotePlayer(g_sid[reviver]);
     NotePlayer(g_sid[revived]);
+    float pos[3];
+    GetClientAbsOrigin(revived, pos);
     Format(stmt, sizeof(stmt),
-           ", v AS (INSERT INTO revives (round_id, started_at, revived_at, reviver_steam_id, revived_steam_id, method) SELECT id, %s, %s, %s, %s, '%s' FROM r RETURNING revive_id) ",
-           start, done, g_sid[reviver], g_sid[revived], m);
+           ", v AS (INSERT INTO revives (round_id, started_at, revived_at, reviver_steam_id, revived_steam_id, method, x, y, z) SELECT id, %s, %s, %s, %s, '%s', %.1f, %.1f, %.1f FROM r RETURNING revive_id) ",
+           start, done, g_sid[reviver], g_sid[revived], m, pos[0], pos[1], pos[2]);
     list[0] = '\0';
     for (int i = 0; i < helperCount; i++)
     {
@@ -2171,6 +2302,7 @@ void OpenHeal(int healer, int patient, float now)
     g_healLast[healer]    = now;
     g_healHp[healer]      = 0;
     g_healFull[healer]    = false;
+    GetClientAbsOrigin(patient, g_healPos[healer]);
     delete g_healHolds[healer];
 }
 
@@ -2235,9 +2367,9 @@ void CloseHeal(int healer)
     NotePlayer(g_sid[healer]);
     NotePlayer(g_sid[patient]);
     Format(stmt, sizeof(stmt),
-           ", h AS (INSERT INTO heals (round_id, started_at, ended_at, healer_steam_id, patient_steam_id, hp_healed, to_full) SELECT id, %s, %s, %s, %s, %d, %s FROM r RETURNING heal_id) ",
+           ", h AS (INSERT INTO heals (round_id, started_at, ended_at, healer_steam_id, patient_steam_id, hp_healed, to_full, patient_x, patient_y, patient_z) SELECT id, %s, %s, %s, %s, %d, %s, %.1f, %.1f, %.1f FROM r RETURNING heal_id) ",
            start, end, g_sid[healer], g_sid[patient], g_healHp[healer] > 32767 ? 32767 : g_healHp[healer],
-           g_healFull[healer] ? "true" : "false");
+           g_healFull[healer] ? "true" : "false", g_healPos[healer][0], g_healPos[healer][1], g_healPos[healer][2]);
     if (g_healHolds[healer] != null && g_healHolds[healer].Length > 0)
     {
         static const char reasons[][] = { "full_health", "keys_released", "lost_target", "death", "disconnect", "round_end", "map_end" };
@@ -2978,6 +3110,427 @@ void StringToLower(char[] s)
 {
     for (int i = 0; s[i] != '\0'; i++)
         s[i] = CharToLower(s[i]);
+}
+
+// ===================================================================================================
+// Map floor plan (stats_13_maps.sql)
+// ===================================================================================================
+//
+// Once per map, the map's nav mesh: the walkable areas bots move on, which the Discord bot draws as the
+// floor plan under its heatmaps. maps/<map>.nav is found through the engine's file system, loose or
+// packed into the map.
+//
+// A fingerprint read from the file (its size, the map size in its header, its area count) is looked
+// up in map_nav_files. A nav seen before uploads nothing. A new one is read a few thousand areas per
+// timer tick, keeping only each area's id, flags and corners (Insurgency navs are version 16,
+// subversion 3 or 4; the visibility lists that make one tens of MB are skipped), and sent in one
+// transaction: staging rows, then stats_map_nav_finish(), which stores a new version or reuses one
+// with identical areas. Map runs are linked to the version at their rounds' ends (AddMapStatements).
+
+void ResetNavCapture()
+{
+    g_navSerial++;
+    g_navStarted    = false;
+    g_navKnown      = false;
+    g_navAreasRead  = 0;
+    g_navAreaCount  = 0;
+    delete g_navFile;
+    g_navStmts.Clear();
+    g_navStmt[0] = '\0';
+}
+
+// Starts this map's capture once the map is up and the database ready; called from both.
+void StartNavCapture()
+{
+    if (g_navStarted || !g_mapActive || !g_ready || g_disabled || !g_haveMaps || g_db == null) return;
+    g_navStarted = true;
+
+    char path[PLATFORM_MAX_PATH];
+    Format(path, sizeof(path), "maps/%s.nav", g_map);
+    File f = OpenFile(path, "rb", true, NULL_STRING);
+    if (f == null)
+    {
+        LogMessage("[STATS2] No nav for %s: no floor plan recorded", g_map);
+        return;
+    }
+    int magic, places, unnamed, len;
+    bool ok = f.ReadInt32(magic) && magic == NAV_MAGIC && f.ReadInt32(g_navVersion) && f.ReadInt32(g_navSubversion)
+           && f.ReadInt32(g_navBspSize) && f.Seek(1, SEEK_CUR) && f.ReadUint16(places);
+    for (int i = 0; ok && i < places; i++)
+        ok = f.ReadUint16(len) && f.Seek(len, SEEK_CUR);
+    ok = ok && f.ReadUint8(unnamed) && f.ReadInt32(g_navAreaCount);
+    if (!ok || g_navVersion != 16 || (g_navSubversion != 3 && g_navSubversion != 4) || g_navAreaCount <= 0 || g_navAreaCount > 200000)
+    {
+        LogError("[STATS2] %s: nav format not understood (version %d.%d, %d areas): no floor plan recorded",
+                 path, g_navVersion, g_navSubversion, g_navAreaCount);
+        delete f;
+        return;
+    }
+    g_navFile = f;
+    g_navSize = FileSize(path, true, NULL_STRING);
+    Format(path, sizeof(path), "maps/%s.bsp", g_map);
+    g_bspSize = FileSize(path, true, NULL_STRING);
+    if (g_bspSize > 0 && g_bspSize != g_navBspSize)
+        LogMessage("[STATS2] %s.nav was built for a %d-byte map but the map is %d bytes: its floor plan may not match", g_map, g_navBspSize, g_bspSize);
+
+    char map[330], q[700];
+    Quote(g_map, map, sizeof(map));
+    Format(g_navTupleHead, sizeof(g_navTupleHead), "%s,%d,%d,%d", map, g_navSize, g_navBspSize, g_navAreaCount);
+    Format(q, sizeof(q), "SELECT map_version_id FROM map_nav_files WHERE map_name = %s AND nav_size = %d AND nav_bsp_size = %d AND area_count = %d",
+           map, g_navSize, g_navBspSize, g_navAreaCount);
+    g_db.Query(OnNavLookup, q, g_navSerial);
+}
+
+public void OnNavLookup(Database db, DBResultSet results, const char[] error, int serial)
+{
+    if (serial != g_navSerial) return;
+    if (results == null)
+    {
+        LogError("[STATS2] Looking up %s's nav failed: %s", g_map, error);
+        delete g_navFile;
+        return;
+    }
+    if (results.FetchRow())
+    {
+        g_navKnown = true;
+        delete g_navFile;
+        return;
+    }
+    LogMessage("[STATS2] New nav for %s (%d areas, version %d.%d): recording its floor plan", g_map, g_navAreaCount, g_navVersion, g_navSubversion);
+    CreateTimer(0.1, Timer_ReadNav, serial, TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
+}
+
+public Action Timer_ReadNav(Handle timer, int serial)
+{
+    if (serial != g_navSerial || g_navFile == null) return Plugin_Stop;
+    char tuple[400];
+    for (int n = 0; n < NAV_AREAS_PER_TICK && g_navAreasRead < g_navAreaCount; n++)
+    {
+        if (!ReadNavArea(g_navFile, tuple, sizeof(tuple)))
+        {
+            LogError("[STATS2] %s.nav: area %d of %d not understood: no floor plan recorded", g_map, g_navAreasRead + 1, g_navAreaCount);
+            delete g_navFile;
+            g_navStmts.Clear();
+            return Plugin_Stop;
+        }
+        AddNavTuple(tuple);
+        g_navAreasRead++;
+    }
+    if (g_navAreasRead < g_navAreaCount) return Plugin_Continue;
+
+    delete g_navFile;
+    if (g_navStmt[0] != '\0')
+    {
+        g_navStmts.PushString(g_navStmt);
+        g_navStmt[0] = '\0';
+    }
+    SendNavUpload();
+    return Plugin_Stop;
+}
+
+// Reads one area at the file's position into a staging row's VALUES tuple. False if the bytes don't
+// fit the layout (a format this doesn't know), which ends the capture.
+bool ReadNavArea(File f, char[] tuple, int maxlen)
+{
+    int id, attributes, n, v;
+    float c[8];
+    if (!f.ReadInt32(id) || !f.ReadInt32(attributes)) return false;
+    for (int i = 0; i < 8; i++)
+    {
+        if (!f.ReadInt32(v)) return false;
+        c[i] = view_as<float>(v);
+    }
+    // c: nw x y z, se x y z, ne z, sw z
+    if (!(c[0] <= c[3] && c[1] <= c[4])) return false;
+    for (int dir = 0; dir < 4; dir++)                          // connections
+        if (!f.ReadInt32(n) || n < 0 || n > 4096 || !f.Seek(4 * n, SEEK_CUR)) return false;
+    if (!f.ReadUint8(n) || !f.Seek(n * (g_navSubversion >= 4 ? 19 : 17), SEEK_CUR)) return false;   // hiding spots
+    if (!f.ReadInt32(n) || n != 0) return false;               // encounter paths: always empty in v16
+    if (!f.Seek(2, SEEK_CUR)) return false;                    // place
+    for (int dir = 0; dir < 2; dir++)                          // ladders
+        if (!f.ReadInt32(n) || n < 0 || n > 4096 || !f.Seek(4 * n, SEEK_CUR)) return false;
+    if (!f.Seek(24, SEEK_CUR)) return false;                   // earliest occupy times, light intensity
+    if (!f.ReadInt32(n) || n < 0 || n > 1000000 || !f.Seek(5 * n, SEEK_CUR)) return false;   // visible areas
+    if (!f.Seek(8, SEEK_CUR)) return false;                    // inherited visibility, Insurgency's own data
+    Format(tuple, maxlen, "(%s,%d,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f)",
+           g_navTupleHead, id, attributes, c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]);
+    return true;
+}
+
+void AddNavTuple(const char[] tuple)
+{
+    static const char insert[] = "INSERT INTO map_nav_upload (map_name, nav_size, nav_bsp_size, area_count, area_id, attributes, nw_x, nw_y, nw_z, se_x, se_y, se_z, ne_z, sw_z) VALUES ";
+    static const char suffix[] = " ON CONFLICT DO NOTHING";
+    if (g_navStmt[0] != '\0' && strlen(g_navStmt) + strlen(tuple) + sizeof(suffix) + 2 >= STMT_MAX)
+    {
+        StrCat(g_navStmt, sizeof(g_navStmt), suffix);
+        g_navStmts.PushString(g_navStmt);
+        g_navStmt[0] = '\0';
+    }
+    if (g_navStmt[0] == '\0')
+        strcopy(g_navStmt, sizeof(g_navStmt), insert);
+    else
+        StrCat(g_navStmt, sizeof(g_navStmt), ",");
+    StrCat(g_navStmt, sizeof(g_navStmt), tuple);
+}
+
+void SendNavUpload()
+{
+    if (g_db == null) return;
+    char map[330], stmt[STMT_MAX + 1], bsp[24];
+    Quote(g_map, map, sizeof(map));
+    if (g_bspSize > 0) IntToString(g_bspSize, bsp, sizeof(bsp));
+    else strcopy(bsp, sizeof(bsp), "NULL");
+
+    Transaction txn = new Transaction();
+    Format(stmt, sizeof(stmt), "DELETE FROM map_nav_upload WHERE map_name = %s AND nav_size = %d AND nav_bsp_size = %d AND area_count = %d",
+           map, g_navSize, g_navBspSize, g_navAreaCount);
+    txn.AddQuery(stmt);
+    for (int i = 0; i < g_navStmts.Length; i++)
+    {
+        g_navStmts.GetString(i, stmt, sizeof(stmt));
+        if (StrContains(stmt, " ON CONFLICT DO NOTHING") == -1) StrCat(stmt, sizeof(stmt), " ON CONFLICT DO NOTHING");
+        txn.AddQuery(stmt);
+    }
+    g_navStmts.Clear();
+    Format(stmt, sizeof(stmt), "SELECT stats_map_nav_finish(%s, %d, %d, %d, %d::smallint, %d::smallint, %s)",
+           map, g_navSize, g_navBspSize, g_navAreaCount, g_navVersion, g_navSubversion, bsp);
+    txn.AddQuery(stmt);
+    g_db.Execute(txn, OnNavUploaded, OnNavUploadFailed, g_navSerial);
+}
+
+public void OnNavUploaded(Database db, int serial, int numQueries, DBResultSet[] results, any[] queryData)
+{
+    LogMessage("[STATS2] Recorded the floor plan of %s", g_map);
+    if (serial == g_navSerial) g_navKnown = true;
+}
+
+public void OnNavUploadFailed(Database db, int serial, int numQueries, const char[] error, int failIndex, any[] queryData)
+{
+    // Not retried: the next load of this map tries again.
+    LogError("[STATS2] Recording the floor plan of %s failed at query %d of %d: %s", g_map, failIndex + 1, numQueries, error);
+}
+
+// Statements for a flush with round rows: at a round's end, the link from the map run to its floor
+// plan, and the round's objective layout.
+void AddMapStatements(ArrayList queries, const char[] head)
+{
+    if (!g_haveMaps) return;
+    char stmt[STMT_MAX + 1];
+    if (g_navKnown && (g_roundOver || g_closingRound))
+    {
+        char map[330];
+        Quote(g_map, map, sizeof(map));
+        Format(stmt, sizeof(stmt),
+               "%sUPDATE map_runs SET map_version_id = f.map_version_id FROM map_nav_files f "
+             ... "WHERE map_runs.map_run_id = (SELECT map_run_id FROM rounds WHERE round_id = (SELECT id FROM r)) AND map_runs.map_version_id IS NULL "
+             ... "AND f.map_name = %s AND f.nav_size = %d AND f.nav_bsp_size = %d AND f.area_count = %d",
+               head, map, g_navSize, g_navBspSize, g_navAreaCount);
+        queries.PushString(stmt);
+    }
+    if (g_layoutCall[0] != '\0')
+    {
+        Format(stmt, sizeof(stmt), "%s%s", head, g_layoutCall);
+        queries.PushString(stmt);
+        g_layoutCall[0] = '\0';
+    }
+}
+
+// ===================================================================================================
+// Objective layouts (stats_13_maps.sql)
+// ===================================================================================================
+//
+// The objectives a round is played with and the spawn zones the game enables for each, read live: the
+// objectives from ins_objective_resource as they appear (survival adds caches during the round), and
+// the enabled ins_spawnzone triggers once each objective has been the active one for LAYOUT_SETTLE
+// seconds (the game switches zones as the push point advances). At the round's end they go to
+// stats_record_layout() as one JSON document, which reuses an identical layout or stores a new one.
+//
+// An objective is a cache when an obj_weapon_cache stands at it, and takes its name from the
+// point_controlpoint there. Its capture zone is the smallest trigger_capture_zone around it. Modes
+// without a push point (hunt) record objectives but no spawn zones.
+
+void ResetLayout()
+{
+    for (int i = 0; i < LAYOUT_MAX_POINTS; i++)
+    {
+        g_layoutSeen[i]      = false;
+        g_layoutZonesRead[i] = false;
+    }
+    g_layoutZoneCount = 0;
+    g_layoutPending   = -1;
+    g_layoutCall[0]   = '\0';
+}
+
+void LayoutTick(float now)
+{
+    if (!g_haveMaps) return;
+    int res = FindEntityByClassname(-1, "ins_objective_resource");
+    if (res == -1 || !HasEntProp(res, Prop_Send, "m_iNumControlPoints") || !HasEntProp(res, Prop_Send, "m_vCPPositions")) return;
+    int n = GetEntProp(res, Prop_Send, "m_iNumControlPoints");
+    int size = GetEntPropArraySize(res, Prop_Send, "m_vCPPositions");
+    if (n > size) n = size;
+    if (n > LAYOUT_MAX_POINTS) n = LAYOUT_MAX_POINTS;
+    for (int cp = 0; cp < n; cp++)
+        if (!g_layoutSeen[cp]) ReadObjective(res, cp);
+
+    if (!HasEntProp(res, Prop_Send, "m_nActivePushPointIndex")) return;
+    int active = GetEntProp(res, Prop_Send, "m_nActivePushPointIndex");
+    if (active < 0 || active >= n || !g_layoutSeen[active] || g_layoutZonesRead[active]) return;
+    if (g_layoutPending != active)
+    {
+        g_layoutPending      = active;
+        g_layoutPendingSince = now;
+        return;
+    }
+    if (now - g_layoutPendingSince >= LAYOUT_SETTLE)
+    {
+        ReadSpawnZones(active);
+        g_layoutZonesRead[active] = true;
+    }
+}
+
+void ReadObjective(int res, int cp)
+{
+    float pos[3];
+    GetEntPropVector(res, Prop_Send, "m_vCPPositions", pos, cp);
+    if (pos[0] == 0.0 && pos[1] == 0.0 && pos[2] == 0.0) return;    // not placed yet
+    g_layoutSeen[cp] = true;
+    g_layoutPos[cp]  = pos;
+    g_layoutName[cp][0] = '\0';
+    g_layoutCache[cp]   = NearEntity("obj_weapon_cache", pos, 160.0, 200.0) != -1;
+
+    int point = NearEntity("point_controlpoint", pos, 96.0, 200.0);
+    if (point != -1 && HasEntProp(point, Prop_Data, "m_iName"))
+        GetEntPropString(point, Prop_Data, "m_iName", g_layoutName[cp], sizeof(g_layoutName[]));
+
+    // The smallest capture zone around the objective.
+    g_layoutHasZone[cp] = false;
+    if (g_layoutCache[cp]) return;
+    float best = -1.0, box[6];
+    int e = -1;
+    while ((e = FindEntityByClassname(e, "trigger_capture_zone")) != -1)
+    {
+        if (!EntityBox(e, box)) continue;
+        if (pos[0] < box[0] - 32.0 || pos[0] > box[3] + 32.0 || pos[1] < box[1] - 32.0 || pos[1] > box[4] + 32.0
+            || pos[2] < box[2] - 256.0 || pos[2] > box[5] + 256.0) continue;
+        float area = (box[3] - box[0]) * (box[4] - box[1]);
+        if (best >= 0.0 && area >= best) continue;
+        best = area;
+        for (int i = 0; i < 6; i++) g_layoutZone[cp][i] = box[i];
+        g_layoutHasZone[cp] = true;
+    }
+}
+
+// The entity of a class nearest pos within the given horizontal and vertical distances, or -1.
+int NearEntity(const char[] classname, const float pos[3], float maxXY, float maxZ)
+{
+    int best = -1, e = -1;
+    float bestDist = maxXY, o[3];
+    while ((e = FindEntityByClassname(e, classname)) != -1)
+    {
+        if (!HasEntProp(e, Prop_Data, "m_vecAbsOrigin")) continue;
+        GetEntPropVector(e, Prop_Data, "m_vecAbsOrigin", o);
+        float d = SquareRoot((o[0] - pos[0]) * (o[0] - pos[0]) + (o[1] - pos[1]) * (o[1] - pos[1]));
+        if (d <= bestDist && FloatAbs(o[2] - pos[2]) <= maxZ)
+        {
+            best     = e;
+            bestDist = d;
+        }
+    }
+    return best;
+}
+
+// A brush entity's world bounds as {min x, y, z, max x, y, z}: its origin plus its collision bounds.
+bool EntityBox(int e, float box[6])
+{
+    float o[3], mins[3], maxs[3];
+    if (HasEntProp(e, Prop_Send, "m_vecMins") && HasEntProp(e, Prop_Send, "m_vecMaxs"))
+    {
+        GetEntPropVector(e, Prop_Send, "m_vecMins", mins);
+        GetEntPropVector(e, Prop_Send, "m_vecMaxs", maxs);
+    }
+    else if (HasEntProp(e, Prop_Data, "m_vecMins") && HasEntProp(e, Prop_Data, "m_vecMaxs"))
+    {
+        GetEntPropVector(e, Prop_Data, "m_vecMins", mins);
+        GetEntPropVector(e, Prop_Data, "m_vecMaxs", maxs);
+    }
+    else
+        return false;
+    if (maxs[0] <= mins[0] || maxs[1] <= mins[1] || !HasEntProp(e, Prop_Data, "m_vecAbsOrigin")) return false;
+    GetEntPropVector(e, Prop_Data, "m_vecAbsOrigin", o);
+    for (int i = 0; i < 3; i++)
+    {
+        box[i]     = o[i] + mins[i];
+        box[i + 3] = o[i] + maxs[i];
+    }
+    return true;
+}
+
+// The spawn zones enabled now, for each team, as the zones of objective cp.
+void ReadSpawnZones(int cp)
+{
+    static bool warned;
+    int e = -1;
+    float box[6];
+    while ((e = FindEntityByClassname(e, "ins_spawnzone")) != -1)
+    {
+        if (!HasEntProp(e, Prop_Data, "m_bDisabled") || !HasEntProp(e, Prop_Data, "m_iTeamNum"))
+        {
+            if (!warned) LogError("[STATS2] ins_spawnzone has no m_bDisabled or m_iTeamNum: spawn zones not recorded");
+            warned = true;
+            return;
+        }
+        if (GetEntProp(e, Prop_Data, "m_bDisabled") != 0) continue;
+        int team = GetEntProp(e, Prop_Data, "m_iTeamNum");
+        if (team != TEAM_SECURITY && team != TEAM_INSURGENT) continue;
+        if (!EntityBox(e, box) || g_layoutZoneCount >= LAYOUT_MAX_ZONES) continue;
+        g_layoutZoneCp[g_layoutZoneCount]   = cp;
+        g_layoutZoneTeam[g_layoutZoneCount] = team;
+        for (int i = 0; i < 6; i++) g_layoutZoneBox[g_layoutZoneCount][i] = box[i];
+        g_layoutZoneCount++;
+    }
+}
+
+// Builds the round's stats_record_layout call for the round's last flush.
+void QueueLayoutCall()
+{
+    if (!g_haveMaps) return;
+    g_layoutCall[0] = '\0';
+    char json[STMT_MAX / 2], piece[400], qname[160];
+    strcopy(json, sizeof(json), "{\"objectives\":[");
+    int objectives = 0;
+    for (int cp = 0; cp < LAYOUT_MAX_POINTS; cp++)
+    {
+        if (!g_layoutSeen[cp]) continue;
+        JsonQuote(g_layoutName[cp], qname, sizeof(qname));
+        Format(piece, sizeof(piece), "%s{\"cp\":%d,\"name\":%s,\"kind\":\"%s\",\"pos\":[%.1f,%.1f,%.1f],\"zone\":",
+               objectives > 0 ? "," : "", cp, qname, g_layoutCache[cp] ? "cache" : "capture",
+               g_layoutPos[cp][0], g_layoutPos[cp][1], g_layoutPos[cp][2]);
+        if (g_layoutHasZone[cp])
+            Format(piece, sizeof(piece), "%s[%.1f,%.1f,%.1f,%.1f,%.1f,%.1f]}", piece, g_layoutZone[cp][0], g_layoutZone[cp][1],
+                   g_layoutZone[cp][2], g_layoutZone[cp][3], g_layoutZone[cp][4], g_layoutZone[cp][5]);
+        else
+            StrCat(piece, sizeof(piece), "null}");
+        if (strlen(json) + strlen(piece) + 64 >= sizeof(json)) break;
+        StrCat(json, sizeof(json), piece);
+        objectives++;
+    }
+    if (objectives == 0) return;
+    StrCat(json, sizeof(json), "],\"spawn_zones\":[");
+    for (int i = 0; i < g_layoutZoneCount; i++)
+    {
+        Format(piece, sizeof(piece), "%s{\"cp\":%d,\"team\":\"%s\",\"box\":[%.1f,%.1f,%.1f,%.1f,%.1f,%.1f]}",
+               i > 0 ? "," : "", g_layoutZoneCp[i], g_layoutZoneTeam[i] == TEAM_SECURITY ? "security" : "insurgents",
+               g_layoutZoneBox[i][0], g_layoutZoneBox[i][1], g_layoutZoneBox[i][2],
+               g_layoutZoneBox[i][3], g_layoutZoneBox[i][4], g_layoutZoneBox[i][5]);
+        if (strlen(json) + strlen(piece) + 8 >= sizeof(json)) break;
+        StrCat(json, sizeof(json), piece);
+    }
+    StrCat(json, sizeof(json), "]}");
+    char quoted[STMT_MAX / 2 + 200];
+    Quote(json, quoted, sizeof(quoted));
+    Format(g_layoutCall, sizeof(g_layoutCall), "SELECT stats_record_layout((SELECT id FROM r), %s::jsonb)", quoted);
 }
 
 // ===================================================================================================

@@ -6,7 +6,8 @@
 # every boot. Then test.sql seeds old and v2 data as the dual-writing plugins would and checks the
 # views' arithmetic, and plugin_sql.sql replays two of gg2_stats2's flushes statement for statement, and
 # theaters.sql records test's theaters as gg2_stats2 sends them (theater_doc.py builds the same JSON),
-# and names.sql upserts localised names as gg2_stats2 does and checks the discord-bot role can read them.
+# and names.sql upserts localised names as gg2_stats2 does and checks the discord-bot role can read them,
+# and maps.sql records nav floor plans and objective layouts as gg2_stats2 does.
 #
 #   tools/stats-schema-test/run.sh            # needs docker and psql
 #
@@ -69,6 +70,9 @@ python3 theater_doc.py "$THEATERS" theater_tug_nvg_default_survival.theater > "$
     | psql "$USER_DB" -q -v ON_ERROR_STOP=1 -f - > /dev/null
 echo "theaters: ok"
 rm -rf "$TMP"
+# Map floor plans and objective layouts (stats_13_maps.sql), as gg2_stats2 writes them.
+psql "$USER_DB" -q -v ON_ERROR_STOP=1 -f maps.sql > /dev/null
+echo "maps: ok"
 # Localised names (stats_12_names.sql), then the bot's grants as DatabaseMigrator applies them last.
 psql "$USER_DB" -q -v ON_ERROR_STOP=1 -f names.sql > /dev/null
 apply discord_bot_grants.sql

@@ -28,6 +28,9 @@ type toolContext struct {
 	// names maps each player name in the tool results to its name_md, for
 	// linkPlayerNames.
 	names map[string]string
+	// heatmap is the map image map_heatmap drew for this question, if any
+	// (the latest, when it was called more than once).
+	heatmap *heatmapReply
 }
 
 // tool is one function the model may call. run returns the content for the
@@ -51,6 +54,9 @@ type Toolset struct {
 	queryDB      statsDB
 	queryServers []string
 	querySchemas map[string]string // server name -> Postgres schema
+
+	// heatmaps keeps map_heatmap's data for the buttons on its images.
+	heatmaps *heatStore
 }
 
 func prop(typ, description string) map[string]any {
@@ -97,7 +103,7 @@ func sortedKeys[V any](m map[string]V) []string {
 // NewToolset wires the tools to their backends. issues, channels and db may be
 // nil, in which case their tools are not offered at all.
 func NewToolset(cfg *Config, stats *StatsClient, issues *IssueTracker, channels channelSource, db statsDB) *Toolset {
-	ts := &Toolset{tools: map[string]tool{}}
+	ts := &Toolset{tools: map[string]tool{}, heatmaps: newHeatStore()}
 
 	statsServers := cfg.statsServers()
 	if len(statsServers) > 0 {
@@ -114,6 +120,7 @@ func NewToolset(cfg *Config, stats *StatsClient, issues *IssueTracker, channels 
 
 	if dbServers := cfg.statsDBServers(); db != nil && len(dbServers) > 0 {
 		ts.addQueryStatsTool(cfg, dbServers, db)
+		ts.addHeatmapTool(cfg, dbServers, db)
 	}
 	ts.addLoadoutTool(cfg, db)
 

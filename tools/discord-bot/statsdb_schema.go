@@ -46,6 +46,13 @@ const (
 		"for averages, consider leaving out players with very few kills or deaths and say so."
 )
 
+// schemaDocBrief are tables listed by name and description only: map
+// geometry that map_heatmap reads and the model has no use for in its own SQL,
+// whose columns would cost every question's prompt for nothing.
+var schemaDocBrief = map[string]bool{
+	"map_versions": true, "map_nav_files": true, "map_nav_areas": true, "layout_spawn_zones": true,
+}
+
 type schemaColumn struct {
 	Name, Type, Comment string
 }
@@ -153,6 +160,10 @@ func renderSchemaDoc(servers []string, schemas map[string][]schemaTable) string 
 			}
 		}
 		fmt.Fprintf(&b, "\n- %s%s: %s", name, only(have), describe(comment))
+		if schemaDocBrief[name] {
+			b.WriteString(" (Columns not listed; map_heatmap draws it.)")
+			continue
+		}
 		for _, c := range columns {
 			var colHave []string
 			for _, srv := range have {

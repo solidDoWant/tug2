@@ -129,6 +129,11 @@ the reporter to press **Confirm**.
   STATS_DB_URL=... discord-bot loadout-backtest -schema public -mode checkpoint \
     -test-days 21 -train-days 120 -lambda 5,10,30,100 -half-life 30,60,120
   ```
+- **Map heatmaps:** "where do people die on Ministry?", "where do bots kill
+  us from on mountain lake?", "kill lines at B last week". `map_heatmap` draws
+  where things happened over the map's floor plan, with its objectives and
+  spawn zones, and posts the image below the reply with buttons to switch
+  layers. See [Map heatmaps](#map-heatmaps).
 - **Using the API:** gives people links to the public stats API, its docs and
   curl examples. These come from a built-in endpoint reference that a test
   checks against the stats API's OpenAPI spec, so the bot doesn't invent
@@ -586,6 +591,50 @@ Times are converted from the database's local wall-clock time to UTC.
 The pool holds one connection, on top of `query_stats`'s two, and the role's
 `CONNECTION LIMIT` covers both, so it has to allow at least three.
 
+## Map heatmaps
+
+`map_heatmap` draws one map of where things happened in a server's games, as
+a PNG posted in its own message after the reply. Everything comes from the
+stats database ([`stats_13_maps.sql`](../../plugins/sourcemod/configs/sql-init-scripts/pgsql/stats_13_maps.sql)),
+so the bot needs no map files and no rebuild when maps change:
+
+- **The floor plan** is the map's nav mesh (the areas bots walk on), which
+  `gg2_stats2` records the first time a map version loads
+  (`map_versions`, `map_nav_areas`). Lighter areas are higher. A map that
+  hasn't loaded since then can't be drawn yet, and the tool says so.
+- **Objectives and spawn zones** are the layout of the latest round in the
+  chosen mode (`objective_layouts`), lettered in play order. Spawn zones are
+  where players resupply, tagged with the objective being attacked while each
+  is active.
+- **The heat** is one of: where bots were killed by players, where players
+  died, where players or bots stood when they killed, damage players took
+  (deaths plus hits they survived), or where explosives went off. Colour
+  always says whose position it is: orange for bots, cyan for players, gold
+  for explosions. Only one heat is drawn at a time; two blended hues read as
+  neither.
+- **Overlays:** player deaths as rings, killer-to-victim lines (grouped into
+  flows between ~20 m areas above 100 kills), and player deaths outlined over
+  a bots' heat.
+- **Views:** a single heat, two side by side (`view=compare`), or a difference
+  map of where players die more or less than their share of the map's kills
+  (`view=difference`; noisy until a map has a few hundred player deaths).
+- **Filters:** period, game mode, a player (SteamID from `find_players`), a
+  weapon, and in checkpoint the objective phase: while attacking A, B, ... or
+  during counterattacks, from each round's capture and counterattack times.
+
+The model gets counts back (totals per kind, and events within 25 m of each
+objective) for a short text answer; it never sees the image, so images cost
+no tokens.
+
+**Buttons.** The image's message has toggles for objectives, spawn zones,
+player-death rings, kill lines and death outlines, a menu for what the heat
+shows, and in checkpoint one for the objective phase. The asker's clicks
+redraw the message for everyone; anyone else's give them a copy only they
+can see, with its own buttons. Each component's ID carries the image's whole
+state (`hm:<request>:<s|e>:<state>:<action>`), and the request's data (read
+once, in one query batch with an 8 s limit) stays in memory for 6 hours, at
+most 40 requests. A click after that, or after a restart, gets "ask again".
+
 ## Deployment: run exactly one replica
 
 Run **one** replica, and in Kubernetes use the `Recreate` strategy rather
@@ -600,8 +649,9 @@ doesn't help a bot that lives in one server.
 
 One replica is enough: the bot spends nearly all its time waiting on the
 model, and `MAX_CONCURRENT_QUESTIONS` controls how many questions it answers
-at once. It keeps no state that a restart loses, apart from rate-limit counts
-and any answer in progress, so a crashed pod just needs restarting. Point the
+at once. It keeps no state that a restart loses, apart from rate-limit counts,
+any answer in progress and the data behind recent heatmaps' buttons, so a
+crashed pod just needs restarting. Point the
 liveness probe at `/livez` and readiness at `/readyz` on `HEALTH_ADDR`.
 
 ## Configuration
