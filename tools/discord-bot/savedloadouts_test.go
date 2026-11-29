@@ -223,6 +223,16 @@ func TestPostgresLoadoutDB(t *testing.T) {
 		t.Errorf("test schema: %v, %d rows", err, len(rows))
 	}
 
+	// A server that hasn't granted the bot its tables yet (main before it runs a build with
+	// discord_bot_grants.sql) is reported as such, not as something to retry.
+	if _, err := game.Exec(ctx, `REVOKE SELECT ON loadouts_slots FROM "discord-bot"`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bot.SavedLoadouts(ctx, "public", 76561198000000001); err == nil || !strings.Contains(err.Error(), "needs an update") ||
+		strings.Contains(err.Error(), "try again later") {
+		t.Errorf("ungranted table: %v, want the not-yet-available message", err)
+	}
+
 	// Everything else in the database stays unreadable.
 	conn, err := pgx.Connect(ctx, db.urlFor("discord-bot"))
 	if err != nil {

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -116,6 +117,11 @@ func (d *PostgresLoadoutDB) SavedLoadouts(ctx context.Context, schema string, st
 	})
 	if err != nil {
 		slog.Warn("saved loadout lookup failed", "schema", schema, "err", err)
+		// The bot is only granted the tables once the server runs a build that grants them
+		// (discord_bot_grants.sql): not something a retry fixes.
+		if pgErr := (*pgconn.PgError)(nil); errors.As(err, &pgErr) && pgErr.Code == "42501" {
+			return nil, errors.New("saved loadouts can't be read on this server yet (it needs an update); say so, and don't suggest trying again")
+		}
 		if errors.Is(err, context.DeadlineExceeded) || isQueryError(err) {
 			return nil, errors.New("couldn't read saved loadouts right now; try again later")
 		}
