@@ -15,13 +15,14 @@
 --     deleted in the same transaction, so a version is never seen half-written.
 --   - Each map run is linked to its version (map_runs.map_version_id) at its rounds' ends.
 --
--- Objectives depend on the game mode and, for outpost and survival, on the round, so they are not
--- part of a map version. gg2_stats2 records them live, each as it becomes active: the objective's
--- position, kind and capture zone, and the spawn zones the game enabled for each team while it was
--- the target (where players resupply). At round end stats_record_layout() hashes what it saw, reuses
--- an identical layout of that map and mode or stores a new one, and links the round to it
--- (rounds.objective_layout_id). Checkpoint, hunt and conquer settle on one layout per map and mode;
--- a change to the map's objective file makes a new one.
+-- Objectives depend on the game mode, so they are not part of a map version. At map load gg2_stats2
+-- reads the mode's objectives from the map's objective file (maps/<map>.txt) and places them from
+-- the live entities: each objective's position, whether it is a capture point or a cache, its
+-- capture zone, and the spawn zones the file pairs with it (where players resupply while it is the
+-- target). stats_record_layout() hashes them and reuses an identical layout of that map and mode or
+-- stores a new one, so a layout changes only when the map's objective file does. Map runs are linked
+-- to it at their rounds' ends (map_runs.objective_layout_id). In outpost and survival the objectives
+-- are the possible locations the game chooses among each round.
 --
 -- Positions are world units (about an inch each). Comments are in this file.
 -- =====================================================
@@ -168,7 +169,14 @@ CREATE TABLE IF NOT EXISTS layout_spawn_zones (
     FOREIGN KEY (objective_layout_id, control_point) REFERENCES layout_objectives ON DELETE CASCADE
 );
 
-ALTER TABLE rounds ADD COLUMN IF NOT EXISTS objective_layout_id INTEGER REFERENCES objective_layouts;
+ALTER TABLE map_runs ADD COLUMN IF NOT EXISTS objective_layout_id INTEGER REFERENCES objective_layouts;
+-- Layouts were first linked from rounds and recorded per round; none were recorded that way. The old
+-- function is dropped by schema-qualified name: unqualified, a second run would find the other
+-- server's copy through search_path (test's includes public) and fail, not being its owner.
+ALTER TABLE rounds DROP COLUMN IF EXISTS objective_layout_id;
+DO $$ BEGIN
+    EXECUTE format('DROP FUNCTION IF EXISTS %I.stats_record_layout(BIGINT, JSONB)', current_schema());
+END $$;
 
 -- A layout document's objectives and spawn zones as rows (see stats_record_layout). Zones are
 -- normalised (min <= max) and only those naming an objective of the document are kept.
@@ -203,27 +211,25 @@ LANGUAGE sql IMMUTABLE AS $$
     ORDER BY cp, team, round(x0), round(y0), round(z0), round(x1), round(y1), round(z1)
 $$;
 
--- Records the layout a round was played with and links the round to it. p_layout is
+-- Records a map and mode's layout and returns it. p_layout is
 --   {"objectives": [{"cp": 0, "name": "cp1", "kind": "capture", "pos": [x, y, z],
 --                    "zone": [min_x, min_y, min_z, max_x, max_y, max_z] or null}, ...],
 --    "spawn_zones": [{"cp": 1, "team": "security", "box": [min_x, min_y, min_z, max_x, max_y, max_z]}, ...]}
 -- Coordinates count to the whole unit for the hash, so float noise between reads doesn't split
 -- layouts. Spawn zones naming an objective the layout doesn't have are ignored. NULL (and nothing
 -- written) when there are no objectives.
-CREATE OR REPLACE FUNCTION stats_record_layout(p_round_id BIGINT, p_layout JSONB) RETURNS INTEGER
+CREATE OR REPLACE FUNCTION stats_record_layout(p_map TEXT, p_mode TEXT, p_layout JSONB) RETURNS INTEGER
 LANGUAGE plpgsql
 AS $$
 DECLARE
-    v_map  text;
-    v_mode text;
     v_md5  uuid;
     v_id   integer;
 BEGIN
-    SELECT m.map_name, m.game_mode INTO v_map, v_mode
-    FROM rounds r JOIN map_runs m USING (map_run_id) WHERE r.round_id = p_round_id;
-    IF v_map IS NULL OR NOT EXISTS (SELECT 1 FROM stats_layout_objectives(p_layout)) THEN
+    IF p_map IS NULL OR p_mode IS NULL OR NOT EXISTS (SELECT 1 FROM stats_layout_objectives(p_layout)) THEN
         RETURN NULL;
     END IF;
+    INSERT INTO v2_maps (map_name) VALUES (p_map) ON CONFLICT DO NOTHING;
+    INSERT INTO game_modes (game_mode) VALUES (p_mode) ON CONFLICT DO NOTHING;
 
     SELECT md5(
         (SELECT string_agg(concat_ws(',', o.cp, o.name, o.kind, round(o.x), round(o.y), round(o.z), round(o.zx0),
@@ -236,9 +242,9 @@ BEGIN
     INTO v_md5;
 
     SELECT objective_layout_id INTO v_id FROM objective_layouts
-    WHERE map_name = v_map AND game_mode = v_mode AND content_md5 = v_md5;
+    WHERE map_name = p_map AND game_mode = p_mode AND content_md5 = v_md5;
     IF v_id IS NULL THEN
-        INSERT INTO objective_layouts (map_name, game_mode, content_md5) VALUES (v_map, v_mode, v_md5)
+        INSERT INTO objective_layouts (map_name, game_mode, content_md5) VALUES (p_map, p_mode, v_md5)
         RETURNING objective_layout_id INTO v_id;
         INSERT INTO layout_objectives (objective_layout_id, control_point, name, kind, x, y, z,
                                        zone_min_x, zone_min_y, zone_min_z, zone_max_x, zone_max_y, zone_max_z)
@@ -249,8 +255,6 @@ BEGIN
                z.x0, z.y0, z.z0, z.x1, z.y1, z.z1
         FROM stats_layout_zones(p_layout) z;
     END IF;
-
-    UPDATE rounds SET objective_layout_id = v_id WHERE round_id = p_round_id;
     RETURN v_id;
 END;
 $$;
@@ -309,15 +313,15 @@ COMMENT ON COLUMN map_nav_upload.se_z IS 'As map_nav_areas.';
 COMMENT ON COLUMN map_nav_upload.ne_z IS 'As map_nav_areas.';
 COMMENT ON COLUMN map_nav_upload.sw_z IS 'As map_nav_areas.';
 
-COMMENT ON TABLE objective_layouts IS 'The objectives a round was played with, and the spawn zones enabled during each (layout_objectives, layout_spawn_zones). Rounds with identical objectives share a layout: checkpoint, hunt and conquer use one per map and mode; outpost and survival can differ by round. rounds.objective_layout_id links each round to its layout.';
+COMMENT ON TABLE objective_layouts IS 'A map and mode''s objectives and the spawn zones paired with each (layout_objectives, layout_spawn_zones), from the map''s objective file, recorded at map load. A new layout only when the file changes; map_runs.objective_layout_id says which one each game used. In outpost and survival the objectives are the possible locations the game chooses among each round.';
 COMMENT ON COLUMN objective_layouts.objective_layout_id IS 'Layout key.';
 COMMENT ON COLUMN objective_layouts.map_name IS 'v2_maps.map_name.';
 COMMENT ON COLUMN objective_layouts.game_mode IS 'game_modes.game_mode.';
-COMMENT ON COLUMN objective_layouts.content_md5 IS 'Hash of the objectives and spawn zones; identical rounds share a layout.';
+COMMENT ON COLUMN objective_layouts.content_md5 IS 'Hash of the objectives and spawn zones; identical recordings share a layout.';
 COMMENT ON COLUMN objective_layouts.recorded_at IS 'When the layout was first recorded.';
-COMMENT ON COLUMN rounds.objective_layout_id IS 'objective_layouts: the objectives the round was played with. NULL for rounds from before layouts were recorded, or with no objectives.';
+COMMENT ON COLUMN map_runs.objective_layout_id IS 'objective_layouts: the objectives the game was played with. NULL for runs from before layouts were recorded, or with no objectives.';
 
-COMMENT ON TABLE layout_objectives IS 'Each objective of a layout: where it is, whether it is a capture point or a weapons cache, and its capture zone. The game letters objectives A, B, C... in control_point order.';
+COMMENT ON TABLE layout_objectives IS 'Each objective of a layout: where it is, whether it is a capture point or a weapons cache, and its capture zone. In checkpoint the game letters objectives A, B, C... in control_point order; in outpost and survival these are possible locations.';
 COMMENT ON COLUMN layout_objectives.objective_layout_id IS 'objective_layouts.objective_layout_id.';
 COMMENT ON COLUMN layout_objectives.control_point IS 'The objective''s index, as objective_events.control_point and counterattacks.control_point use it (0 = A).';
 COMMENT ON COLUMN layout_objectives.name IS 'The map''s name for the objective (e.g. cp1, cachepoint3); NULL if unknown.';
@@ -332,9 +336,9 @@ COMMENT ON COLUMN layout_objectives.zone_max_x IS 'Capture zone bounds.';
 COMMENT ON COLUMN layout_objectives.zone_max_y IS 'Capture zone bounds.';
 COMMENT ON COLUMN layout_objectives.zone_max_z IS 'Capture zone bounds (height).';
 
-COMMENT ON TABLE layout_spawn_zones IS 'The spawn zones the game enabled for each team while an objective was the target. Players resupply in their team''s active spawn zone.';
+COMMENT ON TABLE layout_spawn_zones IS 'The spawn zones the map''s objective file pairs with each objective, per team: enabled while that objective is the target. Players resupply in their team''s active spawn zone. Survival spawns on the nav mesh and has none.';
 COMMENT ON COLUMN layout_spawn_zones.objective_layout_id IS 'objective_layouts.objective_layout_id.';
-COMMENT ON COLUMN layout_spawn_zones.control_point IS 'The objective being attacked while the zone was enabled (layout_objectives.control_point).';
+COMMENT ON COLUMN layout_spawn_zones.control_point IS 'The objective being attacked while the zone is enabled (layout_objectives.control_point).';
 COMMENT ON COLUMN layout_spawn_zones.team IS 'Whose spawn zone: security is the human players'' side.';
 COMMENT ON COLUMN layout_spawn_zones.zone IS 'Index of the zone among that objective''s zones for the team.';
 COMMENT ON COLUMN layout_spawn_zones.min_x IS 'Zone bounds, world units.';

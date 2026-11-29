@@ -275,9 +275,15 @@ func checkHeatmapData(t *testing.T, ctx context.Context, db migratedDB) {
 		`WITH r AS (SELECT ` + key + ` AS id) INSERT INTO explosions (round_id, exploded_at, explosive, thrower_bot_name, thrower_team, x, y, z)
 			SELECT id, to_timestamp(1764086650), NULL, 'Bot B', 'insurgents', 0, 0, 64 FROM r`,
 		`WITH r AS (SELECT ` + key + ` AS id) INSERT INTO objective_events (round_id, at, kind, control_point, team) SELECT id, to_timestamp(1764086680), 'captured', 0, 'security' FROM r`,
-		`WITH r AS (SELECT ` + key + ` AS id) SELECT stats_record_layout((SELECT id FROM r),
+		`SELECT stats_record_layout('testmap_coop', 'checkpoint',
 			'{"objectives":[{"cp":0,"name":"cp1","kind":"capture","pos":[-500,0,0],"zone":[-700,-200,-50,-300,200,100]},{"cp":1,"name":"c2","kind":"cache","pos":[500,0,64],"zone":null}],
 			  "spawn_zones":[{"cp":1,"team":"security","box":[-1000,-500,0,-900,-400,100]}]}'::jsonb)`,
+		// A map loaded but never played still has its floor plan and layout.
+		`INSERT INTO map_nav_upload VALUES ('quietmap_coop', 10, 5, 1, 1, 0, 0, 0, 0, 100, 100, 0, 0, 0)`,
+		`SELECT stats_map_nav_finish('quietmap_coop', 10, 5, 1, 16::smallint, 3::smallint, 5)`,
+		`SELECT stats_record_layout('quietmap_coop', 'survival', '{"objectives":[{"cp":0,"name":"cachepoint_a","kind":"cache","pos":[50,50,0],"zone":null}]}'::jsonb)`,
+		`WITH r AS (SELECT ` + key + ` AS id) UPDATE map_runs SET objective_layout_id = (SELECT objective_layout_id FROM objective_layouts WHERE map_name = 'testmap_coop')
+			WHERE map_run_id = (SELECT map_run_id FROM rounds WHERE round_id = (SELECT id FROM r)) AND objective_layout_id IS NULL`,
 		`WITH r AS (SELECT ` + key + ` AS id) UPDATE map_runs SET map_version_id = f.map_version_id FROM map_nav_files f
 			WHERE map_runs.map_run_id = (SELECT map_run_id FROM rounds WHERE round_id = (SELECT id FROM r)) AND map_runs.map_version_id IS NULL
 			AND f.map_name = 'testmap_coop' AND f.nav_size = 100 AND f.nav_bsp_size = 50 AND f.area_count = 2`,
@@ -317,6 +323,10 @@ func checkHeatmapData(t *testing.T, ctx context.Context, db migratedDB) {
 	}
 	if _, err := renderHeatmap(d, heatState{Show: showBotsKilled, View: viewHeat, Obj: true, Spawn: true, Lines: true}); err != nil {
 		t.Errorf("rendering what the database gave: %v", err)
+	}
+	if q, err := bot.HeatmapData(ctx, "insurgency-test", heatQuery{Map: "quietmap", Mode: "survival", From: time.Unix(0, 0), To: time.Now()}); err != nil ||
+		len(q.Objectives) != 1 || !q.Candidates || len(q.Events) != 0 {
+		t.Errorf("a map loaded but never played: %v, %+v", err, q)
 	}
 	// A player filter, and a map nobody recorded.
 	if d, err := bot.HeatmapData(ctx, "insurgency-test", heatQuery{Map: "testmap_coop", Player: 76561198000000001, From: time.Unix(0, 0), To: time.Now()}); err != nil || len(d.Events) != 2 {

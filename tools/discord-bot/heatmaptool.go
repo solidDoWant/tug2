@@ -265,6 +265,9 @@ func heatSummary(d *heatData, st heatState) map[string]any {
 			objs = append(objs, map[string]any{"objective": cpLetter(o.CP), "kind": kind, "shown_within_25m": near[o.CP]})
 		}
 		out["objectives"] = objs
+		if d.Candidates {
+			out["objectives_note"] = "In " + d.Mode + " these are the possible objective locations; the game picks among them each round."
+		}
 	} else {
 		out["note"] = "No objective layout is recorded for this map and mode yet, so the image has no objectives."
 	}

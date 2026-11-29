@@ -93,7 +93,10 @@ type heatData struct {
 	// Phased is set when the mode plays its objectives in order (checkpoint),
 	// so events have a phase.
 	Phased bool
-	Rounds int
+	// Candidates is set when the objectives are the possible locations the
+	// mode chooses among each round (outpost, survival).
+	Candidates bool
+	Rounds     int
 	// Truncated names the kinds of event cut at maxHeatEvents.
 	Truncated []string
 	// Filter describes a player or weapon filter, for the image's subtitle.
@@ -285,6 +288,7 @@ func loadHeatData(ctx context.Context, tx pgx.Tx, q heatQuery) (*heatData, error
 		}
 	}
 	d.Phased = d.Mode == "checkpoint"
+	d.Candidates = d.Mode == "outpost" || d.Mode == "survival"
 
 	// The floor plan the window's games were played on, else the latest.
 	err = tx.QueryRow(ctx, `SELECT COALESCE(
@@ -426,13 +430,16 @@ func loadHeatData(ctx context.Context, tx pgx.Tx, q heatQuery) (*heatData, error
 		d.Events = append(d.Events, exps...)
 	}
 
-	// The objectives: the layout of the latest round in the window, else the
-	// latest of the map and mode.
+	// The objectives: the layout the window's latest game used, else the latest
+	// recorded for the map and mode (recorded at map load, so a map can have
+	// one before anyone has played it).
 	var layout *int
-	err = tx.QueryRow(ctx, `SELECT r.objective_layout_id FROM rounds r JOIN map_runs m USING (map_run_id)
-		WHERE m.map_name = $1 AND m.game_mode = $2 AND r.objective_layout_id IS NOT NULL AND r.started_at < $4
-		ORDER BY (r.started_at >= $3) DESC, r.started_at DESC LIMIT 1`, name, d.Mode, q.From, q.To).Scan(&layout)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	err = tx.QueryRow(ctx, `SELECT COALESCE(
+			(SELECT objective_layout_id FROM map_runs WHERE map_name = $1 AND game_mode = $2 AND objective_layout_id IS NOT NULL
+			 AND started_at < $4 ORDER BY (started_at >= $3) DESC, started_at DESC LIMIT 1),
+			(SELECT objective_layout_id FROM objective_layouts WHERE map_name = $1 AND game_mode = $2 ORDER BY recorded_at DESC, objective_layout_id DESC LIMIT 1))`,
+		name, d.Mode, q.From, q.To).Scan(&layout)
+	if err != nil {
 		return nil, err
 	}
 	if layout != nil {

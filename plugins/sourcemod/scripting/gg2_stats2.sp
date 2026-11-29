@@ -27,9 +27,9 @@
 //   - Once per map, the theater it runs (stats_11_theaters.sql) and the English text of the names that
 //     theater's items show players, read from the mounted localisation files (stats_12_names.sql).
 //     See "Theater capture" and "Localised names" below.
-//   - Once per map version, the map's floor plan from its nav mesh, and per round the objectives and
-//     spawn zones it was played with (stats_13_maps.sql), for the Discord bot's heatmaps. See
-//     "Map floor plan" and "Objective layouts" below.
+//   - At map load, the map's floor plan from its nav mesh and the mode's objectives and spawn zones
+//     (stats_13_maps.sql), for the Discord bot's heatmaps. See "Map floor plan" and "Objective
+//     layouts" below.
 
 #pragma semicolon 1
 #pragma newdecls required
@@ -206,8 +206,14 @@ char      g_navTupleHead[400];  // the fingerprint columns every staging row sta
 // Objective layouts (see "Objective layouts" below)
 #define LAYOUT_MAX_POINTS 32
 #define LAYOUT_MAX_ZONES  64
-#define LAYOUT_SETTLE     1.5       // seconds an active objective must hold before its spawn zones are read
+#define LAYOUT_RETRY      2.0   // seconds between map-load reads, until the objectives' entities exist
+#define LAYOUT_TRIES      15
 
+bool  g_layoutStarted;          // this map's layout read was started (or given up on)
+int   g_layoutSerial;           // bumped at each map change, so a late timer or callback is ignored
+int   g_layoutTries;
+int   g_layoutId;               // objective_layouts id once recorded; 0 = none yet
+int   g_layoutCount;            // objectives, by control point index 0..count-1
 bool  g_layoutSeen[LAYOUT_MAX_POINTS];
 bool  g_layoutCache[LAYOUT_MAX_POINTS];
 bool  g_layoutHasZone[LAYOUT_MAX_POINTS];
@@ -218,10 +224,6 @@ int   g_layoutZoneCount;
 int   g_layoutZoneCp[LAYOUT_MAX_ZONES];
 int   g_layoutZoneTeam[LAYOUT_MAX_ZONES];
 float g_layoutZoneBox[LAYOUT_MAX_ZONES][6];
-bool  g_layoutZonesRead[LAYOUT_MAX_POINTS];
-int   g_layoutPending = -1;          // the active objective, waiting LAYOUT_SETTLE before its zones are read
-float g_layoutPendingSince;
-char  g_layoutCall[STMT_MAX - 1200]; // pending stats_record_layout call, after the round key; "" = none
 
 // counterattack in progress
 bool  g_counterActive;
@@ -408,9 +410,9 @@ public Action Cmd_Status(int args)
     PrintToServer("[STATS2] round key: %s", g_roundKey);
     PrintToServer("[STATS2] theater: items_ready=%d captured=%d pending=%d pieces=%d file=%s_%s",
                   g_theaterItemsReady, g_theaterCaptured, g_theaterCall[0] != '\0', g_theaterParts.Length, g_theater, g_mode);
-    PrintToServer("[STATS2] maps: schema=%d nav_started=%d known=%d reading=%d areas=%d/%d size=%d bsp=%d/%d sub=%d; layout: zones=%d pending_call=%d",
+    PrintToServer("[STATS2] maps: schema=%d nav_started=%d known=%d reading=%d areas=%d/%d size=%d bsp=%d/%d sub=%d; layout: started=%d tries=%d id=%d objectives=%d zones=%d",
                   g_haveMaps, g_navStarted, g_navKnown, g_navFile != null, g_navAreasRead, g_navAreaCount, g_navSize,
-                  g_navBspSize, g_bspSize, g_navSubversion, g_layoutZoneCount, g_layoutCall[0] != '\0');
+                  g_navBspSize, g_bspSize, g_navSubversion, g_layoutStarted, g_layoutTries, g_layoutId, g_layoutCount, g_layoutZoneCount);
     for (int client = 1; client <= MaxClients; client++)
         if (IsClientInGame(client) && !IsFakeClient(client))
             PrintToServer("[STATS2] client %d: human=%d team=%d", client, IsHuman(client), GetClientTeam(client));
@@ -548,6 +550,7 @@ public void OnTablesChecked(Database db, DBResultSet results, const char[] error
     {
         g_ready = true;
         StartNavCapture();
+        StartLayoutCapture();
     }
 }
 
@@ -658,6 +661,7 @@ void FinishResume()
     g_ready = true;
     LogMessage("[STATS2] Late load: resumed round %d", g_round);
     StartNavCapture();
+    StartLayoutCapture();
 }
 
 public void OnAdminDatabaseConnected(Database db, const char[] error, any data)
@@ -1061,6 +1065,8 @@ void StartMap(float startedAt)
     if (g_theaterItemsReady) CaptureTheater();
     ResetNavCapture();
     StartNavCapture();
+    ResetLayoutCapture();
+    StartLayoutCapture();
 }
 
 public Action Timer_LateTheater(Handle timer)
@@ -1078,6 +1084,7 @@ public void OnMapEnd()
     CloseAllAndFlush();
     ResetTheaterCapture(true);
     ResetNavCapture();
+    ResetLayoutCapture();
     g_mapActive  = false;
     g_round      = 0;
     g_lastMapEnd = GetEngineTime();
@@ -1096,7 +1103,6 @@ void CloseAllAndFlush()
         }
         EndCounterattack(now);
         EmitAllCounters();
-        if (!g_roundOver && g_roundHumans) QueueLayoutCall();
     }
     g_closingRound = true;
     Flush();
@@ -1120,7 +1126,6 @@ void StartRound(bool fresh)
     g_roundHumans = false;
     g_roundLive   = fresh ? 0.0 : (GameRules_GetProp("m_iGameState") == GAME_STATE_RUNNING ? g_roundStart : 0.0);
     g_counterActive = false;
-    ResetLayout();
     BuildRoundKey();
 
     // The game resets its round stats at round start; a late load keeps what is there.
@@ -1192,7 +1197,6 @@ public void Event_RoundEnd(Event event, const char[] name, bool dontBroadcast)
                "UPDATE rounds SET ended_at = %s, live_at = COALESCE(live_at, %s), winner = %s, end_reason = %s, mvp_steam_id = %s WHERE round_id = (SELECT id FROM r)",
                ts, live, winner, reason, mvp);
         AddStmt(stmt);
-        QueueLayoutCall();
     }
 
     for (int client = 1; client <= MaxClients; client++)
@@ -1258,8 +1262,6 @@ public Action Timer_Second(Handle timer)
         if (g_healOpen[healer] && (g_healFull[healer] || now - g_healLast[healer] > HEAL_GAP))
             CloseHeal(healer);
     }
-
-    if (!g_roundOver) LayoutTick(now);
 
     // Counterattacks (checkpoint): the game exposes only whether one is on.
     if (!g_roundOver)
@@ -3311,8 +3313,8 @@ public void OnNavUploadFailed(Database db, int serial, int numQueries, const cha
     LogError("[STATS2] Recording the floor plan of %s failed at query %d of %d: %s", g_map, failIndex + 1, numQueries, error);
 }
 
-// Statements for a flush with round rows: at a round's end, the link from the map run to its floor
-// plan, and the round's objective layout.
+// Statements for a flush with round rows: at a round's end, the links from the map run to its floor
+// plan and its objective layout.
 void AddMapStatements(ArrayList queries, const char[] head)
 {
     if (!g_haveMaps) return;
@@ -3328,11 +3330,13 @@ void AddMapStatements(ArrayList queries, const char[] head)
                head, map, g_navSize, g_navBspSize, g_navAreaCount);
         queries.PushString(stmt);
     }
-    if (g_layoutCall[0] != '\0')
+    if (g_layoutId > 0 && (g_roundOver || g_closingRound))
     {
-        Format(stmt, sizeof(stmt), "%s%s", head, g_layoutCall);
+        Format(stmt, sizeof(stmt),
+               "%sUPDATE map_runs SET objective_layout_id = %d WHERE map_run_id = (SELECT map_run_id FROM rounds WHERE round_id = (SELECT id FROM r)) "
+             ... "AND objective_layout_id IS NULL",
+               head, g_layoutId);
         queries.PushString(stmt);
-        g_layoutCall[0] = '\0';
     }
 }
 
@@ -3340,31 +3344,141 @@ void AddMapStatements(ArrayList queries, const char[] head)
 // Objective layouts (stats_13_maps.sql)
 // ===================================================================================================
 //
-// The objectives a round is played with and the spawn zones the game enables for each, read live: the
-// objectives from ins_objective_resource as they appear (survival adds caches during the round), and
-// the enabled ins_spawnzone triggers once each objective has been the active one for LAYOUT_SETTLE
-// seconds (the game switches zones as the push point advances). At the round's end they go to
-// stats_record_layout() as one JSON document, which reuses an identical layout or stores a new one.
+// At map load, the mode's objectives and the spawn zones that go with each, read from the map's
+// objective file (maps/<map>.txt, through the engine's file system) and placed from the live entities:
 //
-// An objective is a cache when an obj_weapon_cache stands at it, and takes its name from the
-// point_controlpoint there. Its capture zone is the smallest trigger_capture_zone around it. Modes
-// without a push point (hunt) record objectives but no spawn zones.
+//   - The "<mode>" block's "controlpoint" entries, in order, are the objectives (control point 0 = A).
+//     Each is at the point_controlpoint of that name. It is a cache when an obj_weapon_cache stands
+//     there, and its capture zone is the smallest trigger_capture_zone around it. In outpost and
+//     survival these are the possible locations the game chooses among.
+//   - The block's "spawnzones" list names, per objective, the zone enabled while it is the target; each
+//     ins_spawnzone of that name gives a team's zone (where players resupply). Survival spawns on the
+//     nav mesh and lists none.
+//
+// The read is retried every LAYOUT_RETRY seconds until the objectives' entities exist (the mode's own
+// entities are spawned at level start), then sent to stats_record_layout(), which reuses an identical
+// layout of the map and mode or stores a new one. Nothing needs a round: map runs are linked to it at
+// their rounds' ends (AddMapStatements). A map without an objective file for its mode falls back to
+// the objectives ins_objective_resource has.
 
-void ResetLayout()
+void ResetLayoutCapture()
 {
-    for (int i = 0; i < LAYOUT_MAX_POINTS; i++)
-    {
-        g_layoutSeen[i]      = false;
-        g_layoutZonesRead[i] = false;
-    }
+    g_layoutSerial++;
+    g_layoutStarted   = false;
+    g_layoutTries     = 0;
+    g_layoutId        = 0;
+    g_layoutCount     = 0;
     g_layoutZoneCount = 0;
-    g_layoutPending   = -1;
-    g_layoutCall[0]   = '\0';
 }
 
-void LayoutTick(float now)
+// Starts this map's read once the map is up and the database ready; called from both.
+void StartLayoutCapture()
 {
-    if (!g_haveMaps) return;
+    if (g_layoutStarted || !g_mapActive || !g_ready || g_disabled || !g_haveMaps || g_db == null) return;
+    g_layoutStarted = true;
+    CreateTimer(LAYOUT_RETRY, Timer_ReadLayout, g_layoutSerial, TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
+}
+
+public Action Timer_ReadLayout(Handle timer, int serial)
+{
+    if (serial != g_layoutSerial) return Plugin_Stop;
+    bool last = ++g_layoutTries >= LAYOUT_TRIES;
+    if (ReadLayout(last))
+    {
+        SendLayout();
+        return Plugin_Stop;
+    }
+    if (last)
+    {
+        LogMessage("[STATS2] No objectives found for %s (%s): no objective layout recorded", g_map, g_mode);
+        return Plugin_Stop;
+    }
+    return Plugin_Continue;
+}
+
+// Reads the mode's objectives and spawn zones. False to try again later: an objective's entity is not
+// there yet (on the last try those objectives are left out), or none were found.
+bool ReadLayout(bool last)
+{
+    for (int i = 0; i < LAYOUT_MAX_POINTS; i++) g_layoutSeen[i] = false;
+    g_layoutCount     = 0;
+    g_layoutZoneCount = 0;
+
+    char path[PLATFORM_MAX_PATH], key[64], value[96];
+    Format(path, sizeof(path), "maps/%s.txt", g_map);
+    KeyValues kv = new KeyValues("cpsetup");
+    if (!kv.ImportFromFile(path) || !kv.JumpToKey(g_mode))
+    {
+        delete kv;
+        ReadObjectivesFromResource();
+        return g_layoutCount > 0;
+    }
+
+    ArrayList zoneNames = new ArrayList(ByteCountToCells(sizeof(value)));
+    bool missing = false;
+    if (kv.GotoFirstSubKey(false))
+    {
+        do
+        {
+            kv.GetSectionName(key, sizeof(key));
+            if (StrEqual(key, "controlpoint", false))
+            {
+                kv.GetString(NULL_STRING, value, sizeof(value));
+                if (g_layoutCount >= LAYOUT_MAX_POINTS) continue;
+                if (!PlaceObjective(g_layoutCount, value)) missing = true;
+                g_layoutCount++;
+            }
+            else if (StrEqual(key, "spawnzones", false) && kv.GotoFirstSubKey(false))
+            {
+                do
+                {
+                    kv.GetSectionName(key, sizeof(key));
+                    if (!IsAllDigits(key) || key[0] == '\0') continue;
+                    kv.GetString(NULL_STRING, value, sizeof(value));
+                    int cp = StringToInt(key);
+                    if (cp < 0 || cp >= LAYOUT_MAX_POINTS) continue;
+                    while (zoneNames.Length <= cp) zoneNames.PushString("");
+                    zoneNames.SetString(cp, value);
+                }
+                while (kv.GotoNextKey(false));
+                kv.GoBack();
+            }
+        }
+        while (kv.GotoNextKey(false));
+    }
+    delete kv;
+    if (missing && !last)
+    {
+        delete zoneNames;
+        return false;
+    }
+    for (int cp = 0; cp < zoneNames.Length && cp < g_layoutCount; cp++)
+    {
+        zoneNames.GetString(cp, value, sizeof(value));
+        if (value[0] != '\0' && g_layoutSeen[cp]) ReadSpawnZones(cp, value);
+    }
+    delete zoneNames;
+    for (int cp = 0; cp < g_layoutCount; cp++)
+        if (g_layoutSeen[cp]) return true;
+    return false;
+}
+
+// Places objective cp at the point_controlpoint named name. False if there is none (yet).
+bool PlaceObjective(int cp, const char[] name)
+{
+    int point = NamedEntity("point_controlpoint", name);
+    if (point == -1 || !HasEntProp(point, Prop_Data, "m_vecAbsOrigin")) return false;
+    float pos[3];
+    GetEntPropVector(point, Prop_Data, "m_vecAbsOrigin", pos);
+    strcopy(g_layoutName[cp], sizeof(g_layoutName[]), name);
+    SetObjective(cp, pos);
+    return true;
+}
+
+// Objectives from ins_objective_resource, for a map without an objective file for its mode: named
+// after the point_controlpoint at each.
+void ReadObjectivesFromResource()
+{
     int res = FindEntityByClassname(-1, "ins_objective_resource");
     if (res == -1 || !HasEntProp(res, Prop_Send, "m_iNumControlPoints") || !HasEntProp(res, Prop_Send, "m_vCPPositions")) return;
     int n = GetEntProp(res, Prop_Send, "m_iNumControlPoints");
@@ -3372,41 +3486,28 @@ void LayoutTick(float now)
     if (n > size) n = size;
     if (n > LAYOUT_MAX_POINTS) n = LAYOUT_MAX_POINTS;
     for (int cp = 0; cp < n; cp++)
-        if (!g_layoutSeen[cp]) ReadObjective(res, cp);
-
-    if (!HasEntProp(res, Prop_Send, "m_nActivePushPointIndex")) return;
-    int active = GetEntProp(res, Prop_Send, "m_nActivePushPointIndex");
-    if (active < 0 || active >= n || !g_layoutSeen[active] || g_layoutZonesRead[active]) return;
-    if (g_layoutPending != active)
     {
-        g_layoutPending      = active;
-        g_layoutPendingSince = now;
-        return;
+        float pos[3];
+        GetEntPropVector(res, Prop_Send, "m_vCPPositions", pos, cp);
+        if (pos[0] == 0.0 && pos[1] == 0.0 && pos[2] == 0.0) continue;
+        g_layoutName[cp][0] = '\0';
+        int point = NearEntity("point_controlpoint", pos, 96.0, 200.0);
+        if (point != -1 && HasEntProp(point, Prop_Data, "m_iName"))
+            GetEntPropString(point, Prop_Data, "m_iName", g_layoutName[cp], sizeof(g_layoutName[]));
+        SetObjective(cp, pos);
     }
-    if (now - g_layoutPendingSince >= LAYOUT_SETTLE)
-    {
-        ReadSpawnZones(active);
-        g_layoutZonesRead[active] = true;
-    }
+    g_layoutCount = n;
 }
 
-void ReadObjective(int res, int cp)
+// Records objective cp at pos: whether it is a cache, and its capture zone.
+void SetObjective(int cp, const float pos[3])
 {
-    float pos[3];
-    GetEntPropVector(res, Prop_Send, "m_vCPPositions", pos, cp);
-    if (pos[0] == 0.0 && pos[1] == 0.0 && pos[2] == 0.0) return;    // not placed yet
-    g_layoutSeen[cp] = true;
-    g_layoutPos[cp]  = pos;
-    g_layoutName[cp][0] = '\0';
+    g_layoutSeen[cp]    = true;
+    g_layoutPos[cp]     = pos;
     g_layoutCache[cp]   = NearEntity("obj_weapon_cache", pos, 160.0, 200.0) != -1;
-
-    int point = NearEntity("point_controlpoint", pos, 96.0, 200.0);
-    if (point != -1 && HasEntProp(point, Prop_Data, "m_iName"))
-        GetEntPropString(point, Prop_Data, "m_iName", g_layoutName[cp], sizeof(g_layoutName[]));
-
-    // The smallest capture zone around the objective.
     g_layoutHasZone[cp] = false;
     if (g_layoutCache[cp]) return;
+    // The smallest capture zone around the objective.
     float best = -1.0, box[6];
     int e = -1;
     while ((e = FindEntityByClassname(e, "trigger_capture_zone")) != -1)
@@ -3420,6 +3521,20 @@ void ReadObjective(int res, int cp)
         for (int i = 0; i < 6; i++) g_layoutZone[cp][i] = box[i];
         g_layoutHasZone[cp] = true;
     }
+}
+
+// The first entity of a class with the given targetname (any case), or -1.
+int NamedEntity(const char[] classname, const char[] name)
+{
+    char buf[96];
+    int e = -1;
+    while ((e = FindEntityByClassname(e, classname)) != -1)
+    {
+        if (!HasEntProp(e, Prop_Data, "m_iName")) continue;
+        GetEntPropString(e, Prop_Data, "m_iName", buf, sizeof(buf));
+        if (StrEqual(buf, name, false)) return e;
+    }
+    return -1;
 }
 
 // The entity of a class nearest pos within the given horizontal and vertical distances, or -1.
@@ -3467,21 +3582,17 @@ bool EntityBox(int e, float box[6])
     return true;
 }
 
-// The spawn zones enabled now, for each team, as the zones of objective cp.
-void ReadSpawnZones(int cp)
+// Every ins_spawnzone named name, as objective cp's zones for their teams.
+void ReadSpawnZones(int cp, const char[] name)
 {
-    static bool warned;
-    int e = -1;
+    char buf[96];
     float box[6];
+    int e = -1;
     while ((e = FindEntityByClassname(e, "ins_spawnzone")) != -1)
     {
-        if (!HasEntProp(e, Prop_Data, "m_bDisabled") || !HasEntProp(e, Prop_Data, "m_iTeamNum"))
-        {
-            if (!warned) LogError("[STATS2] ins_spawnzone has no m_bDisabled or m_iTeamNum: spawn zones not recorded");
-            warned = true;
-            return;
-        }
-        if (GetEntProp(e, Prop_Data, "m_bDisabled") != 0) continue;
+        if (!HasEntProp(e, Prop_Data, "m_iName") || !HasEntProp(e, Prop_Data, "m_iTeamNum")) continue;
+        GetEntPropString(e, Prop_Data, "m_iName", buf, sizeof(buf));
+        if (!StrEqual(buf, name, false)) continue;
         int team = GetEntProp(e, Prop_Data, "m_iTeamNum");
         if (team != TEAM_SECURITY && team != TEAM_INSURGENT) continue;
         if (!EntityBox(e, box) || g_layoutZoneCount >= LAYOUT_MAX_ZONES) continue;
@@ -3492,15 +3603,14 @@ void ReadSpawnZones(int cp)
     }
 }
 
-// Builds the round's stats_record_layout call for the round's last flush.
-void QueueLayoutCall()
+// Sends the layout to stats_record_layout(); its id comes back for linking map runs.
+void SendLayout()
 {
-    if (!g_haveMaps) return;
-    g_layoutCall[0] = '\0';
+    if (g_db == null) return;
     char json[STMT_MAX / 2], piece[400], qname[160];
     strcopy(json, sizeof(json), "{\"objectives\":[");
     int objectives = 0;
-    for (int cp = 0; cp < LAYOUT_MAX_POINTS; cp++)
+    for (int cp = 0; cp < g_layoutCount; cp++)
     {
         if (!g_layoutSeen[cp]) continue;
         JsonQuote(g_layoutName[cp], qname, sizeof(qname));
@@ -3516,7 +3626,6 @@ void QueueLayoutCall()
         StrCat(json, sizeof(json), piece);
         objectives++;
     }
-    if (objectives == 0) return;
     StrCat(json, sizeof(json), "],\"spawn_zones\":[");
     for (int i = 0; i < g_layoutZoneCount; i++)
     {
@@ -3528,9 +3637,32 @@ void QueueLayoutCall()
         StrCat(json, sizeof(json), piece);
     }
     StrCat(json, sizeof(json), "]}");
-    char quoted[STMT_MAX / 2 + 200];
+
+    char quoted[STMT_MAX / 2 + 200], map[330], mode[140], q[STMT_MAX];
     Quote(json, quoted, sizeof(quoted));
-    Format(g_layoutCall, sizeof(g_layoutCall), "SELECT stats_record_layout((SELECT id FROM r), %s::jsonb)", quoted);
+    Quote(g_map, map, sizeof(map));
+    Quote(g_mode, mode, sizeof(mode));
+    Format(q, sizeof(q), "SELECT stats_record_layout(%s, %s, %s::jsonb)", map, mode, quoted);
+    DataPack pack = new DataPack();
+    pack.WriteCell(g_layoutSerial);
+    pack.WriteCell(objectives);
+    pack.WriteCell(g_layoutZoneCount);
+    g_db.Query(OnLayoutRecorded, q, pack);
+}
+
+public void OnLayoutRecorded(Database db, DBResultSet results, const char[] error, DataPack pack)
+{
+    pack.Reset();
+    int serial = pack.ReadCell(), objectives = pack.ReadCell(), zones = pack.ReadCell();
+    delete pack;
+    if (results == null)
+    {
+        LogError("[STATS2] Recording the objective layout of %s (%s) failed: %s", g_map, g_mode, error);
+        return;
+    }
+    if (serial != g_layoutSerial || !results.FetchRow() || results.IsFieldNull(0)) return;
+    g_layoutId = results.FetchInt(0);
+    LogMessage("[STATS2] Objective layout of %s (%s): %d objectives, %d spawn zones (layout %d)", g_map, g_mode, objectives, zones, g_layoutId);
 }
 
 // ===================================================================================================

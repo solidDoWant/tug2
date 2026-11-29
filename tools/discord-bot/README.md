@@ -602,10 +602,13 @@ so the bot needs no map files and no rebuild when maps change:
   `gg2_stats2` records the first time a map version loads
   (`map_versions`, `map_nav_areas`). Lighter areas are higher. A map that
   hasn't loaded since then can't be drawn yet, and the tool says so.
-- **Objectives and spawn zones** are the layout of the latest round in the
-  chosen mode (`objective_layouts`), lettered in play order. Spawn zones are
-  where players resupply, tagged with the objective being attacked while each
-  is active.
+- **Objectives and spawn zones** come from the map's objective file, recorded
+  for each map and mode when the map loads (`objective_layouts`), so a map
+  shows them before anyone has played it. They are lettered in play order;
+  in outpost and survival they are the possible locations the game picks
+  among. Spawn zones are where players resupply, tagged with the objective
+  being attacked while each is active (survival spawns on the nav mesh and
+  has none).
 - **The heat** is one of: where bots were killed by players, where players
   died, where players or bots stood when they killed, damage players took
   (deaths plus hits they survived), or where explosives went off. Colour

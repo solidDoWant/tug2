@@ -1,6 +1,6 @@
--- Map floor plans and objective layouts (stats_13_maps.sql), written as gg2_stats2 writes them: a nav
--- upload is staging rows then stats_map_nav_finish() in one transaction; a layout is one
--- stats_record_layout() call at round end.
+-- Map floor plans and objective layouts (stats_13_maps.sql), written as gg2_stats2 writes them at map
+-- load: a nav upload is staging rows then stats_map_nav_finish() in one transaction; a layout is one
+-- stats_record_layout() call. Map runs are linked to both at a round's end.
 \set ON_ERROR_STOP 1
 
 CREATE TEMP TABLE t_fail (msg text);
@@ -62,7 +62,7 @@ BEGIN
     END;
 END $$;
 
--- Objective layouts, on rounds named as gg2_stats2 names them.
+-- Map runs, named as gg2_stats2 names them.
 CREATE FUNCTION pg_temp.round(minute int, mode text, n int) RETURNS bigint LANGUAGE sql AS $$
     SELECT stats_round_id(timestamptz '2027-02-01 00:00Z', 'maptest', '0.0.0-test',
                           timestamptz '2027-02-01 00:00Z' + make_interval(mins => minute), 'maptest', mode,
@@ -76,11 +76,12 @@ $$;
 \set layout_other '{"objectives": [{"cp": 0, "name": "cp1", "kind": "capture", "pos": [100, 50, 8], "zone": [0, 0, -10, 200, 100, 90]}], "spawn_zones": [{"cp": 0, "team": "security", "box": [500, 500, 0, 600, 600, 100]}]}'
 
 CREATE TEMP TABLE t_l AS SELECT
-    stats_record_layout(pg_temp.round(0, 'checkpoint', 1), :'layout') AS l1,
-    stats_record_layout(pg_temp.round(0, 'checkpoint', 2), :'layout_noise') AS l2,
-    stats_record_layout(pg_temp.round(30, 'checkpoint', 1), :'layout_other') AS l3,
-    stats_record_layout(pg_temp.round(60, 'hunt', 1), :'layout') AS l4,
-    stats_record_layout(pg_temp.round(60, 'hunt', 2), '{"objectives": []}') AS l5;
+    stats_record_layout('maptest', 'checkpoint', :'layout') AS l1,
+    stats_record_layout('maptest', 'checkpoint', :'layout_noise') AS l2,
+    stats_record_layout('maptest', 'checkpoint', :'layout_other') AS l3,
+    stats_record_layout('maptest', 'hunt', :'layout') AS l4,
+    stats_record_layout('maptest', 'hunt', '{"objectives": []}') AS l5,
+    stats_record_layout('newmap_coop', 'survival', :'layout') AS l6;
 SELECT pg_temp.check((SELECT l1 IS NOT NULL FROM t_l), 'a layout is recorded');
 SELECT pg_temp.check((SELECT l2 = l1 FROM t_l), 'the same layout read again (noise, order, reversed boxes) is reused');
 SELECT pg_temp.check((SELECT l3 <> l1 FROM t_l), 'other spawn zones make another layout');
@@ -93,9 +94,17 @@ SELECT pg_temp.check((SELECT (zone_min_z, zone_max_z) = (-10::real, 90::real) FR
                       WHERE objective_layout_id = (SELECT l1 FROM t_l) AND control_point = 0), 'capture zone stored');
 SELECT pg_temp.check((SELECT zone_min_x IS NULL FROM layout_objectives
                       WHERE objective_layout_id = (SELECT l1 FROM t_l) AND control_point = 1), 'a cache has no zone');
-SELECT pg_temp.check((SELECT count(*) FROM rounds WHERE objective_layout_id = (SELECT l1 FROM t_l)) = 2, 'rounds link to their layout');
+SELECT pg_temp.check((SELECT l6 IS NOT NULL FROM t_l) AND EXISTS (SELECT 1 FROM v2_maps WHERE map_name = 'newmap_coop')
+                     AND EXISTS (SELECT 1 FROM game_modes WHERE game_mode = 'survival'), 'a map and mode never played yet are recorded');
+SELECT pg_temp.check(NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'rounds'::regclass AND attname = 'objective_layout_id' AND NOT attisdropped),
+                     'rounds no longer carry a layout');
 
--- A map run links to its floor plan the way gg2_stats2 does at a round's end.
+-- A map run links to its floor plan and layout the way gg2_stats2 does at a round's end.
+SELECT pg_temp.round(0, 'checkpoint', 1);
+UPDATE map_runs SET objective_layout_id = (SELECT l1 FROM t_l)
+WHERE map_run_id = (SELECT map_run_id FROM rounds WHERE round_id = pg_temp.round(0, 'checkpoint', 1)) AND objective_layout_id IS NULL;
+SELECT pg_temp.check((SELECT objective_layout_id FROM map_runs WHERE map_run_id = (SELECT map_run_id FROM rounds WHERE round_id = pg_temp.round(0, 'checkpoint', 1)))
+                     = (SELECT l1 FROM t_l), 'map run linked to its layout');
 UPDATE map_runs SET map_version_id = f.map_version_id FROM map_nav_files f
 WHERE map_runs.map_run_id = (SELECT map_run_id FROM rounds WHERE round_id = pg_temp.round(0, 'checkpoint', 1))
   AND map_runs.map_version_id IS NULL AND f.map_name = 'maptest' AND f.nav_size = 5000 AND f.nav_bsp_size = 1000 AND f.area_count = 3;
