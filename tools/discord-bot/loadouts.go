@@ -193,8 +193,15 @@ func (m *loadoutMode) applyNames(names map[string]string) {
 			g.Name = n
 		}
 	}
+	// TUG's classes share squad-role names ("Weapons Specialist" is a rifleman,
+	// a breacher and more), so a class only takes its English name when no
+	// other class of the mode has the same one.
+	count := map[string]int{}
 	for _, c := range m.Classes {
-		if n := lookup(c.PrintName); n != "" {
+		count[lookup(c.PrintName)]++
+	}
+	for _, c := range m.Classes {
+		if n := lookup(c.PrintName); n != "" && count[n] == 1 {
 			c.Name = n
 		}
 	}
