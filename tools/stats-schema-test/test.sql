@@ -168,12 +168,16 @@ BEGIN
     SELECT round_id INTO r FROM kills WHERE victim_bot_name = 'Rifleman Smith';
     BEGIN
         UPDATE kills SET hitgroup = 'chest', damage = NULL WHERE victim_bot_name = 'Rifleman Smith';
+        -- A blast kill lands on no body part: it is one of hits_other.
+        UPDATE kills SET hitgroup = 'generic', damage = 120, damagebits = 64 WHERE victim_bot_name = 'Rifleman Brown';
         ASSERT (SELECT count(*) FROM stats_round_hits(ARRAY[r]) WHERE fatal AND hitgroup = 'chest' AND damage IS NULL) = 1,
                'a killing blow with a hitgroup and no damage is a hit';
         ASSERT (SELECT count(*) FROM stats_round_hits(ARRAY[r]) WHERE fatal AND hitgroup IS NULL AND damage IS NULL) = 0,
                'a kill with no hitgroup and no damage is not a hit';
         ASSERT (SELECT hits_chest FROM stats_round_weapon_results(ARRAY[r])
                 WHERE steam_id = 76561198000000001 AND weapon_name = 'm4a1') = 1, 'its weapon counts the chest hit';
+        ASSERT (SELECT hits_other FROM stats_round_weapon_results(ARRAY[r])
+                WHERE steam_id = 76561198000000001 AND weapon_name = 'm4a1') = 1, 'the blast kill is one of hits_other';
         RAISE SQLSTATE 'ZZ001';
     EXCEPTION WHEN SQLSTATE 'ZZ001' THEN NULL;
     END;
