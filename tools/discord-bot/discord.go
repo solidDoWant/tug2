@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/bwmarrin/discordgo"
 )
@@ -127,7 +129,64 @@ func (b *Bot) channelName(id string) string {
 }
 
 func (b *Bot) mentionsMe(m *discordgo.Message) bool {
-	return addressesBot(m, b.session.State.User.ID)
+	return addressesBot(m, b.session.State.User.ID) || b.mentionsOwnRole(m.GuildID, m) ||
+		startsWithName(m.Content, b.session.State.User.Username)
+}
+
+// startsWithName reports whether a message starts with "@name" typed or
+// pasted as text: a pasted "@tug-bot" isn't turned into a mention of the bot.
+func startsWithName(content, name string) bool {
+	content = strings.TrimSpace(content)
+	prefix := "@" + name
+	if name == "" || len(content) < len(prefix) || !strings.EqualFold(content[:len(prefix)], prefix) {
+		return false
+	}
+	rest := content[len(prefix):]
+	r, _ := utf8.DecodeRuneInString(rest)
+	return rest == "" || !(unicode.IsLetter(r) || unicode.IsDigit(r) || r == '-' || r == '_')
+}
+
+// mentionsOwnRole reports whether m mentions the bot's own role: the managed
+// role Discord gives every bot, named like it. Discord's @ popup offers both,
+// and picking the role looks the same (a blue @tug-bot) but doesn't mention
+// the bot itself.
+func (b *Bot) mentionsOwnRole(guildID string, m *discordgo.Message) bool {
+	if len(m.MentionRoles) == 0 || guildID == "" {
+		return false
+	}
+	me, err := b.lookupMember(guildID, b.session.State.User.ID)
+	if err != nil {
+		slog.Warn("reading the bot's roles", "guild", guildID, "err", err)
+		return false
+	}
+	return ownRoleMentioned(m.MentionRoles, me.Roles, func(roleID string) bool {
+		if role, err := b.session.State.Role(guildID, roleID); err == nil {
+			return role.Managed
+		}
+		roles, err := b.session.GuildRoles(guildID)
+		if err != nil {
+			slog.Warn("reading the server's roles", "guild", guildID, "err", err)
+			return false
+		}
+		for _, r := range roles {
+			if r.ID == roleID {
+				return r.Managed
+			}
+		}
+		return false
+	})
+}
+
+// ownRoleMentioned reports whether one of the mentioned roles is a managed
+// role (one an integration owns, not one people can be given) held by the
+// bot, i.e. its own role.
+func ownRoleMentioned(mentioned, botRoles []string, managed func(roleID string) bool) bool {
+	for _, r := range mentioned {
+		if slices.Contains(botRoles, r) && managed(r) {
+			return true
+		}
+	}
+	return false
 }
 
 // addressesBot reports whether a message is meant for the bot: it @mentions
@@ -387,6 +446,10 @@ func (b *Bot) cleanContent(m *discordgo.Message) string {
 	for _, mention := range []string{"@" + me.Username, "<@" + me.ID + ">", "<@!" + me.ID + ">"} {
 		content = strings.ReplaceAll(content, mention, "")
 	}
+	// A typed "@tug-bot" in another case, which ReplaceAll above misses.
+	if startsWithName(content, me.Username) {
+		content = strings.TrimSpace(content)[len("@"+me.Username):]
+	}
 	return strings.TrimSpace(content)
 }
 
@@ -474,7 +537,7 @@ func (b *Bot) history(threadID string) ([]Turn, error) {
 			continue
 		}
 		turns = append(turns, Turn{Author: b.authorName(thread.GuildID, m), Text: withForwarded(b.cleanContent(m), m, b.channelName), Posted: m.Timestamp,
-			ToBot: addressesBot(m, me) || isAsk(m)})
+			ToBot: addressesBot(m, me) || b.mentionsOwnRole(thread.GuildID, m) || isAsk(m)})
 	}
 	return turns, nil
 }

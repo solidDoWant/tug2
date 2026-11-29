@@ -138,3 +138,42 @@ func TestAddressesBot(t *testing.T) {
 		}
 	}
 }
+
+func TestOwnRoleMentioned(t *testing.T) {
+	managed := func(id string) bool { return id == "own" || id == "other-integration" }
+	for _, c := range []struct {
+		mentioned, botRoles []string
+		want                bool
+	}{
+		{[]string{"own"}, []string{"own", "staff"}, true},
+		// A role the bot holds but people can also be given isn't its own.
+		{[]string{"staff"}, []string{"own", "staff"}, false},
+		// Another integration's managed role, which the bot doesn't hold.
+		{[]string{"other-integration"}, []string{"own"}, false},
+		{nil, []string{"own"}, false},
+	} {
+		if got := ownRoleMentioned(c.mentioned, c.botRoles, managed); got != c.want {
+			t.Errorf("ownRoleMentioned(%v, %v) = %v, want %v", c.mentioned, c.botRoles, got, c.want)
+		}
+	}
+}
+
+func TestStartsWithName(t *testing.T) {
+	for _, c := range []struct {
+		content string
+		want    bool
+	}{
+		{"@tug-bot what's my K/D?", true},
+		{"  @Tug-Bot what's my K/D?", true},
+		{"@tug-bot", true},
+		{"@tug-bot, hi", true},
+		{"@tug-botty hi", false},
+		{"@tug-bot2 hi", false},
+		{"hey @tug-bot", false},
+		{"", false},
+	} {
+		if got := startsWithName(c.content, "tug-bot"); got != c.want {
+			t.Errorf("startsWithName(%q) = %v, want %v", c.content, got, c.want)
+		}
+	}
+}
