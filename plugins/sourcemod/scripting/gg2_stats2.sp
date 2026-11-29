@@ -198,6 +198,9 @@ bool      g_navKnown;           // its fingerprint is in map_nav_files, so map r
 int       g_navSerial;          // bumped at each map change, so a late callback is ignored
 int       g_navSize, g_navBspSize, g_navAreaCount, g_navVersion, g_navSubversion, g_bspSize;
 int       g_navAreasRead;
+int       g_navHideSize;        // bytes per hiding spot the areas are being read with: 17 or 19
+bool      g_navHideRetried;     // the other size was tried after the first failed
+int       g_navAreasStart;      // file position of the first area, to read again from
 File      g_navFile;
 ArrayList g_navStmts;           // upload statements, filled as the areas are read
 char      g_navStmt[STMT_MAX + 1];
@@ -3121,15 +3124,14 @@ void StringToLower(char[] s)
 // ===================================================================================================
 //
 // Once per map, the map's nav mesh: the walkable areas bots move on, which the Discord bot draws as the
-// floor plan under its heatmaps. maps/<map>.nav is found through the engine's file system, loose or
-// packed into the map.
+// floor plan under its heatmaps. maps/<map>.nav is found through the engine's file system: loose, packed
+// into the map, or in a VPK (a fixed-nav workshop pack overrides some maps' own navs).
 //
 // A fingerprint read from the file (its size, the map size in its header, its area count) is looked
 // up in map_nav_files. A nav seen before uploads nothing. A new one is read a few thousand areas per
-// timer tick, keeping only each area's id, flags and corners (Insurgency navs are version 16,
-// subversion 3 or 4; the visibility lists that make one tens of MB are skipped), and sent in one
-// transaction: staging rows, then stats_map_nav_finish(), which stores a new version or reuses one
-// with identical areas. Map runs are linked to the version at their rounds' ends (AddMapStatements).
+// timer tick, keeping only each area's id, flags and corners (Insurgency navs are version 16; the
+// visibility lists that make one tens of MB are skipped), and sent in one transaction: staging rows,
+// then stats_map_nav_finish(), which stores a new version or reuses one with identical areas. Map runs are linked to the version at their rounds' ends (AddMapStatements).
 
 void ResetNavCapture()
 {
@@ -3138,6 +3140,8 @@ void ResetNavCapture()
     g_navKnown      = false;
     g_navAreasRead  = 0;
     g_navAreaCount  = 0;
+    g_navSize = g_navBspSize = g_navVersion = g_navSubversion = g_bspSize = 0;
+    g_navHideRetried = false;
     delete g_navFile;
     g_navStmts.Clear();
     g_navStmt[0] = '\0';
@@ -3159,17 +3163,23 @@ void StartNavCapture()
     }
     int magic, places, unnamed, len;
     bool ok = f.ReadInt32(magic) && magic == NAV_MAGIC && f.ReadInt32(g_navVersion) && f.ReadInt32(g_navSubversion)
-           && f.ReadInt32(g_navBspSize) && f.Seek(1, SEEK_CUR) && f.ReadUint16(places);
+           && f.ReadInt32(g_navBspSize) && NavSkip(f, 1) && f.ReadUint16(places);
     for (int i = 0; ok && i < places; i++)
-        ok = f.ReadUint16(len) && f.Seek(len, SEEK_CUR);
+        ok = f.ReadUint16(len) && NavSkip(f, len);
     ok = ok && f.ReadUint8(unnamed) && f.ReadInt32(g_navAreaCount);
-    if (!ok || g_navVersion != 16 || (g_navSubversion != 3 && g_navSubversion != 4) || g_navAreaCount <= 0 || g_navAreaCount > 200000)
+    if (!ok || g_navVersion != 16 || g_navAreaCount <= 0 || g_navAreaCount > 200000)
     {
         LogError("[STATS2] %s: nav format not understood (version %d.%d, %d areas): no floor plan recorded",
                  path, g_navVersion, g_navSubversion, g_navAreaCount);
         delete f;
         return;
     }
+    // The subversion says how big a hiding spot is: 17 bytes up to 3, 19 from 4. Some maps pack a nav
+    // whose subversion field holds the map's size instead (dusty_anguish_coopvfix's says 63295835 over
+    // an otherwise intact 16.3 file), so it is only a first guess: the other size is tried if the areas
+    // don't read.
+    g_navHideSize = g_navSubversion == 4 ? 19 : 17;
+    g_navAreasStart = f.Position;
     g_navFile = f;
     g_navSize = FileSize(path, true, NULL_STRING);
     Format(path, sizeof(path), "maps/%s.bsp", g_map);
@@ -3212,7 +3222,17 @@ public Action Timer_ReadNav(Handle timer, int serial)
     {
         if (!ReadNavArea(g_navFile, tuple, sizeof(tuple)))
         {
-            LogError("[STATS2] %s.nav: area %d of %d not understood: no floor plan recorded", g_map, g_navAreasRead + 1, g_navAreaCount);
+            if (!g_navHideRetried && g_navFile.Seek(g_navAreasStart, SEEK_SET) && g_navFile.Position == g_navAreasStart)
+            {
+                g_navHideRetried = true;
+                g_navHideSize = g_navHideSize == 19 ? 17 : 19;
+                g_navAreasRead = 0;
+                g_navStmts.Clear();
+                g_navStmt[0] = '\0';
+                return Plugin_Continue;
+            }
+            LogError("[STATS2] %s.nav: area %d of %d not understood (version %d.%d): no floor plan recorded",
+                     g_map, g_navAreasRead + 1, g_navAreaCount, g_navVersion, g_navSubversion);
             delete g_navFile;
             g_navStmts.Clear();
             return Plugin_Stop;
@@ -3232,8 +3252,23 @@ public Action Timer_ReadNav(Handle timer, int serial)
     return Plugin_Stop;
 }
 
+// Skips n bytes. Always from the start of the file: on a file the game serves from a VPK (navs from a
+// fixed-nav workshop pack) a seek from the current position lands near the end of the file instead.
+bool NavSkip(File f, int n)
+{
+    int to = f.Position + n;
+    return f.Seek(to, SEEK_SET) && f.Position == to;
+}
+
+void SwapFloat(float &a, float &b)
+{
+    float t = a;
+    a = b;
+    b = t;
+}
+
 // Reads one area at the file's position into a staging row's VALUES tuple. False if the bytes don't
-// fit the layout (a format this doesn't know), which ends the capture.
+// fit the layout: the capture then reads again with the other hiding-spot size, or ends.
 bool ReadNavArea(File f, char[] tuple, int maxlen)
 {
     int id, attributes, n, v;
@@ -3244,23 +3279,39 @@ bool ReadNavArea(File f, char[] tuple, int maxlen)
         if (!f.ReadInt32(v)) return false;
         c[i] = view_as<float>(v);
     }
-    // c: nw x y z, se x y z, ne z, sw z
-    if (!(c[0] <= c[3] && c[1] <= c[4])) return false;
+    // c: nw x y z, se x y z, ne z, sw z. Bytes read with the wrong layout come out as coordinates far
+    // outside any map.
+    for (int i = 0; i < 8; i++)
+        if (!(FloatAbs(c[i]) <= 32768.0)) return false;
+    // A few areas are stored mirrored (the_burbs_coop has one 17 units "inverted" north to south):
+    // name the corners so that nw is the smallest x and y.
+    if (c[0] > c[3])
+    {
+        SwapFloat(c[0], c[3]);
+        SwapFloat(c[2], c[6]);                                 // nw z <-> ne z
+        SwapFloat(c[5], c[7]);                                 // se z <-> sw z
+    }
+    if (c[1] > c[4])
+    {
+        SwapFloat(c[1], c[4]);
+        SwapFloat(c[2], c[7]);                                 // nw z <-> sw z
+        SwapFloat(c[5], c[6]);                                 // se z <-> ne z
+    }
     for (int dir = 0; dir < 4; dir++)                          // connections
-        if (!f.ReadInt32(n) || n < 0 || n > 4096 || !f.Seek(4 * n, SEEK_CUR)) return false;
-    if (!f.ReadUint8(n) || !f.Seek(n * (g_navSubversion >= 4 ? 19 : 17), SEEK_CUR)) return false;   // hiding spots
+        if (!f.ReadInt32(n) || n < 0 || n > 4096 || !NavSkip(f, 4 * n)) return false;
+    if (!f.ReadUint8(n) || !NavSkip(f, n * g_navHideSize)) return false;   // hiding spots
     // Encounter paths (most navs have none): from area and direction, to area and direction, then the
     // spots along the way, 5 bytes each.
     int spots;
     if (!f.ReadInt32(n) || n < 0 || n > 100000) return false;
     for (int k = 0; k < n; k++)
-        if (!f.Seek(10, SEEK_CUR) || !f.ReadUint8(spots) || !f.Seek(5 * spots, SEEK_CUR)) return false;
-    if (!f.Seek(2, SEEK_CUR)) return false;                    // place
+        if (!NavSkip(f, 10) || !f.ReadUint8(spots) || !NavSkip(f, 5 * spots)) return false;
+    if (!NavSkip(f, 2)) return false;                          // place
     for (int dir = 0; dir < 2; dir++)                          // ladders
-        if (!f.ReadInt32(n) || n < 0 || n > 4096 || !f.Seek(4 * n, SEEK_CUR)) return false;
-    if (!f.Seek(24, SEEK_CUR)) return false;                   // earliest occupy times, light intensity
-    if (!f.ReadInt32(n) || n < 0 || n > 1000000 || !f.Seek(5 * n, SEEK_CUR)) return false;   // visible areas
-    if (!f.Seek(8, SEEK_CUR)) return false;                    // inherited visibility, Insurgency's own data
+        if (!f.ReadInt32(n) || n < 0 || n > 4096 || !NavSkip(f, 4 * n)) return false;
+    if (!NavSkip(f, 24)) return false;                         // earliest occupy times, light intensity
+    if (!f.ReadInt32(n) || n < 0 || n > 1000000 || !NavSkip(f, 5 * n)) return false;   // visible areas
+    if (!NavSkip(f, 8)) return false;                          // inherited visibility, Insurgency's own data
     Format(tuple, maxlen, "(%s,%d,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f)",
            g_navTupleHead, id, attributes, c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]);
     return true;
@@ -3283,6 +3334,14 @@ void AddNavTuple(const char[] tuple)
     StrCat(g_navStmt, sizeof(g_navStmt), tuple);
 }
 
+// The subversion recorded for the nav: its own when that matches the layout it was read with, else the
+// first subversion with that layout (a junk value wouldn't fit a smallint anyway).
+int NavLayoutSubversion()
+{
+    if (g_navHideSize == 19) return g_navSubversion >= 4 && g_navSubversion <= 32767 ? g_navSubversion : 4;
+    return g_navSubversion >= 0 && g_navSubversion <= 3 ? g_navSubversion : 3;
+}
+
 void SendNavUpload()
 {
     if (g_db == null) return;
@@ -3303,7 +3362,7 @@ void SendNavUpload()
     }
     g_navStmts.Clear();
     Format(stmt, sizeof(stmt), "SELECT stats_map_nav_finish(%s, %d, %d, %d, %d::smallint, %d::smallint, %s)",
-           map, g_navSize, g_navBspSize, g_navAreaCount, g_navVersion, g_navSubversion, bsp);
+           map, g_navSize, g_navBspSize, g_navAreaCount, g_navVersion, NavLayoutSubversion(), bsp);
     txn.AddQuery(stmt);
     g_db.Execute(txn, OnNavUploaded, OnNavUploadFailed, g_navSerial);
 }
