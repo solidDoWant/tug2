@@ -768,7 +768,7 @@ LEFT JOIN v_map_run_player_team t ON t.map_run_id = m.map_run_id;
 -- Descriptions (the Discord bot shows these to the model writing SQL)
 -- ---------------------------------------------------------------------------------------------------
 
-COMMENT ON COLUMN map_runs.theater_version_id IS 'theater_versions: the theater content this run used. NULL for runs from before theaters were recorded, or if the theater could not be read.';
+COMMENT ON COLUMN map_runs.theater_version_id IS 'theater_versions: the theater content this run used. Not ordered: day and night maps on the same theater file get different versions (see theater_versions). NULL for runs from before theaters were recorded, or if the theater could not be read.';
 COMMENT ON COLUMN map_runs.theater_file IS 'The theater file the run''s theater was read from (scripts/theaters/...). NULL when theater_version_id is.';
 
 COMMENT ON TABLE map_run_cvars IS 'Values of selected cvars at the start of each map run (an allowlist, not every cvar). A cvar added to the list later has no rows for older runs.';
@@ -776,7 +776,7 @@ COMMENT ON COLUMN map_run_cvars.map_run_id IS 'map_runs.map_run_id.';
 COMMENT ON COLUMN map_run_cvars.cvar IS 'Cvar name, e.g. mp_supply_token_base, sm_supply_player_tokens, ins_bot_difficulty. The mode and theater override are map_runs.game_mode and map_runs.theater.';
 COMMENT ON COLUMN map_run_cvars.value IS 'Its value at map start, as text. Changes during the map are not recorded.';
 
-COMMENT ON TABLE theater_versions IS 'One row per distinct theater content a server has run. Every theater_* table is keyed by it; join through map_runs.theater_version_id for what a run used. When it was used: v_theater_versions.';
+COMMENT ON TABLE theater_versions IS 'One row per distinct theater content a server has run. Every theater_* table is keyed by it; join through map_runs.theater_version_id for what a run used. When it was used: v_theater_versions. The id is not a release number: a higher id is not newer, and the same theater file gives a different version on night maps (its ?nightmap block adds night vision), so runs alternate between versions with no update. Compare the versions'' rows to see what differs.';
 COMMENT ON COLUMN theater_versions.theater_version_id IS 'Version key.';
 
 COMMENT ON TABLE theater_explosives IS 'Projectiles and charges a theater version defines (rockets, grenades, C4), which weapons fire. Kills by explosive name these (kills.weapon_name = explosive_name).';
