@@ -274,8 +274,13 @@ func matchItem(kind, query string, candidates map[string]string) (string, error)
 	if q == "" {
 		return "", fmt.Errorf("empty %s name", kind)
 	}
+	// The id, the id without its kind prefix (weapon_m4a1 -> m4a1, optic_aimpoint -> aimpoint), the name.
 	forms := func(id, name string) []string {
-		return []string{normItemName(id), normItemName(strings.TrimPrefix(strings.ToLower(id), "weapon_")), normItemName(name)}
+		bare := strings.ToLower(id)
+		if _, rest, ok := strings.Cut(bare, "_"); ok {
+			bare = rest
+		}
+		return []string{normItemName(id), normItemName(bare), normItemName(name)}
 	}
 	ids := sortedKeys(candidates)
 	var exact, partial []string

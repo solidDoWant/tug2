@@ -285,6 +285,9 @@ func TestLoadoutCode(t *testing.T) {
 }
 
 func TestMatchItem(t *testing.T) {
+	if got, err := matchItem("attachment", "aimpoint", map[string]string{"optic_aimpoint": "Red Dot", "optic_2xaimpoint": "2x Red Dot"}); err != nil || got != "optic_aimpoint" {
+		t.Errorf("aimpoint: %q %v", got, err)
+	}
 	cands := map[string]string{"weapon_m4a1": "M4A1", "weapon_m4a1sopmod": "M4A1 SOPMOD", "weapon_akm": "AKM", "weapon_m9": "Beretta M9"}
 	for q, want := range map[string]string{"m4a1": "weapon_m4a1", "M4A1 SOPMOD": "weapon_m4a1sopmod", "ak": "weapon_akm", "beretta": "weapon_m9", "weapon_m9": "weapon_m9"} {
 		if got, err := matchItem("weapon", q, cands); err != nil || got != want {
@@ -337,6 +340,14 @@ func TestApplyNames(t *testing.T) {
 	}
 	if got, err := m.findClass("rifleman"); err != nil || got != c {
 		t.Errorf("findClass after renaming: %v", err)
+	}
+	// Classes sharing a squad-role name keep their own.
+	breacher := &loadoutClass{ID: "template_breacher", Name: "breacher", PrintName: "#squad_spec"}
+	medic := &loadoutClass{ID: "template_medic", Name: "medic", PrintName: "#squad_spec"}
+	m.Classes = append(m.Classes, breacher, medic)
+	m.applyNames(map[string]string{"squad_spec": "Weapons Specialist"})
+	if breacher.Name != "breacher" || medic.Name != "medic" {
+		t.Errorf("shared names: %q %q", breacher.Name, medic.Name)
 	}
 }
 
