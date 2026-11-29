@@ -74,6 +74,7 @@ func TestLeadIn(t *testing.T) {
 		return &discordgo.Message{ID: id, Author: u, Timestamp: t0.Add(-ago)}
 	}
 	starter := at("10", user, 0)
+	addressed := func(m *discordgo.Message) bool { return addressesBot(m, bot) || startsWithName(m.Content, "tug-bot") }
 
 	ids := func(ms []*discordgo.Message) string {
 		var s []string
@@ -85,32 +86,45 @@ func TestLeadIn(t *testing.T) {
 
 	// Newest first: two of the user's messages, then someone else's.
 	before := []*discordgo.Message{at("9", user, time.Minute), at("8", user, 3*time.Minute), at("7", other, 4*time.Minute), at("6", user, 5*time.Minute)}
-	if got := ids(leadIn(starter, before, bot)); got != "8,9" {
+	if got := ids(leadIn(starter, before, addressed)); got != "8,9" {
 		t.Errorf("run = %s, want 8,9", got)
 	}
 
 	// A gap longer than leadInGap ends the run.
 	before = []*discordgo.Message{at("9", user, time.Minute), at("8", user, time.Minute+leadInGap+time.Second)}
-	if got := ids(leadIn(starter, before, bot)); got != "9" {
+	if got := ids(leadIn(starter, before, addressed)); got != "9" {
 		t.Errorf("gap run = %s, want 9", got)
 	}
 
 	// An earlier @mention is its own question.
 	asked := at("9", user, time.Minute)
 	asked.Mentions = []*discordgo.User{{ID: bot}}
-	if got := ids(leadIn(starter, []*discordgo.Message{asked}, bot)); got != "" {
+	if got := ids(leadIn(starter, []*discordgo.Message{asked}, addressed)); got != "" {
 		t.Errorf("mention run = %s, want none", got)
+	}
+
+	// So is a pasted "@tug-bot ..." question, which isn't a mention.
+	pasted := at("9", user, time.Minute)
+	pasted.Content = "@tug-bot look up J4ne on main"
+	if got := ids(leadIn(starter, []*discordgo.Message{pasted}, addressed)); got != "" {
+		t.Errorf("pasted question run = %s, want none", got)
+	}
+	// And any message that started a thread, even one not recognised as a question.
+	threaded := at("9", user, time.Minute)
+	threaded.Flags = discordgo.MessageFlagsHasThread
+	if got := ids(leadIn(starter, []*discordgo.Message{threaded}, addressed)); got != "" {
+		t.Errorf("threaded run = %s, want none", got)
 	}
 
 	// A reply brings in what it replies to, first, without duplicating it.
 	reply := at("10", user, 0)
 	reply.Type = discordgo.MessageTypeReply
 	reply.ReferencedMessage = at("5", other, time.Hour)
-	if got := ids(leadIn(reply, []*discordgo.Message{at("9", user, time.Minute)}, bot)); got != "5,9" {
+	if got := ids(leadIn(reply, []*discordgo.Message{at("9", user, time.Minute)}, addressed)); got != "5,9" {
 		t.Errorf("reply run = %s, want 5,9", got)
 	}
 	reply.ReferencedMessage = at("9", user, time.Minute)
-	if got := ids(leadIn(reply, []*discordgo.Message{at("9", user, time.Minute)}, bot)); got != "9" {
+	if got := ids(leadIn(reply, []*discordgo.Message{at("9", user, time.Minute)}, addressed)); got != "9" {
 		t.Errorf("reply to run member = %s, want 9", got)
 	}
 }
@@ -135,6 +149,45 @@ func TestAddressesBot(t *testing.T) {
 	for _, tt := range tests {
 		if got := addressesBot(tt.m, bot); got != tt.want {
 			t.Errorf("%s: addressesBot = %v, want %v", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestOwnRoleMentioned(t *testing.T) {
+	managed := func(id string) bool { return id == "own" || id == "other-integration" }
+	for _, c := range []struct {
+		mentioned, botRoles []string
+		want                bool
+	}{
+		{[]string{"own"}, []string{"own", "staff"}, true},
+		// A role the bot holds but people can also be given isn't its own.
+		{[]string{"staff"}, []string{"own", "staff"}, false},
+		// Another integration's managed role, which the bot doesn't hold.
+		{[]string{"other-integration"}, []string{"own"}, false},
+		{nil, []string{"own"}, false},
+	} {
+		if got := ownRoleMentioned(c.mentioned, c.botRoles, managed); got != c.want {
+			t.Errorf("ownRoleMentioned(%v, %v) = %v, want %v", c.mentioned, c.botRoles, got, c.want)
+		}
+	}
+}
+
+func TestStartsWithName(t *testing.T) {
+	for _, c := range []struct {
+		content string
+		want    bool
+	}{
+		{"@tug-bot what's my K/D?", true},
+		{"  @Tug-Bot what's my K/D?", true},
+		{"@tug-bot", true},
+		{"@tug-bot, hi", true},
+		{"@tug-botty hi", false},
+		{"@tug-bot2 hi", false},
+		{"hey @tug-bot", false},
+		{"", false},
+	} {
+		if got := startsWithName(c.content, "tug-bot"); got != c.want {
+			t.Errorf("startsWithName(%q) = %v, want %v", c.content, got, c.want)
 		}
 	}
 }

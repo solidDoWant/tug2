@@ -20,6 +20,8 @@ type fakeModel struct {
 	mu          sync.Mutex
 	calls       int
 	inputTokens int
+	// cacheReadTokens is reported as read from the cache on every call.
+	cacheReadTokens int
 	// ignoreLimit makes the model keep asking for tools regardless.
 	ignoreLimit bool
 	// toolsPerCall is how many tool calls each response asks for (default 1).
@@ -62,8 +64,8 @@ func (f *fakeModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		stop = "end_turn"
 	}
 	w.Header().Set("Content-Type", "application/json")
-	fmt.Fprintf(w, `{"id":"msg_%d","type":"message","role":"assistant","model":"fake","content":%s,"stop_reason":%q,"usage":{"input_tokens":%d,"output_tokens":10}}`,
-		n, content, stop, f.inputTokens)
+	fmt.Fprintf(w, `{"id":"msg_%d","type":"message","role":"assistant","model":"fake","content":%s,"stop_reason":%q,"usage":{"input_tokens":%d,"cache_read_input_tokens":%d,"output_tokens":10}}`,
+		n, content, stop, f.inputTokens, f.cacheReadTokens)
 }
 
 func newTestAgent(t *testing.T, model *fakeModel, cfg *Config) (*Agent, *int) {
@@ -83,6 +85,25 @@ func newTestAgent(t *testing.T, model *fakeModel, cfg *Config) (*Agent, *int) {
 	return NewAgent(cfg, ts, false, nil), &toolRuns
 }
 
+func TestTokenBudgetCountsCacheReadsAtATenth(t *testing.T) {
+	// Each call: 1k new input, 36k (the tools and system prompt) read from the
+	// cache. In full that is 37k a call, and a 150k budget would stop after
+	// four; weighted it is about 4.6k, so the 8 rounds run out first.
+	model := &fakeModel{inputTokens: 1000, cacheReadTokens: 36000}
+	cfg := &Config{Model: "fake", Effort: "low", MaxTokens: 1000, MaxToolRounds: 8, TokensPerQuestion: 150000}
+	agent, toolRuns := newTestAgent(t, model, cfg)
+	ans, err := agent.Answer(context.Background(), "1", []Turn{{Author: "TestUserOne", Text: "read everything"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ans.Limit != "rounds" || *toolRuns != 8 {
+		t.Errorf("limit %q after %d tool runs; want rounds after 8", ans.Limit, *toolRuns)
+	}
+	if ans.Tokens > 50000 {
+		t.Errorf("tokens = %d, want the cache reads counted at a tenth", ans.Tokens)
+	}
+}
+
 func TestAgentStopsAtTokenBudget(t *testing.T) {
 	model := &fakeModel{inputTokens: 40000}
 	cfg := &Config{Model: "fake", Effort: "low", MaxTokens: 1000, MaxToolRounds: 50, TokensPerQuestion: 100000}
@@ -92,11 +113,13 @@ func TestAgentStopsAtTokenBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Call 1 (40k spent) may be followed by a ~40k call: 80k <= 100k, go on.
-	// After call 2 (80k spent) another ~40k call would reach 120k, so its
-	// results are withheld and call 3 is the tools-disabled wrap-up.
-	if *toolRuns != 2 || model.calls != 3 {
-		t.Errorf("tool runs = %d, model calls = %d; want 2 and 3", *toolRuns, model.calls)
+	// Every call here is 40k of uncached input. The next call's estimate
+	// assumes it rereads the conversation from the cache (a tenth: ~4k), so
+	// after call 2 (80k) one more runs (120k); after call 3 another would
+	// reach 124k, so its results are withheld and call 4 wraps up. With no
+	// cache hits the budget is overshot by at most one call.
+	if *toolRuns != 3 || model.calls != 4 {
+		t.Errorf("tool runs = %d, model calls = %d; want 3 and 4", *toolRuns, model.calls)
 	}
 	// tool_choice must never change (it would invalidate the cached
 	// conversation), and every request uses automatic caching.
