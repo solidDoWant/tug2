@@ -246,7 +246,7 @@ func (p periodInput) any() bool { return p.Period != "" || p.Since != "" || p.Un
 
 // periodNote is how the stats tools explain the time window to the model.
 const periodNote = " Pass period (e.g. 30d) or since/until for stats over a time window instead of lifetime totals; the response's window then gives the range and history_since, " +
-	"when per-round history starts (November 2026; December 2025 for team kills). A window reaching back before history_since only covers the part since then, so say so; lifetime totals are the only record of earlier play."
+	"when per-round history starts (November 2026; December 2025 for team kills). A window reaching back before history_since only covers the part since then, so say so; lifetime totals are the only record of earlier play. Otherwise don't mention when history starts."
 
 func clampPage(limit, offset int) (int, int) {
 	if limit <= 0 {

@@ -62,7 +62,8 @@ func TestLinkPlayerNames(t *testing.T) {
 			"Over the last day, [**AT&T sucks Cox**](<u1>) (matched on your name) hit 49."},
 		// Already formatted, bold on purpose, or part of a longer word: unchanged.
 		{"[**Jane Doe**](<u3>) and [**Jane**](<u2>)", "[**Jane Doe**](<u3>) and [**Jane**](<u2>)"},
-		{"**Jane** leads", "**Jane** leads"},
+		// Left bold but not linked: linked (see TestLinkPlayerNamesLongList for when not).
+		{"**Jane** leads", "[**Jane**](<u2>) leads"},
 		{"Janet and Jane_x", "Janet and Jane_x"},
 		// The longer name wins, and the shorter one isn't found inside it.
 		{"Jane Doe beat Jane.", "[**Jane Doe**](<u3>) beat [**Jane**](<u2>)."},
@@ -73,6 +74,20 @@ func TestLinkPlayerNames(t *testing.T) {
 		if got := linkPlayerNames(c.in, names); got != c.want {
 			t.Errorf("linkPlayerNames(%q)\n got %q\nwant %q", c.in, got, c.want)
 		}
+	}
+}
+
+func TestLinkPlayerNamesLongList(t *testing.T) {
+	names := map[string]string{}
+	var lines []string
+	for i := 1; i <= maxLinkedNames+1; i++ {
+		n := fmt.Sprintf("TestPlayer%02d", i)
+		names[n] = "[**" + n + "**](<u>)"
+		lines = append(lines, fmt.Sprintf("%d. **%s**", i, n))
+	}
+	in := strings.Join(lines, "\n")
+	if got := linkPlayerNames(in, names); got != in {
+		t.Errorf("a list of %d bold names was changed:\n%s", maxLinkedNames+1, got)
 	}
 }
 
