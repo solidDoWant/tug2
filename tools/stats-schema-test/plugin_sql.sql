@@ -46,7 +46,8 @@ WITH r AS (SELECT :key AS id) INSERT INTO team_kill_forgives (kill_id, forgiven_
 WITH r AS (SELECT :key AS id) UPDATE map_runs SET game_over_at = to_timestamp(1764086400+3705.000) WHERE map_run_id = (SELECT map_run_id FROM rounds WHERE round_id = (SELECT id FROM r));
 UPDATE sessions SET disconnected_at = to_timestamp(1764086400+3710.000), disconnect_reason = 'Disconnect by user.' WHERE steam_id = 76561198000000011 AND connected_at = to_timestamp(1764086400+3500.000);
 WITH r AS (SELECT :key AS id) INSERT INTO explosions (round_id, exploded_at, explosive, thrower_steam_id, thrower_bot_name, thrower_team, x, y, z, enemies_affected) VALUES ((SELECT id FROM r),to_timestamp(1764086400+3640.000),'rocket_rpg7',NULL,'Rifleman O''Neil','insurgents',100.0,-20.5,8.0,NULL),((SELECT id FROM r),to_timestamp(1764086400+3641.000),NULL,76561198000000011,NULL,'security',50.0,50.0,0.0,2);
-WITH r AS (SELECT :key AS id) SELECT stats_record_layout((SELECT id FROM r), '{"objectives":[{"cp":0,"name":"cp1","kind":"capture","pos":[100.0,-20.0,8.0],"zone":[0.0,-100.0,-10.0,200.0,50.0,90.0]},{"cp":1,"name":"O''Brien''s cache","kind":"cache","pos":[50.0,50.0,0.0],"zone":null}],"spawn_zones":[{"cp":1,"team":"security","box":[0.0,0.0,0.0,10.0,10.0,10.0]}]}'::jsonb);
+SELECT stats_record_layout('sinjar', 'checkpoint', '{"objectives":[{"cp":0,"name":"cp1","kind":"capture","pos":[100.0,-20.0,8.0],"zone":[0.0,-100.0,-10.0,200.0,50.0,90.0]},{"cp":1,"name":"O''Brien''s cache","kind":"cache","pos":[50.0,50.0,0.0],"zone":null}],"spawn_zones":[{"cp":1,"team":"security","box":[0.0,0.0,0.0,10.0,10.0,10.0]}]}'::jsonb);
+WITH r AS (SELECT :key AS id) UPDATE map_runs SET objective_layout_id = (SELECT objective_layout_id FROM objective_layouts WHERE map_name = 'sinjar' ORDER BY objective_layout_id DESC LIMIT 1) WHERE map_run_id = (SELECT map_run_id FROM rounds WHERE round_id = (SELECT id FROM r)) AND objective_layout_id IS NULL;
 WITH r AS (SELECT :key AS id) UPDATE map_runs SET map_version_id = f.map_version_id FROM map_nav_files f WHERE map_runs.map_run_id = (SELECT map_run_id FROM rounds WHERE round_id = (SELECT id FROM r)) AND map_runs.map_version_id IS NULL AND f.map_name = 'sinjar' AND f.nav_size = 1 AND f.nav_bsp_size = 1 AND f.area_count = 1;
 WITH r AS (SELECT :key AS id) SELECT stats_refresh_round((SELECT id FROM r));
 COMMIT;
@@ -83,8 +84,8 @@ BEGIN
     ASSERT (SELECT count(*) FROM hits WHERE victim_yaw = 12.0) = 3, 'hits carry the victim''s facing';
     ASSERT (SELECT bool_and(x IS NOT NULL) FROM spawns) AND (SELECT bool_and(x = 1.0) FROM revives) AND (SELECT bool_and(patient_z = 6.0) FROM heals), 'event positions';
     ASSERT (SELECT count(*) FROM explosions WHERE round_id = r.round_id) = 2, 'explosions';
-    ASSERT (SELECT objective_layout_id IS NOT NULL FROM rounds WHERE round_id = r.round_id), 'round linked to its layout';
-    ASSERT (SELECT name FROM layout_objectives WHERE control_point = 1 AND objective_layout_id = (SELECT objective_layout_id FROM rounds WHERE round_id = r.round_id)) = 'O''Brien''s cache', 'quoted objective name';
+    ASSERT (SELECT objective_layout_id IS NOT NULL FROM map_runs WHERE map_run_id = r.map_run_id), 'map run linked to its layout';
+    ASSERT (SELECT name FROM layout_objectives WHERE control_point = 1 AND objective_layout_id = (SELECT objective_layout_id FROM map_runs WHERE map_run_id = r.map_run_id)) = 'O''Brien''s cache', 'quoted objective name';
     ASSERT (SELECT name FROM v_players WHERE steam_id = 76561198000000011) = 'Charlie O''Test', 'quoted name';
     SELECT * INTO c FROM v_player_round_stats WHERE steam_id = 76561198000000011 AND round_id = r.round_id;
     ASSERT c.kills = 1 AND c.team_kills = 1 AND c.caps = 1 AND c.revives = 1 AND c.heals = 1 AND c.wins = 0

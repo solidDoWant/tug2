@@ -11,6 +11,8 @@
 #
 #   tools/stats-schema-test/run.sh            # needs docker and psql
 #
+# Upgrades from an earlier release are tested by upgrade.sh.
+#
 # The database runs in a non-UTC zone on purpose: the old tables hold local wall-clock time.
 set -euo pipefail
 

@@ -925,10 +925,20 @@ func renderHeatmap(d *heatData, st heatState) ([]byte, error) {
 		}))
 	}
 	if st.Obj && len(d.Objectives) > 0 {
-		items = append(items, swatchItem("Objective, in order", func(c *canvas, x, y int) { c.badge(ft.zone, x, y, false, "A", 8) }))
+		objLabel, cacheLabel := "Objective, in order", "Cache"
+		if d.Candidates {
+			objLabel, cacheLabel = "Possible objective", "Possible cache"
+		}
+		hasCapture := false
+		for _, o := range d.Objectives {
+			hasCapture = hasCapture || !o.Cache
+		}
+		if hasCapture {
+			items = append(items, swatchItem(objLabel, func(c *canvas, x, y int) { c.badge(ft.zone, x, y, false, "A", 8) }))
+		}
 		for _, o := range d.Objectives {
 			if o.Cache {
-				items = append(items, swatchItem("Cache", func(c *canvas, x, y int) { c.badge(ft.zone, x, y, true, "C", 8) }))
+				items = append(items, swatchItem(cacheLabel, func(c *canvas, x, y int) { c.badge(ft.zone, x, y, true, "C", 8) }))
 				break
 			}
 		}
