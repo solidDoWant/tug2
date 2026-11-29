@@ -190,7 +190,7 @@ int  g_tokLen;
 
 // Map floor plan (see "Map floor plan" below)
 #define NAV_MAGIC           0xFEEDFACE
-#define NAV_AREAS_PER_TICK  1500        // areas read per timer tick while uploading a new nav
+#define NAV_AREAS_PER_TICK  800         // areas read per timer tick while uploading a new nav
 
 bool      g_haveMaps;           // stats_13_maps.sql is applied: map versions and layouts are recorded
 bool      g_navStarted;         // this map's nav was looked at (or given up on)
@@ -3247,7 +3247,12 @@ bool ReadNavArea(File f, char[] tuple, int maxlen)
     for (int dir = 0; dir < 4; dir++)                          // connections
         if (!f.ReadInt32(n) || n < 0 || n > 4096 || !f.Seek(4 * n, SEEK_CUR)) return false;
     if (!f.ReadUint8(n) || !f.Seek(n * (g_navSubversion >= 4 ? 19 : 17), SEEK_CUR)) return false;   // hiding spots
-    if (!f.ReadInt32(n) || n != 0) return false;               // encounter paths: always empty in v16
+    // Encounter paths (most navs have none): from area and direction, to area and direction, then the
+    // spots along the way, 5 bytes each.
+    int spots;
+    if (!f.ReadInt32(n) || n < 0 || n > 100000) return false;
+    for (int k = 0; k < n; k++)
+        if (!f.Seek(10, SEEK_CUR) || !f.ReadUint8(spots) || !f.Seek(5 * spots, SEEK_CUR)) return false;
     if (!f.Seek(2, SEEK_CUR)) return false;                    // place
     for (int dir = 0; dir < 2; dir++)                          // ladders
         if (!f.ReadInt32(n) || n < 0 || n > 4096 || !f.Seek(4 * n, SEEK_CUR)) return false;
