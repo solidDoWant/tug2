@@ -650,9 +650,14 @@ FROM sourcemod-plugins-base AS sourcemod-plugins-gg2-stats2
 # Build gg2_stats2, the stats v2 recorder (issue #44), and ship its schema files: stats_*.sql for the
 # stats database and player_connections.sql for punitive-persistence. They are only applied on servers
 # whose database-migrations.cfg lists them; the plugin records nothing until the stats tables exist.
+# This repo's own localisation goes in too (clients get it through fastdl): the server never shows it,
+# but gg2_stats2 reads resource/ui/*english*.txt to record items' English names (localised_names).
 COPY plugins/sourcemod/gamedata/ /insurgency/addons/sourcemod/gamedata/
 RUN --mount=type=bind,source=./plugins/sourcemod,target=/plugin-source \
+    --mount=type=bind,source=./fastdl/src/localization,target=/localization-source \
     /sourcemod/addons/sourcemod/scripting/spcomp --include=/plugin-source/scripting/include  /plugin-source/scripting/gg2_stats2.sp -o /insurgency/addons/sourcemod/plugins/gg2_stats2.smx && \
+    mkdir -p /insurgency/resource/ui && \
+    cp /localization-source/*.txt /insurgency/resource/ui/ && \
     mkdir -p /insurgency/addons/sourcemod/configs/sql-init-scripts/pgsql && \
     cp /plugin-source/configs/sql-init-scripts/pgsql/stats_*.sql /insurgency/addons/sourcemod/configs/sql-init-scripts/pgsql/ && \
     cp /plugin-source/configs/sql-init-scripts/pgsql/player_connections.sql /insurgency/addons/sourcemod/configs/sql-init-scripts/pgsql/ && \

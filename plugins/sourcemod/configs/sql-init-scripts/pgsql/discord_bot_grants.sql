@@ -66,7 +66,9 @@ DECLARE
         'theater_gear', 'theater_upgrade_weapons', 'theater_upgrade_exclusions', 'theater_gear_weapon_slots',
         'theater_classes', 'theater_class_weapons', 'theater_class_upgrades', 'theater_class_gear',
         'theater_squad_slots', 'theater_unresolved_references', 'weapon_abilities',
-        'theater_weapon_abilities', 'theater_upgrade_abilities'
+        'theater_weapon_abilities', 'theater_upgrade_abilities',
+        -- English text of theater print_name tokens (stats_12_names.sql).
+        'localised_names'
     ];
     have_v2 boolean := to_regproc('stats_round_id') IS NOT NULL;
     r record;

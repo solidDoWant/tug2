@@ -207,6 +207,10 @@ enum struct LoadoutItem
 // Named loadouts. The name is what the player types, so it is kept short enough to stay readable
 // in chat and to fit the VARCHAR(64) column with room to spare.
 #define MAX_LOADOUT_NAME    40
+// Loadout codes (!loadcode) - see the section above Command_LoadCode for the format. Far longer than
+// chat can carry (a say line is cut at 127 characters), so only the console could hit this; it
+// bounds the buffers, not what a real loadout needs.
+#define MAX_LOADOUT_CODE_LENGTH  512
 // The last load that did not fully apply, so a save cannot quietly overwrite the set it came from.
 // Losing items on load is recoverable - the stored set is still right - but saving afterwards writes
 // the truncated result back and the original is gone. That has already happened once: a load short
@@ -224,6 +228,10 @@ bool     g_OverwriteConfirmed[MAXPLAYERS + 1];
 // Empty name = this class's own loadout, resolved against whatever class the player spawns as.
 bool     g_PendingLoad[MAXPLAYERS + 1];
 char     g_PendingLoadName[MAXPLAYERS + 1][MAX_LOADOUT_NAME + 1];
+// Set instead of the name when the held load is a !loadcode. The code text is kept rather than the
+// items it decodes to: it is a few dozen bytes against several KB of LoadoutItem per player, and
+// decoding it again on spawn re-checks it against whatever theater is loaded by then.
+char     g_PendingLoadCode[MAXPLAYERS + 1][MAX_LOADOUT_CODE_LENGTH + 1];
 // Same settle delay as the class-pick auto-load, so the spawn has finished before anything is bought.
 #define PENDING_LOAD_DELAY  1.0
 
@@ -290,10 +298,21 @@ public void OnPluginStart()
     RegConsoleCmd("sm_savelo", Command_SaveLoadout, "Save your loadout for this class, or under a name: sm_savelo <name>");
     RegConsoleCmd("sm_clearlo", Command_ClearLoadout, "Clear this class's saved loadout (use 'all' for every class)");
     RegConsoleCmd("sm_loadlo", Command_LoadLoadout, "Load this class's saved loadout, or a named one: sm_loadlo <name>");
+    RegConsoleCmd("sm_loadcode", Command_LoadCode, "Buy a loadout from a code the Discord bot gave you: sm_loadcode <code>");
     RegConsoleCmd("inventory_reset", Command_InventoryReset, "Hook reset button to load saved loadout");
 
     // Localisation files are mounted by the engine and do not change between maps, so once is enough.
     WeaponNames_Load();
+
+    // The bot computes the same checksum, so a port slip here would refuse every code it makes.
+    // Checked against the algorithm's published check value rather than trusted.
+    {
+        char check[] = "123456789";
+        int  crc     = 0xFFFF;
+        for (int i = 0; check[i] != '\0'; i++) crc = Crc16CcittFalse(crc, check[i]);
+        if (crc != 0x29B1)
+            LogError("[LoadoutSaver] CRC-16/CCITT-FALSE self-test gave %04x, expected 29b1 - !loadcode will refuse every code", crc);
+    }
 
     // TEMPORARY DIAGNOSTIC - why does the Benelli M4 (weapon_m1014) spawn with no reserve shells
     // when its theater clip_default is 18? Reads the real numbers off every carried weapon so the
@@ -495,6 +514,7 @@ public void OnClientDisconnect(int client)
     g_OverwriteConfirmed[client]    = false;
     g_PendingLoad[client]           = false;
     g_PendingLoadName[client][0]    = '\0';
+    g_PendingLoadCode[client][0]    = '\0';
 }
 
 // =====================================================
@@ -615,23 +635,33 @@ public Action Timer_PendingLoad(Handle timer, int userid)
     if (!IsPlayerAlive(client)) return Plugin_Handled;
 
     char pending[MAX_LOADOUT_NAME + 1];
+    char pendingCode[MAX_LOADOUT_CODE_LENGTH + 1];
     strcopy(pending, sizeof(pending), g_PendingLoadName[client]);
+    strcopy(pendingCode, sizeof(pendingCode), g_PendingLoadCode[client]);
     g_PendingLoad[client]        = false;
     g_PendingLoadName[client][0] = '\0';
+    g_PendingLoadCode[client][0] = '\0';
 
     LearnPlayerClass(client);
-    LoadPlayerLoadout(client, true, pending);
+    if (pendingCode[0] != '\0')
+        LoadLoadoutCode(client, pendingCode);
+    else
+        LoadPlayerLoadout(client, true, pending);
     g_LastLoadTime[client] = GetGameTime();
     return Plugin_Handled;
 }
 
 // Called once a manual load has been fetched and checked but the player is not alive to receive it.
-void QueuePendingLoad(int client, const char[] name)
+// code is set for a !loadcode, and then name is ignored.
+void QueuePendingLoad(int client, const char[] name, const char[] code)
 {
     g_PendingLoad[client] = true;
     strcopy(g_PendingLoadName[client], sizeof(g_PendingLoadName[]), name);
+    strcopy(g_PendingLoadCode[client], sizeof(g_PendingLoadCode[]), code);
 
-    if (name[0] == '\0')
+    if (code[0] != '\0')
+        CPrintToChat(client, "{olivedrab}[Loadout]{default} You're dead - the loadout code will load when you respawn.");
+    else if (name[0] == '\0')
         CPrintToChat(client, "{olivedrab}[Loadout]{default} You're dead - your class loadout will load when you respawn.");
     else
         CPrintToChat(client, "{olivedrab}[Loadout]{default} You're dead - {green}%s{default} will load when you respawn.", name);
@@ -1077,6 +1107,243 @@ void OnLoadoutNameResolved(Database db, DBResultSet results, const char[] error,
         StrCat(list, sizeof(list), ", ...");
 
     CPrintToChat(client, "{red}[Loadout]{default} {green}%s{default} matches more than one loadout: {green}%s{default}. Type more of the name.", typed, list);
+}
+
+// =====================================================
+// Loadout codes (!loadcode)
+// =====================================================
+// The Discord bot suggests loadouts and attaches a short code; !loadcode <code> buys it for the
+// player's current class. The bot never applies anything - the player chooses to - and nothing is
+// saved. The decoded items go through ApplyLoadout exactly as a saved loadout does, so the same
+// inventory_buy_* commands, class restrictions, supply cost, dead-player hold and read-back apply.
+//
+// FORMAT, version 1 - the bot encodes to this, so it is fixed:
+//
+//   unpadded base64url (RFC 4648 section 5) of
+//     byte 0          version, 1
+//     2 bytes each    [tag][engine id]   tag 1 gear, 2 weapon, 3 upgrade on the latest weapon
+//     last 2 bytes    CRC-16/CCITT-FALSE, big-endian, of each record's theater name lower-cased
+//                     and joined with "\n"
+//
+// The ids are the loaded theater's own (what TheaterItem_Name takes), which is exactly the thing the
+// storage comment above warns shifts on every theater edit. That is acceptable here because a code
+// is short-lived and the checksum is over NAMES: after an edit an id either names nothing or names a
+// different item, and either way the recomputed checksum no longer matches, so a stale code is
+// refused outright rather than buying the wrong kit. See LoadoutSaverSlots.md for a worked example.
+#define LOADOUT_CODE_VERSION      1
+#define LOADOUT_CODE_TAG_GEAR     1
+#define LOADOUT_CODE_TAG_WEAPON   2
+#define LOADOUT_CODE_TAG_UPGRADE  3
+// Every 4 characters carry 3 bytes.
+#define MAX_LOADOUT_CODE_BYTES    (MAX_LOADOUT_CODE_LENGTH / 4 * 3)
+
+enum LoadoutCodeResult
+{
+    LoadoutCode_Ok = 0,
+    LoadoutCode_Malformed,       // not a version 1 code at all
+    LoadoutCode_WrongTheater     // well formed, but this theater does not name the same items
+};
+
+public Action Command_LoadCode(int client, int args)
+{
+    if (client < 1 || IsFakeClient(client)) return Plugin_Handled;
+
+    float cooldown = g_CvarLoadCooldown.FloatValue;
+    if (GetGameTime() - g_LastLoadTime[client] < cooldown) return Plugin_Handled;
+
+    // One spare character so a code too long for the buffer is seen as too long, not truncated.
+    char code[MAX_LOADOUT_CODE_LENGTH + 2];
+    GetCmdArgString(code, sizeof(code));
+    TrimString(code);
+    StripQuotes(code);
+    TrimString(code);
+
+    if (code[0] == '\0' || strlen(code) > MAX_LOADOUT_CODE_LENGTH)
+    {
+        CPrintToChat(client, "{red}[Loadout]{default} Usage: !loadcode <code> - the code comes from the Discord bot.");
+        return Plugin_Handled;
+    }
+
+    // No class check: unlike !loadlo there is no set to pick, and the game judges what the class
+    // may buy. No Steam id either - nothing here touches the database.
+    LoadLoadoutCode(client, code);
+    g_LastLoadTime[client] = GetGameTime();
+    return Plugin_Handled;
+}
+
+// Decodes a code and buys it, telling the player if it cannot be used. Also the spawn half of a code
+// typed while dead, which is why the theater check is here and not in the command.
+void LoadLoadoutCode(int client, const char[] code)
+{
+    // Without the theater every id is "unknown", which would come out as the wrong-theater message.
+    if (!TheaterItem_Ready())
+    {
+        CPrintToChat(client, "{red}[Loadout]{default} Loading is unavailable right now (theater not read).");
+        return;
+    }
+
+    LoadoutItem items[MAX_ITEMS];
+    int  count;
+    char reason[64];
+    switch (DecodeLoadoutCode(code, items, sizeof(items), count, reason, sizeof(reason)))
+    {
+        case LoadoutCode_Malformed:
+        {
+            CPrintToChat(client, "{red}[Loadout]{default} That isn't a valid loadout code (%s). Usage: !loadcode <code>", reason);
+            return;
+        }
+        case LoadoutCode_WrongTheater:
+        {
+            LogMessage("[LoadoutSaver] %L: loadout code %s does not match the loaded theater (%s)", client, code, reason);
+            CPrintToChat(client, "{red}[Loadout]{default} That code was made for a different theater version. Ask the bot for a fresh one.");
+            return;
+        }
+    }
+
+    ApplyLoadout(client, items, count, true, "", "", code);
+}
+
+// Fills items from a code, in record order so position is the ordinal ApplyLoadout expects. Nothing
+// is returned unless every record resolves and the checksum matches - a code is all or nothing,
+// because a partly resolved one is evidence the ids belong to some other theater.
+LoadoutCodeResult DecodeLoadoutCode(const char[] code, LoadoutItem[] items, int maxItems, int &count, char[] reason, int reasonLen)
+{
+    count     = 0;
+    reason[0] = '\0';
+
+    int bytes[MAX_LOADOUT_CODE_BYTES];
+    int length = DecodeBase64Url(code, bytes, sizeof(bytes));
+    if (length < 0)
+    {
+        strcopy(reason, reasonLen, "not base64url");
+        return LoadoutCode_Malformed;
+    }
+    if (length < 1 || bytes[0] != LOADOUT_CODE_VERSION)
+    {
+        strcopy(reason, reasonLen, "unknown version");
+        return LoadoutCode_Malformed;
+    }
+    // Version, at least one record, checksum - and whole records in between.
+    if (length < 5 || (length - 3) % 2 != 0)
+    {
+        strcopy(reason, reasonLen, "wrong length");
+        return LoadoutCode_Malformed;
+    }
+
+    int records = (length - 3) / 2;
+    if (records > maxItems)
+    {
+        strcopy(reason, reasonLen, "too many items");
+        return LoadoutCode_Malformed;
+    }
+
+    // Shape first, so a garbled code is reported as garbled rather than as a theater mismatch.
+    bool seenWeapon = false;
+    for (int r = 0; r < records; r++)
+    {
+        int tag = bytes[1 + r * 2];
+        int id  = bytes[2 + r * 2];
+
+        if (tag < LOADOUT_CODE_TAG_GEAR || tag > LOADOUT_CODE_TAG_UPGRADE || id == 0)
+        {
+            strcopy(reason, reasonLen, "bad item");
+            return LoadoutCode_Malformed;
+        }
+        if (tag == LOADOUT_CODE_TAG_WEAPON) seenWeapon = true;
+        if (tag == LOADOUT_CODE_TAG_UPGRADE && !seenWeapon)
+        {
+            strcopy(reason, reasonLen, "upgrade before any weapon");
+            return LoadoutCode_Malformed;
+        }
+    }
+
+    int crc        = 0xFFFF;
+    int lastWeapon = -1;
+    for (int r = 0; r < records; r++)
+    {
+        int tag = bytes[1 + r * 2];
+        int id  = bytes[2 + r * 2];
+
+        LoadoutItem item;
+        item.slot     = -1;    // only read by the debug log; the game picks the slot
+        item.parent   = -1;
+        item.quantity = 1;     // a stack is the same record repeated
+
+        switch (tag)
+        {
+            case LOADOUT_CODE_TAG_GEAR:   item.category = view_as<int>(TheaterCategory_Gear);
+            case LOADOUT_CODE_TAG_WEAPON: item.category = view_as<int>(TheaterCategory_Weapon);
+            default:
+            {
+                item.category = view_as<int>(TheaterCategory_Upgrade);
+                item.parent   = lastWeapon;
+            }
+        }
+
+        if (!TheaterItem_Name(view_as<TheaterCategory>(item.category), id, item.name, sizeof(item.name)))
+        {
+            Format(reason, reasonLen, "no item %d for tag %d", id, tag);
+            return LoadoutCode_WrongTheater;
+        }
+
+        if (r > 0) crc = Crc16CcittFalse(crc, '\n');
+        for (int c = 0; item.name[c] != '\0'; c++)
+            crc = Crc16CcittFalse(crc, CharToLower(item.name[c]));
+
+        if (tag == LOADOUT_CODE_TAG_WEAPON) lastWeapon = r;
+        items[r] = item;
+    }
+
+    int expected = (bytes[length - 2] << 8) | bytes[length - 1];
+    if (crc != expected)
+    {
+        Format(reason, reasonLen, "checksum %04x, code says %04x", crc, expected);
+        return LoadoutCode_WrongTheater;
+    }
+
+    count = records;
+    return LoadoutCode_Ok;
+}
+
+// Unpadded base64url into bytes. Returns the byte count, or -1 for any character outside the
+// alphabet (padding included) or a length no input could encode to.
+int DecodeBase64Url(const char[] text, int[] bytes, int maxBytes)
+{
+    int length = strlen(text);
+    if (length % 4 == 1) return -1;
+
+    int count = 0, bits = 0, acc = 0;
+    for (int i = 0; i < length; i++)
+    {
+        int c = text[i], value;
+        if (c >= 'A' && c <= 'Z')      value = c - 'A';
+        else if (c >= 'a' && c <= 'z') value = c - 'a' + 26;
+        else if (c >= '0' && c <= '9') value = c - '0' + 52;
+        else if (c == '-')             value = 62;
+        else if (c == '_')             value = 63;
+        else return -1;
+
+        acc   = (acc << 6) | value;
+        bits += 6;
+        if (bits >= 8)
+        {
+            bits -= 8;
+            if (count >= maxBytes) return -1;
+            bytes[count++] = (acc >> bits) & 0xFF;
+            acc &= (1 << bits) - 1;
+        }
+    }
+    return count;
+}
+
+// One byte of CRC-16/CCITT-FALSE: poly 0x1021, init 0xFFFF, no reflection, no final xor.
+// Check value: "123456789" -> 0x29B1, asserted in OnPluginStart.
+int Crc16CcittFalse(int crc, int value)
+{
+    crc ^= (value & 0xFF) << 8;
+    for (int bit = 0; bit < 8; bit++)
+        crc = (crc & 0x8000) ? (((crc << 1) ^ 0x1021) & 0xFFFF) : ((crc << 1) & 0xFFFF);
+    return crc;
 }
 
 public Action Command_ListLoadouts(int client, int args)
@@ -2054,7 +2321,11 @@ bool GearCounterpart(const char[] gear, char[] counterpart, int maxlen)
     return false;
 }
 
-void ApplyLoadout(int client, LoadoutItem[] items, int count, bool showMessages, const char[] name, const char[] savedClass)
+// code is the !loadcode text when the items came from one rather than from the database, and empty
+// otherwise. It changes only what is said and remembered afterwards, never what is bought: there is
+// no saved set behind a code, so nothing is "unchanged" and there is nothing for the save guard to
+// protect.
+void ApplyLoadout(int client, LoadoutItem[] items, int count, bool showMessages, const char[] name, const char[] savedClass, const char[] code = "")
 {
     if (!IsClientInGame(client)) return;
     if (!IsPlayerAlive(client))
@@ -2062,7 +2333,7 @@ void ApplyLoadout(int client, LoadoutItem[] items, int count, bool showMessages,
         // Only a load the player typed is held for the spawn (showMessages is set for exactly those).
         // The automatic class-pick and inventory_reset loads stay dropped, as before: the class-pick
         // one already fires for the class being spawned as.
-        if (showMessages) QueuePendingLoad(client, name);
+        if (showMessages) QueuePendingLoad(client, name, code);
         return;
     }
 
@@ -2287,6 +2558,7 @@ void ApplyLoadout(int client, LoadoutItem[] items, int count, bool showMessages,
     pack.WriteString(savedClass);
     pack.WriteString(wanted);
     pack.WriteString(gearMissing);
+    pack.WriteString(code);
 
     // Delayed on purpose, but not because the buys are queued - FakeClientCommand dispatches them
     // synchronously. What is deferred is the weapon ENTITIES: the purchase list updates
@@ -2307,10 +2579,12 @@ public Action Timer_VerifyLoadout(Handle timer, DataPack pack)
     char savedClass[128];
     char wantedBuffer[512];
     char gearMissing[256];
+    char code[MAX_LOADOUT_CODE_LENGTH + 1];
     pack.ReadString(name, sizeof(name));
     pack.ReadString(savedClass, sizeof(savedClass));
     pack.ReadString(wantedBuffer, sizeof(wantedBuffer));
     pack.ReadString(gearMissing, sizeof(gearMissing));
+    pack.ReadString(code, sizeof(code));
 
     int client = GetClientOfUserId(userid);
     if (client < 1 || !IsClientInGame(client) || !IsPlayerAlive(client)) return Plugin_Handled;
@@ -2376,9 +2650,23 @@ public Action Timer_VerifyLoadout(Handle timer, DataPack pack)
     dropped += gearDropped;
 
     // Remembered so a following save cannot overwrite the set this came from with the short version.
-    g_LastLoadDropped[client] = dropped;
+    // A code has no set behind it, and what the player held before it is gone, so it clears the
+    // guard instead - otherwise a short code load would block a later save of the class loadout.
+    g_LastLoadDropped[client] = code[0] != '\0' ? 0 : dropped;
     strcopy(g_LastLoadName[client], sizeof(g_LastLoadName[]), name);
     g_OverwriteConfirmed[client] = false;
+
+    if (code[0] != '\0')
+    {
+        if (dropped > 0)
+        {
+            LogMessage("[LoadoutSaver] %L loaded code %s while playing %s: wanted [%s], %d missing (gear not worn: [%s])",
+                       client, code, g_PlayerCurrentClass[client], wantedBuffer, dropped, gearMissing);
+            if (showMessages)
+                CPrintToChat(client, "{red}[Loadout]{default} %d item(s) from the code could not be equipped - not enough supply, or not allowed on this class.", dropped);
+        }
+        return Plugin_Handled;
+    }
 
     if (dropped > 0 || crossClass)
     {

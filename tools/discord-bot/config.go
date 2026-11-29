@@ -37,6 +37,10 @@ type GameServer struct {
 	// loadouts in the LOADOUT_DB_URL database, for get_saved_loadouts. Empty
 	// leaves the server out of it.
 	LoadoutDBSchema string `json:"loadout_db_schema"`
+	// LoadoutCodes adds a code to each loadout the bot suggests, which players
+	// type as !loadcode <code> in game to buy it. Set it once the server runs
+	// a LoadoutSaverSlots with sm_loadcode.
+	LoadoutCodes bool `json:"loadout_codes"`
 }
 
 // UserLimit overrides the default limits for one Discord user. A nil field

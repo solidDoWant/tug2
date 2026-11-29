@@ -115,6 +115,7 @@ func NewToolset(cfg *Config, stats *StatsClient, issues *IssueTracker, channels 
 	if dbServers := cfg.statsDBServers(); db != nil && len(dbServers) > 0 {
 		ts.addQueryStatsTool(cfg, dbServers, db)
 	}
+	ts.addLoadoutTool(cfg, db)
 
 	if queryServers := cfg.queryServers(); len(queryServers) > 0 {
 		ts.addServerStatusTool(cfg, append([]string{"all"}, queryServers...))
