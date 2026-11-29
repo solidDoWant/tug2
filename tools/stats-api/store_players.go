@@ -153,7 +153,7 @@ func (s *Store) GetPlayer(ctx context.Context, w *Window, steamID int64) (*Playe
 // v_player_weapon_lifetime and v_player_round_weapon_stats.
 var playerWeaponColumns = []string{
 	"kills", "shots", "shots_hit_enemy", "shots_hit_friendly", "hits_head", "hits_chest",
-	"hits_stomach", "hits_arms", "hits_legs", "damage_enemy", "damage_friendly", "reloads",
+	"hits_stomach", "hits_arms", "hits_legs", "hits_other", "damage_enemy", "damage_friendly", "reloads",
 	"deploys", "seconds_drawn",
 }
 

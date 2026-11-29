@@ -20,7 +20,20 @@ func TestPlayerNameMarkdown(t *testing.T) {
 		{"~~gone~~ ||spoiler||", "", `**\~\~gone\~\~ \|\|spoiler\|\|**`},
 		{"`code`", "", "**\\`code\\`**"},
 		{"> quote", "", `**\> quote**`},
-		{"[TAG]Beta(1)", id, `[**\[TAG\]Beta\(1\)**](<https://steamcommunity.com/profiles/76561198000000001>)`},
+		// Discord shows escapes inside a masked link's text, so linked names are written as they are;
+		// a name that can't be (markdown, unpaired brackets) is bold and escaped, without a link.
+		{"[TAG]Beta(1)", id, `[**[TAG]Beta(1)**](<https://steamcommunity.com/profiles/76561198000000001>)`},
+		{"[TAG] jane_doe #1: -x- @home ~a|b", id, "[**[TAG] jane_doe #1: -x- @home ~a|b**](<https://steamcommunity.com/profiles/76561198000000001>)"},
+		{"[TAG]] x", id, `**\[TAG\]\] x**`},
+		{"]x[", id, `**\]x\[**`},
+		{"*x*", id, `**\*x\***`},
+		{"_Beta_", id, `**\_Beta\_**`},
+		{"a__b", id, `**a\_\_b**`},
+		{"~~x~~", id, `**\~\~x\~\~**`},
+		{"a||b", id, `**a\|\|b**`},
+		{"`a`", id, "**\\`a\\`**"},
+		{"<t:1>", id, `**\<t\:1\>**`},
+		{`a\b`, id, `**a\\b**`},
 		{`back\slash`, "", `**back\\slash**`},
 		{"<@123> :smile:", "", `**\<\@123\> \:smile\:**`},
 		{"two\nlines", "", "**two lines**"},
@@ -49,7 +62,7 @@ func TestAddNameMarkdown(t *testing.T) {
 	addNameMarkdown(v)
 	obj := v.(map[string]any)
 	items := obj["items"].([]any)
-	if got := items[0].(map[string]any)["name_md"]; got != `[**Test\*Alpha**](<https://steamcommunity.com/profiles/76561198000000001>)` {
+	if got := items[0].(map[string]any)["name_md"]; got != `**Test\*Alpha**` {
 		t.Errorf("first item name_md = %v", got)
 	}
 	for i := 1; i < 3; i++ {
@@ -76,7 +89,7 @@ func TestAddNameMarkdownColumn(t *testing.T) {
 		Columns: []string{"steam_id", "name", "kills", "name_md"},
 		Rows: [][]any{
 			{"76561198000000001", "TestPlayerAlpha", int64(5), "[**TestPlayerAlpha**](<https://steamcommunity.com/profiles/76561198000000001>)"},
-			{int64(76561198000000002), "_Beta_", int64(4), `[**\_Beta\_**](<https://steamcommunity.com/profiles/76561198000000002>)`},
+			{int64(76561198000000002), "_Beta_", int64(4), `**\_Beta\_**`},
 			{"76561198000000003", nil, int64(1), nil},
 		},
 	}

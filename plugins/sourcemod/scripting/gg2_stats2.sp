@@ -241,6 +241,8 @@ float g_holdStart[MAXPLAYERS + 1] = { -1.0, ... };    // per medic
 // Sessions survive map changes (SourceMod re-runs client callbacks at every map), so they are keyed by
 // SteamID: steam id -> engine time connected.
 StringMap g_sessionStart;
+// steam id -> the name last recorded in this session, without class tags (see StripClassTags).
+StringMap g_sessionName;
 
 // ===================================================================================================
 // Setup
@@ -259,6 +261,7 @@ public void OnPluginStart()
     g_flushBotClasses = new StringMap();
     g_flushItems    = new StringMap();
     g_sessionStart  = new StringMap();
+    g_sessionName   = new StringMap();
     ResetTheaterCapture(true);
 
     // Whole seconds of wall time minus engine uptime; a reload can land a second off, which
@@ -529,10 +532,11 @@ public void OnResumeMapRun(Database db, DBResultSet results, const char[] error,
     }
 
     // Oldest first, so a player with more than one open session resumes the latest.
-    char q[300];
+    char q[512];
     Format(q, sizeof(q),
-           "SELECT steam_id::text, extract(epoch FROM connected_at - to_timestamp(%d))::float8 FROM sessions "
-         ... "WHERE disconnected_at IS NULL AND connected_at >= to_timestamp(%d) - interval '5 seconds' ORDER BY connected_at",
+           "SELECT steam_id::text, extract(epoch FROM connected_at - to_timestamp(%d))::float8, "
+         ... "(SELECT n.name FROM name_changes n WHERE n.steam_id = s.steam_id AND n.connected_at = s.connected_at ORDER BY n.changed_at DESC LIMIT 1) "
+         ... "FROM sessions s WHERE disconnected_at IS NULL AND connected_at >= to_timestamp(%d) - interval '5 seconds' ORDER BY connected_at",
            g_bootUnix, g_bootUnix);
     g_db.Query(OnResumeSessions, q);
 }
@@ -543,11 +547,17 @@ public void OnResumeSessions(Database db, DBResultSet results, const char[] erro
         LogError("[STATS2] Late load: could not read open sessions (%s); starting new ones", error);
     else
     {
-        char sid[24];
+        char sid[24], name[MAX_NAME_LENGTH];
         while (results.FetchRow())
         {
             results.FetchString(0, sid, sizeof(sid));
             g_sessionStart.SetValue(sid, results.FetchFloat(1));
+            if (!results.IsFieldNull(2))
+            {
+                results.FetchString(2, name, sizeof(name));
+                StripClassTags(name, sizeof(name));
+                g_sessionName.SetString(sid, name);
+            }
         }
     }
     FinishResume();
@@ -1264,6 +1274,8 @@ bool StartSessionIfNew(int client)
            g_sid[client], ts);
     AddPlain(stmt);
     GetClientName(client, name, sizeof(name));
+    StripClassTags(name, sizeof(name));
+    g_sessionName.SetString(g_sid[client], name);
     Quote(name, qname, sizeof(qname));
     Format(stmt, sizeof(stmt), "INSERT INTO name_changes (steam_id, connected_at, changed_at, name) VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
            g_sid[client], ts, ts, qname);
@@ -1287,6 +1299,29 @@ public void OnAdminQuery(Database db, DBResultSet results, const char[] error, a
     if (results == null) LogError("[STATS2] player_connections insert failed: %s", error);
 }
 
+// The engine keeps a player name to 31 bytes.
+#define ENGINE_NAME_BYTES 31
+
+// Removes the class tags bm2_respawn puts in front of a player's name ([ADMIN], [MEDIC], [SGT], [MG],
+// in any combination; see its ApplyNicknameTags), so the stats keep the player's own name.
+void StripClassTags(char[] name, int maxlen)
+{
+    static const char tags[][] = { "[ADMIN]", "[MEDIC]", "[SGT]", "[MG]" };
+    bool stripped = true;
+    while (stripped)
+    {
+        stripped = false;
+        for (int i = 0; i < sizeof(tags); i++)
+        {
+            int len = strlen(tags[i]);
+            if (strncmp(name, tags[i], len) != 0) continue;
+            if (name[len] == ' ') len++;
+            strcopy(name, maxlen, name[len]);
+            stripped = true;
+        }
+    }
+}
+
 bool IsAllDigits(const char[] s)
 {
     if (s[0] == '\0') return false;
@@ -1301,8 +1336,18 @@ public void Event_PlayerChangeName(Event event, const char[] name, bool dontBroa
     if (!IsHuman(client)) return;
     float start;
     if (!g_sessionStart.GetValue(g_sid[client], start)) return;
-    char newname[MAX_NAME_LENGTH], qname[2 * MAX_NAME_LENGTH + 3], connected[64], now[64], stmt[512];
+    char newname[MAX_NAME_LENGTH], last[MAX_NAME_LENGTH], qname[2 * MAX_NAME_LENGTH + 3], connected[64], now[64], stmt[512];
     event.GetString("newname", newname, sizeof(newname));
+    bool nearCap = strlen(newname) >= ENGINE_NAME_BYTES - 3;
+    StripClassTags(newname, sizeof(newname));
+    if (g_sessionName.GetString(g_sid[client], last, sizeof(last)))
+    {
+        // bm2_respawn tagging or untagging the name: the player's own name didn't change. A tag can
+        // also push the end of a long name past the engine's limit, leaving a cut-off copy of it.
+        if (StrEqual(newname, last)) return;
+        if (nearCap && newname[0] != '\0' && strncmp(last, newname, strlen(newname)) == 0) return;
+    }
+    g_sessionName.SetString(g_sid[client], newname);
     Quote(newname, qname, sizeof(qname));
     Ts(start, connected, sizeof(connected));
     Ts(GetEngineTime(), now, sizeof(now));
@@ -1337,6 +1382,7 @@ public Action Event_PlayerDisconnect(Event event, const char[] name, bool dontBr
                ended, qreason, g_sid[client], connected);
         AddPlain(stmt);
         g_sessionStart.Remove(g_sid[client]);
+        g_sessionName.Remove(g_sid[client]);
     }
     return Plugin_Continue;
 }

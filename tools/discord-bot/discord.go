@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/bwmarrin/discordgo"
 )
@@ -32,6 +34,8 @@ type Bot struct {
 
 	// nicks caches server nicknames by user ID; see authorName.
 	nicks *nickCache
+	// notes remembers the tools behind each reply; see replyNotes.
+	notes *replyNotes
 }
 
 // NewSession creates the Discord session shared by the bot and the
@@ -60,6 +64,7 @@ func NewBot(ctx context.Context, cfg *Config, session *discordgo.Session, agent 
 		ctx:      ctx,
 		inFlight: map[string]bool{},
 		nicks:    newNickCache(),
+		notes:    newReplyNotes(),
 
 		commandsRegistered: map[string]bool{},
 	}
@@ -124,7 +129,72 @@ func (b *Bot) channelName(id string) string {
 }
 
 func (b *Bot) mentionsMe(m *discordgo.Message) bool {
-	return addressesBot(m, b.session.State.User.ID)
+	return b.addressedToMe(m.GuildID, m)
+}
+
+// addressedToMe reports whether m is meant for the bot, in any of the ways
+// people address it: an @mention or reply (addressesBot), a mention of its
+// role, or "@<bot name>" pasted as text. guildID is given separately because
+// messages read over REST don't carry it.
+func (b *Bot) addressedToMe(guildID string, m *discordgo.Message) bool {
+	return addressesBot(m, b.session.State.User.ID) || b.mentionsOwnRole(guildID, m) ||
+		startsWithName(m.Content, b.session.State.User.Username)
+}
+
+// startsWithName reports whether a message starts with "@name" typed or
+// pasted as text: a pasted "@tug-bot" isn't turned into a mention of the bot.
+func startsWithName(content, name string) bool {
+	content = strings.TrimSpace(content)
+	prefix := "@" + name
+	if name == "" || len(content) < len(prefix) || !strings.EqualFold(content[:len(prefix)], prefix) {
+		return false
+	}
+	rest := content[len(prefix):]
+	r, _ := utf8.DecodeRuneInString(rest)
+	return rest == "" || !(unicode.IsLetter(r) || unicode.IsDigit(r) || r == '-' || r == '_')
+}
+
+// mentionsOwnRole reports whether m mentions the bot's own role: the managed
+// role Discord gives every bot, named like it. Discord's @ popup offers both,
+// and picking the role looks the same (a blue @tug-bot) but doesn't mention
+// the bot itself.
+func (b *Bot) mentionsOwnRole(guildID string, m *discordgo.Message) bool {
+	if len(m.MentionRoles) == 0 || guildID == "" {
+		return false
+	}
+	me, err := b.lookupMember(guildID, b.session.State.User.ID)
+	if err != nil {
+		slog.Warn("reading the bot's roles", "guild", guildID, "err", err)
+		return false
+	}
+	return ownRoleMentioned(m.MentionRoles, me.Roles, func(roleID string) bool {
+		if role, err := b.session.State.Role(guildID, roleID); err == nil {
+			return role.Managed
+		}
+		roles, err := b.session.GuildRoles(guildID)
+		if err != nil {
+			slog.Warn("reading the server's roles", "guild", guildID, "err", err)
+			return false
+		}
+		for _, r := range roles {
+			if r.ID == roleID {
+				return r.Managed
+			}
+		}
+		return false
+	})
+}
+
+// ownRoleMentioned reports whether one of the mentioned roles is a managed
+// role (one an integration owns, not one people can be given) held by the
+// bot, i.e. its own role.
+func ownRoleMentioned(mentioned, botRoles []string, managed func(roleID string) bool) bool {
+	for _, r := range mentioned {
+		if slices.Contains(botRoles, r) && managed(r) {
+			return true
+		}
+	}
+	return false
 }
 
 // addressesBot reports whether a message is meant for the bot: it @mentions
@@ -384,6 +454,10 @@ func (b *Bot) cleanContent(m *discordgo.Message) string {
 	for _, mention := range []string{"@" + me.Username, "<@" + me.ID + ">", "<@!" + me.ID + ">"} {
 		content = strings.ReplaceAll(content, mention, "")
 	}
+	// A typed "@tug-bot" in another case, which ReplaceAll above misses.
+	if startsWithName(content, me.Username) {
+		content = strings.TrimSpace(content)[len("@"+me.Username):]
+	}
 	return strings.TrimSpace(content)
 }
 
@@ -441,7 +515,9 @@ func (b *Bot) history(threadID string) ([]Turn, error) {
 		} else {
 			slog.Warn("reading messages before thread start", "thread", threadID, "err", err)
 		}
-		msgs = append(msgs, leadIn(starter, before, me)...)
+		msgs = append(msgs, leadIn(starter, before, func(m *discordgo.Message) bool {
+			return b.addressedToMe(thread.GuildID, m)
+		})...)
 		msgs = append(msgs, starter)
 	}
 
@@ -460,14 +536,18 @@ func (b *Bot) history(threadID string) ([]Turn, error) {
 			continue
 		}
 		if m.Author.ID == me {
-			turns = append(turns, Turn{FromBot: true, Text: botMessageText(m)})
+			text := botMessageText(m)
+			if note := b.notes.get(m.ID); note != "" {
+				text += "\n" + note
+			}
+			turns = append(turns, Turn{FromBot: true, Text: text})
 			continue
 		}
 		if m.Author.Bot {
 			continue
 		}
 		turns = append(turns, Turn{Author: b.authorName(thread.GuildID, m), Text: withForwarded(b.cleanContent(m), m, b.channelName), Posted: m.Timestamp,
-			ToBot: addressesBot(m, me) || isAsk(m)})
+			ToBot: b.addressedToMe(thread.GuildID, m) || isAsk(m)})
 	}
 	return turns, nil
 }
@@ -485,15 +565,17 @@ const (
 // "@bot what's wrong with this?". before is the parent channel's messages
 // preceding the starter, newest first (with /ask responses already turned
 // into their askers' questions). The run stops at anyone else's message and
-// at a message addressed to the bot (an @mention, a reply to it or an /ask),
-// which is a question of its own.
-func leadIn(starter *discordgo.Message, before []*discordgo.Message, botID string) []*discordgo.Message {
+// at a message that is a question of its own: one addressed to the bot
+// (addressed: an @mention, a reply to it, its role, "@<bot name>"), an /ask,
+// or one that has its own thread (every question the bot answers there starts
+// one, so a question it failed to recognise still can't leak into the next).
+func leadIn(starter *discordgo.Message, before []*discordgo.Message, addressed func(*discordgo.Message) bool) []*discordgo.Message {
 	var run []*discordgo.Message
 	next := starter.Timestamp
 	for _, m := range before {
 		if m.Author == nil || starter.Author == nil || m.Author.ID != starter.Author.ID ||
 			next.Sub(m.Timestamp) > leadInGap ||
-			addressesBot(m, botID) || isAsk(m) {
+			addressed(m) || isAsk(m) || hasThread(m) {
 			break
 		}
 		run = append(run, m)
@@ -506,6 +588,11 @@ func leadIn(starter *discordgo.Message, before []*discordgo.Message, botID strin
 		run = append([]*discordgo.Message{ref}, run...)
 	}
 	return run
+}
+
+// hasThread reports whether a message started a thread.
+func hasThread(m *discordgo.Message) bool {
+	return m.Thread != nil || m.Flags&discordgo.MessageFlagsHasThread != 0
 }
 
 // botMessageText is what the model sees of one of the bot's own messages,
@@ -547,6 +634,9 @@ func (b *Bot) sendAnswer(log *slog.Logger, threadID, userID string, ans Answer) 
 		if err != nil {
 			log.Error("sending answer", "err", err)
 			return
+		}
+		if i == 0 {
+			b.notes.put(sent.ID, toolNote(ans.ToolsUsed))
 		}
 		if len(send.Embeds) > 0 {
 			// The new draft replaces any earlier one still pending here.

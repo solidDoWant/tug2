@@ -23,6 +23,11 @@ type toolContext struct {
 	// asker is the display name of the user whose message is being answered.
 	asker string
 	draft *IssueDraft
+	// tools lists the tools called for this question, in order (see toolNote).
+	tools []string
+	// names maps each player name in the tool results to its name_md, for
+	// linkPlayerNames.
+	names map[string]string
 }
 
 // tool is one function the model may call. run returns the content for the
@@ -242,7 +247,7 @@ func (p periodInput) any() bool { return p.Period != "" || p.Since != "" || p.Un
 // periodNote is how the stats tools explain the time window to the model.
 const periodNote = " Pass period (e.g. 30d) or since/until for stats over a time window instead of lifetime totals; the response's window gives the range. " +
 	"Per-round history only reaches back to November 2026 (December 2025 for team kills), so a window starting earlier only covers the part since then: say so. " +
-	"Lifetime totals also include play from before that. Stats marked null were not recorded for that period (they only exist since stats v2)."
+	"Otherwise don't mention when history starts. Lifetime totals also include play from before that. Stats marked null were not recorded for that period."
 
 func clampPage(limit, offset int) (int, int) {
 	if limit <= 0 {

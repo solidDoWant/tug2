@@ -21,7 +21,7 @@ change. Any row can be rebuilt from the raw tables, and the schema test checks i
 | `server_builds`, `server_boots` | `configs/gg2_build.cfg` (written into the image from the Makefile's `GIT_COMMIT` / `IMAGE_VERSION`), engine uptime |
 | `map_runs`, `rounds` | map start/end, `round_start`, `round_freeze_end`, `round_end` (winner, reason), `game_end`, the game's round MVP (`CINSServerGameStats::FindTopPlayers`) |
 | `survival_levels`, `counterattacks` | `round_level_advanced`; `m_bCounterAttack` polled every second |
-| `sessions`, `name_changes` | first admin check per SteamID, `player_disconnect`, `player_changename` |
+| `sessions`, `name_changes` | first admin check per SteamID, `player_disconnect`, `player_changename`. Names are kept without bm2_respawn's class tags (`[ADMIN]`, `[MEDIC]`, `[SGT]`, `[MG]`), so a tag change isn't a name change |
 | `player_spans` | `player_team`, `player_pick_squad`, round start/end, disconnects |
 | `spawns`, `spawn_items` | `player_spawn` + 0.5 s: gear by theater name, weapons by classname |
 | `kills`, `team_kill_forgives` | `player_death` (each side's team, positions, assister, deathflags, last hitgroup, killer's stance and aim), and the killing blow's damage from its `player_hurt`; `TeamKill_OnForgiven` |

@@ -60,7 +60,7 @@ func TestLeadInStopsAtAsk(t *testing.T) {
 		asAsker(askResponse("8", bot, "u1", t0.Add(-2*time.Minute)), bot), // an earlier /ask
 		{ID: "7", Author: user, Timestamp: t0.Add(-3 * time.Minute)},
 	}
-	got := leadIn(starter, before, bot)
+	got := leadIn(starter, before, func(m *discordgo.Message) bool { return addressesBot(m, bot) })
 	if len(got) != 1 || got[0].ID != "9" {
 		t.Errorf("leadIn = %v, want just 9", got)
 	}

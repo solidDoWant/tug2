@@ -21,14 +21,15 @@ SELECT COALESCE(w.round_id, wk.round_id) AS round_id, COALESCE(w.steam_id, wk.st
        COALESCE(wk.hits_legs, 0) AS hits_legs,
        COALESCE(wk.damage_enemy, 0) AS damage_enemy, COALESCE(wk.damage_friendly, 0) AS damage_friendly,
        COALESCE(w.reloads, 0) AS reloads, COALESCE(w.deploys, 0) AS deploys,
-       COALESCE(w.seconds_drawn, 0) AS seconds_drawn
+       COALESCE(w.seconds_drawn, 0) AS seconds_drawn,
+       COALESCE(wk.hits_other, 0) AS hits_other
 FROM player_round_weapons w
 FULL JOIN wk ON wk.round_id = w.round_id AND wk.steam_id = w.steam_id AND wk.weapon_name = w.weapon_name
 JOIN rounds r ON r.round_id = COALESCE(w.round_id, wk.round_id)
 UNION ALL
 SELECT NULL, o.steam_id::bigint, ws.weapon_name, o.recorded_at, 'old',
        w.kills, w.shots, w.enemy_hits, w.friendly_hits,
-       NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+       NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
 FROM old_player_round_weapons w
 JOIN old_player_rounds o ON o.id = w.round_id
 JOIN old_weapon_stats ws ON ws.weapon_id = w.weapon_id

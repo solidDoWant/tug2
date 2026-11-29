@@ -74,6 +74,7 @@ CREATE TABLE IF NOT EXISTS player_round_weapon_results (
     hits_legs       INTEGER NOT NULL DEFAULT 0,
     damage_enemy    INTEGER NOT NULL DEFAULT 0,
     damage_friendly INTEGER NOT NULL DEFAULT 0,
+    hits_other      INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (round_id, steam_id, weapon_name)
 );
 CREATE INDEX IF NOT EXISTS idx_player_round_weapon_results_steam_id ON player_round_weapon_results (steam_id);
@@ -83,6 +84,9 @@ ALTER TABLE player_round_weapon_results ADD COLUMN IF NOT EXISTS hits_head INTEG
     ADD COLUMN IF NOT EXISTS hits_chest INTEGER NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS hits_stomach INTEGER NOT NULL DEFAULT 0,
     ADD COLUMN IF NOT EXISTS hits_arms INTEGER NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS hits_legs INTEGER NOT NULL DEFAULT 0,
     ADD COLUMN IF NOT EXISTS damage_enemy INTEGER NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS damage_friendly INTEGER NOT NULL DEFAULT 0;
+-- Enemy hits on no body part (blasts, fire, ...), last so every view over the cache can add it at its
+-- end without being dropped.
+ALTER TABLE player_round_weapon_results ADD COLUMN IF NOT EXISTS hits_other INTEGER NOT NULL DEFAULT 0;
 
 -- The kind of a death: the one definition, used by v_kills and the cache. It reads no tables, so it
 -- is left without a pinned search_path: a SET clause would stop it being inlined, and it would then
@@ -109,7 +113,9 @@ FROM kills k WHERE k.round_id = ANY (p_rounds)
 $f$;
 
 -- Every hit of the given rounds, once: the hits table, and each kill's killing blow. kind is a kill's
--- kind (stats_kill_kind) applied to the hit: 'team_kill' is a hit on a teammate.
+-- kind (stats_kill_kind) applied to the hit: 'team_kill' is a hit on a teammate. A kill recorded before
+-- killing blows had a damage (early test rounds) still counts as a hit where it went, with no damage;
+-- one with neither (a suicide with no damage event) isn't a hit.
 CREATE OR REPLACE FUNCTION stats_round_hits(p_rounds BIGINT[])
 RETURNS TABLE (round_id BIGINT, hit_at TIMESTAMPTZ, attacker_steam_id BIGINT, victim_steam_id BIGINT,
                weapon_name TEXT, hitgroup hitgroup, damage INTEGER, damagebits INTEGER, fatal BOOLEAN, kind TEXT)
@@ -120,7 +126,7 @@ FROM hits h WHERE h.round_id = ANY (p_rounds)
 UNION ALL
 SELECT k.round_id, k.killed_at, k.attacker_steam_id, k.victim_steam_id, k.weapon_name, k.hitgroup, k.damage, k.damagebits, true,
        stats_kill_kind(k.attacker_steam_id, k.attacker_bot_name, k.victim_steam_id, k.attacker_team, k.victim_team)
-FROM kills k WHERE k.round_id = ANY (p_rounds) AND k.damage IS NOT NULL
+FROM kills k WHERE k.round_id = ANY (p_rounds) AND (k.damage IS NOT NULL OR k.hitgroup IS NOT NULL)
 $f$;
 
 -- One row per player per round for the given rounds: the definition of every per-round stat.
@@ -255,7 +261,9 @@ WITH k AS (
            count(*) FILTER (WHERE kind = 'enemy' AND hitgroup IN ('left_arm', 'right_arm')) AS hits_arms,
            count(*) FILTER (WHERE kind = 'enemy' AND hitgroup IN ('left_leg', 'right_leg')) AS hits_legs,
            COALESCE(sum(damage) FILTER (WHERE kind = 'enemy'), 0) AS damage_enemy,
-           COALESCE(sum(damage) FILTER (WHERE kind = 'team_kill'), 0) AS damage_friendly
+           COALESCE(sum(damage) FILTER (WHERE kind = 'team_kill'), 0) AS damage_friendly,
+           count(*) FILTER (WHERE kind = 'enemy' AND (hitgroup IS NULL OR hitgroup NOT IN
+               ('head', 'chest', 'stomach', 'left_arm', 'right_arm', 'left_leg', 'right_leg'))) AS hits_other
     FROM stats_round_hits(p_rounds)
     WHERE attacker_steam_id IS NOT NULL AND weapon_name IS NOT NULL AND kind IN ('enemy', 'team_kill')
     GROUP BY 1, 2, 3
@@ -263,7 +271,7 @@ WITH k AS (
 SELECT round_id, steam_id, weapon_name, COALESCE(k.kills, 0)::int,
        COALESCE(h.hits_head, 0)::int, COALESCE(h.hits_chest, 0)::int, COALESCE(h.hits_stomach, 0)::int,
        COALESCE(h.hits_arms, 0)::int, COALESCE(h.hits_legs, 0)::int,
-       COALESCE(h.damage_enemy, 0)::int, COALESCE(h.damage_friendly, 0)::int
+       COALESCE(h.damage_enemy, 0)::int, COALESCE(h.damage_friendly, 0)::int, COALESCE(h.hits_other, 0)::int
 FROM k FULL JOIN h USING (round_id, steam_id, weapon_name)
 $f$;
 

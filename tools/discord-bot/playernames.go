@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // Player names in replies are written one way everywhere, so readers can pick
@@ -13,9 +14,11 @@ import (
 
 // markdownSpecials are the characters Discord markdown may treat as syntax in
 // or around a name: emphasis, code, spoilers, quotes, headings, lists, masked
-// links, mentions and timestamps (<...>), and :emoji:. Discord shows a
-// backslash-escaped punctuation character literally, so escaping one that
-// would have been plain text anyway is harmless.
+// links, mentions and timestamps (<...>), and :emoji:. In plain text Discord
+// shows a backslash-escaped punctuation character literally, so escaping one
+// that would have been plain text anyway is harmless; inside a masked link's
+// text it shows the backslash, so linked names aren't escaped (see
+// playerNameMarkdown).
 const markdownSpecials = "\\*_~`|<>[]()#-:@"
 
 // escapeMarkdown makes s display literally in Discord markdown. Line breaks
@@ -41,21 +44,60 @@ func steamProfileURL(steamID string) string {
 	return "https://steamcommunity.com/profiles/" + steamID
 }
 
-// playerNameMarkdown formats a player name for a reply: bold and escaped,
-// and with a SteamID a masked link to the profile. The <url> form stops
-// Discord from adding a preview embed for every linked name. It returns ""
-// for a blank name.
+// playerNameMarkdown formats a player name for a reply: bold, and with a
+// SteamID a masked link to the profile. The <url> form stops Discord from
+// adding a preview embed for every linked name. It returns "" for a blank name.
+//
+// Discord doesn't process backslash escapes inside a masked link's text (it
+// shows "\[TAG\]" there), so a linked name is written as it is. Only a name
+// that is safe there (see linkSafeName) is linked; any other is bold and
+// escaped, which Discord does honour in plain text, without a link.
 func playerNameMarkdown(name, steamID string) string {
-	name = strings.TrimSpace(name)
+	name = strings.TrimSpace(strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\r' || r == '\t' {
+			return ' ' // a name never spans lines
+		}
+		return r
+	}, name))
 	if name == "" {
 		return ""
 	}
-	bold := "**" + strings.TrimSpace(escapeMarkdown(name)) + "**"
-	if !isSteamID64(steamID) {
-		return bold
+	if isSteamID64(steamID) && linkSafeName(name) {
+		return "[**" + name + "**](<" + steamProfileURL(steamID) + ">)"
 	}
-	return "[" + bold + "](<" + steamProfileURL(steamID) + ">)"
+	return "**" + escapeMarkdown(name) + "**"
 }
+
+// linkSafeName reports whether name, unescaped inside "[**...**](...)", is
+// shown as it is: no bold or italic markers (*, or _ other than between two
+// letters or digits), no strikethrough, spoiler or code pairs (~~, ||, two
+// backticks), no <...> mentions or timestamps, no backslash, and square
+// brackets that pair up (an unpaired one ends or breaks the link text).
+func linkSafeName(name string) bool {
+	if strings.ContainsAny(name, "*<\\") || strings.Contains(name, "~~") || strings.Contains(name, "||") ||
+		strings.Count(name, "`") > 1 {
+		return false
+	}
+	runes := []rune(name)
+	depth := 0
+	for i, r := range runes {
+		switch r {
+		case '[':
+			depth++
+		case ']':
+			if depth--; depth < 0 {
+				return false
+			}
+		case '_':
+			if i == 0 || i == len(runes)-1 || !isWordRune(runes[i-1]) || !isWordRune(runes[i+1]) {
+				return false
+			}
+		}
+	}
+	return depth == 0
+}
+
+func isWordRune(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }
 
 func isSteamID64(s string) bool {
 	if len(s) != 17 {

@@ -612,7 +612,7 @@ with each step. These limits bound one question:
 
 | Limit                               | Default | Setting                        |
 | ----------------------------------- | ------- | ------------------------------ |
-| Tokens across all its model calls   | 150,000 | `LLM_TOKENS_PER_QUESTION`      |
+| Tokens across all its model calls, cache reads at a tenth | 150,000 | `LLM_TOKENS_PER_QUESTION` |
 | Input tokens for any single call    | 80,000  | `LLM_MAX_CONTEXT_TOKENS`       |
 | Output tokens per call (incl. thinking) | 8,000 | `LLM_MAX_TOKENS`             |
 | Model↔tool rounds                   | 8       | `LLM_MAX_TOOL_ROUNDS`          |
@@ -624,6 +624,11 @@ and `search_channels` 25, each at most about 40,000 characters, `read_issue`
 returns about 28,000 characters at most (an 8,000-character body and 10
 comments of up to 2,000), leaderboard pages are at most 25 rows, and any
 stats response is cut at 64 KB.
+
+The token budget counts cache reads at a tenth, their price. Every call
+rereads the tools, system prompt and table descriptions (about 36,000 tokens)
+from the cache, so counting them in full used up the budget after three or
+four lookups however little each one returned.
 
 After running a round's tools, the bot estimates the next call's size
 (everything so far plus the new results). If that call would push the
@@ -638,9 +643,11 @@ not a silent cut-off or a runaway bill.
 
 ### Worst-case cost
 
-With the defaults, one question processes at most about 254,000 tokens:
-the 150,000 budget, plus one call's output of overshoot, plus the final call
-(at most 80,000 + 8,000 input and 8,000 output). The 80,000 per-call cap keeps
+With the defaults and no cache hits, one question processes at most about
+254,000 tokens: the 150,000 budget, plus one call's output of overshoot, plus
+the final call (at most 80,000 + 8,000 input and 8,000 output). Cache hits let
+it process more, but each one costs a tenth, so the cost below is still the
+ceiling. The 80,000 per-call cap keeps
 every call under the 100,000-token prompt size above which Claude Haiku 5.5
 charges five times as much. At Haiku 5.5's rates ($0.10 in /
 $0.50 out per million tokens, and $0.125 for input written to the cache), the
