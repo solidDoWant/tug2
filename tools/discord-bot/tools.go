@@ -23,6 +23,11 @@ type toolContext struct {
 	// asker is the display name of the user whose message is being answered.
 	asker string
 	draft *IssueDraft
+	// tools lists the tools called for this question, in order (see toolNote).
+	tools []string
+	// names maps each player name in the tool results to its name_md, for
+	// linkPlayerNames.
+	names map[string]string
 }
 
 // tool is one function the model may call. run returns the content for the

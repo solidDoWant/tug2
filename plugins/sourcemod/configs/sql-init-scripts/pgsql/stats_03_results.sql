@@ -109,7 +109,9 @@ FROM kills k WHERE k.round_id = ANY (p_rounds)
 $f$;
 
 -- Every hit of the given rounds, once: the hits table, and each kill's killing blow. kind is a kill's
--- kind (stats_kill_kind) applied to the hit: 'team_kill' is a hit on a teammate.
+-- kind (stats_kill_kind) applied to the hit: 'team_kill' is a hit on a teammate. A kill recorded before
+-- killing blows had a damage (early test rounds) still counts as a hit where it went, with no damage;
+-- one with neither (a suicide with no damage event) isn't a hit.
 CREATE OR REPLACE FUNCTION stats_round_hits(p_rounds BIGINT[])
 RETURNS TABLE (round_id BIGINT, hit_at TIMESTAMPTZ, attacker_steam_id BIGINT, victim_steam_id BIGINT,
                weapon_name TEXT, hitgroup hitgroup, damage INTEGER, damagebits INTEGER, fatal BOOLEAN, kind TEXT)
@@ -120,7 +122,7 @@ FROM hits h WHERE h.round_id = ANY (p_rounds)
 UNION ALL
 SELECT k.round_id, k.killed_at, k.attacker_steam_id, k.victim_steam_id, k.weapon_name, k.hitgroup, k.damage, k.damagebits, true,
        stats_kill_kind(k.attacker_steam_id, k.attacker_bot_name, k.victim_steam_id, k.attacker_team, k.victim_team)
-FROM kills k WHERE k.round_id = ANY (p_rounds) AND k.damage IS NOT NULL
+FROM kills k WHERE k.round_id = ANY (p_rounds) AND (k.damage IS NOT NULL OR k.hitgroup IS NOT NULL)
 $f$;
 
 -- One row per player per round for the given rounds: the definition of every per-round stat.
