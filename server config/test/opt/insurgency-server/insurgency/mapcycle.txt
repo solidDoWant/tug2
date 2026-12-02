@@ -212,6 +212,8 @@ almaden_coop checkpoint
 mg_gen0001b_coop checkpoint
 mg_gen0007b_coop checkpoint
 mg_gen0010_coop checkpoint
+mg_gen0012_coop checkpoint
+mg_gen0017_coop checkpoint
 
 // ============================================================================
 // Non-checkpoint co-op modes
