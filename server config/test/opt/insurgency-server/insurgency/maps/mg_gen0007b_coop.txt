@@ -17,7 +17,7 @@
 			{
 			"obj_weapon_cache"
 				{
-				"origin" "1184 384 16"
+				"origin" "768 1232 0"
 				"angles" "0 0 0"
 				"targetname" "cache_s1_cache"
 				"teamnumber" "3"
@@ -27,7 +27,7 @@
 				}
 			"point_controlpoint"
 				{
-				"origin" "1184 384 88"
+				"origin" "768 1232 72"
 				"angles" "0 0 0"
 				"targetname" "s1_cache"
 				"mapgen_id" "s1_cache"
