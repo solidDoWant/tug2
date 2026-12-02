@@ -285,6 +285,16 @@ if [ -d "$SRC/maps" ] && [ -n "$(find "$SRC/maps" -maxdepth 1 -name '*.bsp' -pri
   echo "   -> maps/ (unhashed, path fixed by map name)"
 fi
 
+# ---------------------------------------------------------------- 7d. generated map overviews
+# Deliberately not hashed: the client looks the in-game map up as resource/overviews/<map>.txt, and
+# that file names materials/overviews/<map>.vmt, both fixed by the map's name. Write-once per client
+# like the maps themselves, so a changed overview ships with a renamed map.
+if [ -d "$SRC/overviews" ]; then
+  say "generated map overviews"
+  cp -a "$SRC/overviews/." "$OUT/"
+  echo "   -> materials/overviews/, resource/overviews/ (unhashed, paths fixed by map name)"
+fi
+
 # ---------------------------------------------------------------- 8. sounds
 # Deliberately not hashed. Plugins name these paths in their source (gg2_bomber's voice lines), and
 # the server image is built separately from this one, so a hash here would have no way to reach them.

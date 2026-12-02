@@ -29,8 +29,8 @@
 		"embassy_coop"			"checkpoint"
 		// insurgency-mapgen greybox playtest maps (not Workshop items). Checkpoint-only, kept as
 		// deliberate exemptions while they are being playtested.
-		"mg_gen0001_coop"		"checkpoint"
-		"mg_gen0007_coop"		"checkpoint"
+		"mg_gen0001b_coop"		"checkpoint"
+		"mg_gen0007b_coop"		"checkpoint"
 		"mg_gen0010_coop"		"checkpoint"
 		"convoy_pve"				"checkpoint"
 		"crete"					"checkpoint"
