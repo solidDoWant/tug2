@@ -1,0 +1,16 @@
+"cpsetup.txt"
+	{
+	"checkpoint"
+		{
+		"AttackingTeam" "security"
+		"controlpoint" "s1"
+		"controlpoint" "s2"
+		"controlpoint" "s3"
+		"spawnzones"
+			{
+			"0" "spawnzone_1"
+			"1" "spawnzone_2"
+			"2" "spawnzone_3"
+			}
+		}
+	}

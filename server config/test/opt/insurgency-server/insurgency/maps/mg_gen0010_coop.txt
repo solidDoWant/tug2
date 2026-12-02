@@ -1,0 +1,54 @@
+"cpsetup.txt"
+	{
+	"checkpoint"
+		{
+		"AttackingTeam" "security"
+		"controlpoint" "stage_1"
+		"controlpoint" "stage_2"
+		"controlpoint" "stage_3"
+		"spawnzones"
+			{
+			"disablespawns" "1"
+			"0" "spawnzone_1"
+			"1" "spawnzone_2"
+			"2" "spawnzone_3"
+			}
+		"entities"
+			{
+			"obj_weapon_cache"
+				{
+				"origin" "1952 768 32"
+				"angles" "0 0 0"
+				"targetname" "cache_stage_1"
+				"teamnumber" "3"
+				"ControlPoint" "stage_1"
+				"TakeDamageBullets" "0"
+				"mapgen_id" "stage_1"
+				}
+			"point_controlpoint"
+				{
+				"origin" "1952 768 104"
+				"angles" "0 0 0"
+				"targetname" "stage_1"
+				"mapgen_id" "stage_1"
+				}
+			"obj_weapon_cache"
+				{
+				"origin" "3392 768 32"
+				"angles" "0 0 0"
+				"targetname" "cache_stage_2"
+				"teamnumber" "3"
+				"ControlPoint" "stage_2"
+				"TakeDamageBullets" "0"
+				"mapgen_id" "stage_2"
+				}
+			"point_controlpoint"
+				{
+				"origin" "3392 768 104"
+				"angles" "0 0 0"
+				"targetname" "stage_2"
+				"mapgen_id" "stage_2"
+				}
+			}
+		}
+	}

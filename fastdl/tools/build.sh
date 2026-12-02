@@ -274,6 +274,17 @@ if [ -d "$SRC/mapvote" ] && [ -n "$(find "$SRC/mapvote" -maxdepth 1 \( -name '*.
   echo "   -> materials/vgui/endroundlobby/maps/ (unhashed, path fixed by map name)"
 fi
 
+# ---------------------------------------------------------------- 7c. generated maps
+# Deliberately not hashed: the client downloads a map from maps/<map>.bsp, a path set by the map's
+# name. Like every fixed path here it is write-once per client, so a changed map ships under a new
+# name. These are insurgency-mapgen playtest maps; Workshop maps never come through fastdl.
+if [ -d "$SRC/maps" ] && [ -n "$(find "$SRC/maps" -maxdepth 1 -name '*.bsp' -print -quit)" ]; then
+  say "generated maps"
+  mkdir -p "$OUT/maps"
+  cp -a "$SRC"/maps/*.bsp "$OUT/maps/"
+  echo "   -> maps/ (unhashed, path fixed by map name)"
+fi
+
 # ---------------------------------------------------------------- 8. sounds
 # Deliberately not hashed. Plugins name these paths in their source (gg2_bomber's voice lines), and
 # the server image is built separately from this one, so a hash here would have no way to reach them.
