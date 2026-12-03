@@ -1,0 +1,9 @@
+"mg_gen0017c_coop"
+{
+	material	overviews/mg_gen0017c_coop
+	pos_x		-156
+	pos_y		4092
+	scale		4.79
+	rotate		0
+	zoom		1
+}
