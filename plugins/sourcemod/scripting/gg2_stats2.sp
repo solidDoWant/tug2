@@ -19,6 +19,10 @@
 //     never a 32-bit float of a Unix time, which would be ~2 minutes coarse.
 //   - Connection errors are retried; anything else (a constraint the data broke) is logged with the
 //     query and dropped, since resending it can never succeed and would block every later flush.
+//   - SourceMod's pgsql driver never reconnects a handle: after a Postgres restart or failover every
+//     query on it fails with "no connection to the server". A lost connection is replaced (as
+//     gg2_mstats2 does), and flushes made meanwhile wait in g_pending, already keyed to their rounds,
+//     until it is back. Before this, one restart stopped all v2 recording until the next server boot.
 //   - A flush for a round that is over (its end, and anything after) ends with stats_refresh_round(), which
 //     recomputes the round's cached results (stats_03_results.sql) from everything written for it.
 //   - Recording is off until the stats_*.sql migrations have created the v2 tables in the server's
@@ -49,6 +53,9 @@
 #define MAX_BUFFERED   20000    // rows kept while the database is unreachable; older ones are dropped
 #define STMT_MAX       16000    // longest statement built (multi-row inserts are split to fit)
 #define RETRY_MAX      5
+#define RECONNECT_DELAY 10.0
+#define MAX_PENDING_STMTS 1500  // statements of flushes held while disconnected (~16 KB each); oldest dropped
+#define ADMIN_PENDING_MAX 200   // player_connections inserts held while disconnected
 
 #define TEAM_SPECTATOR 1
 #define TEAM_SECURITY  2
@@ -119,6 +126,14 @@ int       g_bufferedRows;
 
 Database g_db;
 Database g_adminDb;           // punitive-persistence, for player_connections
+ArrayList g_pending;          // flushes made while g_db is lost: [queries, attempt], oldest first
+int       g_pendingStmts;     // statements in g_pending
+int       g_pendingDropped;   // flushes dropped from g_pending since the connection was lost
+bool      g_reconnecting;     // a connect to insurgency-stats is under way or scheduled
+int       g_dbGen;            // bumped at each connect; a query's callback says which connection it ran on
+ArrayList g_adminPending;     // player_connections inserts made while g_adminDb is lost
+bool      g_adminReconnecting;
+int       g_adminGen;
 bool     g_ready;             // connected and the v2 tables found
 bool     g_disabled;          // no v2 tables in this server's schema: record nothing
 
@@ -196,6 +211,7 @@ bool      g_haveMaps;           // stats_13_maps.sql is applied: map versions an
 bool      g_navStarted;         // this map's nav was looked at (or given up on)
 bool      g_navKnown;           // its fingerprint is in map_nav_files, so map runs can be linked to it
 int       g_navSerial;          // bumped at each map change, so a late callback is ignored
+int       g_navGen;             // g_dbGen the nav's query in flight was sent on
 int       g_navSize, g_navBspSize, g_navAreaCount, g_navVersion, g_navSubversion, g_bspSize;
 int       g_navAreasRead;
 int       g_navHideSize;        // bytes per hiding spot the areas are being read with: 17 or 19
@@ -372,7 +388,11 @@ public void OnPluginStart()
     CreateTimer(FLUSH_INTERVAL, Timer_Flush, _, TIMER_REPEAT);
     CreateTimer(1.0, Timer_Second, _, TIMER_REPEAT);
 
+    g_pending      = new ArrayList(2);
+    g_adminPending = new ArrayList(ByteCountToCells(256));
+    g_reconnecting = true;
     Database.Connect(OnDatabaseConnected, "insurgency-stats");
+    g_adminReconnecting = true;
     Database.Connect(OnAdminDatabaseConnected, "punitive-persistence");
 
     // Late load: pick up the map, the round and whoever is already here. The round number comes from
@@ -410,6 +430,8 @@ public Action Cmd_Status(int args)
     PrintToServer("[STATS2] ready=%d disabled=%d db=%d map_active=%d round=%d round_over=%d live=%d game_state=%d buffered=%d stmts=%d plain=%d",
                   g_ready, g_disabled, g_db != null, g_mapActive, g_round, g_roundOver, IsLive(),
                   GameRules_GetProp("m_iGameState"), g_bufferedRows, g_stmts.Length, g_plainStmts.Length);
+    PrintToServer("[STATS2] connection: reconnecting=%d pending=%d flushes (%d statements, %d dropped); admin: db=%d reconnecting=%d pending=%d",
+                  g_reconnecting, g_pending.Length, g_pendingStmts, g_pendingDropped, g_adminDb != null, g_adminReconnecting, g_adminPending.Length);
     PrintToServer("[STATS2] round key: %s", g_roundKey);
     PrintToServer("[STATS2] theater: items_ready=%d captured=%d pending=%d pieces=%d file=%s_%s",
                   g_theaterItemsReady, g_theaterCaptured, g_theaterCall[0] != '\0', g_theaterParts.Length, g_theater, g_mode);
@@ -506,8 +528,48 @@ public void OnDatabaseConnected(Database db, const char[] error, any data)
         CreateTimer(30.0, Timer_Reconnect);
         return;
     }
+    g_reconnecting = false;
+    if (g_db != null)
+    {
+        delete db;
+        return;
+    }
     g_db = db;
+    g_dbGen++;
     CheckTables();
+}
+
+// The error of a query on a connection that is gone: Postgres restarted, failed over, or ended it.
+// The first query after a restart sees "server closed the connection unexpectedly" (or the
+// "terminating connection due to administrator command" it was sent), every later one "no connection
+// to the server".
+bool IsConnectionLost(const char[] error)
+{
+    return StrContains(error, "no connection to the server", false) != -1
+        || StrContains(error, "server closed the connection", false) != -1
+        || StrContains(error, "terminating connection", false) != -1;
+}
+
+// Drops a connection that is gone and connects afresh in RECONNECT_DELAY seconds. Only the current
+// connection counts: failures of queries sent before it was replaced arrive later, from the old one.
+// That is told by gen (g_dbGen when the query was sent), not by the callback's Database, which
+// SourceMod makes afresh for each callback. A callback can also run inside the Query call itself, so a
+// caller that resends or restarts on failure relies on this emptying g_db to stop. The handle is let go
+// rather than deleted, as gg2_mstats2 does, since queries still queued on it hold it.
+void DatabaseLost(int gen, const char[] error)
+{
+    if (g_db == null || gen != g_dbGen) return;
+    LogError("[STATS2] Lost the connection to insurgency-stats (%s); reconnecting in %.0f s", error, RECONNECT_DELAY);
+    g_db = null;
+    g_pendingDropped = 0;
+    ScheduleReconnect(RECONNECT_DELAY);
+}
+
+void ScheduleReconnect(float delay)
+{
+    if (g_reconnecting || g_db != null) return;
+    g_reconnecting = true;
+    CreateTimer(delay, Timer_Reconnect);
 }
 
 // The v2 tables exist once the stats_*.sql migrations have run in this server's schema; stats_round_id
@@ -516,21 +578,29 @@ public void OnDatabaseConnected(Database db, const char[] error, any data)
 void CheckTables()
 {
     g_db.Query(OnTablesChecked, "SELECT (to_regproc('stats_round_id') IS NOT NULL)::int, current_schema(), "
-                              ... "(to_regproc('stats_record_layout') IS NOT NULL AND to_regproc('stats_map_nav_finish') IS NOT NULL)::int");
+                              ... "(to_regproc('stats_record_layout') IS NOT NULL AND to_regproc('stats_map_nav_finish') IS NOT NULL)::int",
+                g_dbGen);
 }
 
 public Action Timer_Reconnect(Handle timer)
 {
     if (g_db == null)
+    {
+        g_reconnecting = true;
         Database.Connect(OnDatabaseConnected, "insurgency-stats");
+    }
+    else
+        g_reconnecting = false;
     return Plugin_Stop;
 }
 
-public void OnTablesChecked(Database db, DBResultSet results, const char[] error, any data)
+public void OnTablesChecked(Database db, DBResultSet results, const char[] error, int gen)
 {
     if (results == null || !results.FetchRow())
     {
         LogError("[STATS2] Table check failed: %s", error);
+        if (results == null && IsConnectionLost(error))
+            DatabaseLost(gen, error);
         return;
     }
     char schema[128];
@@ -541,12 +611,14 @@ public void OnTablesChecked(Database db, DBResultSet results, const char[] error
             LogMessage("[STATS2] No stats v2 tables in schema %s (stats_*.sql not applied): not recording", schema);
         g_disabled = true;
         ClearBuffers();
+        ClearPending();
         return;
     }
     g_disabled = false;
     g_haveMaps = results.FetchInt(2) != 0;
     LogMessage("[STATS2] Recording into schema %s%s", schema, g_haveMaps ? "" : " (no stats_13_maps.sql: no floor plans or objective layouts)");
     CloseEarlierBootsSessions();
+    SendPending();
     if (g_resuming)
         ResumeFromDatabase();
     else
@@ -555,6 +627,52 @@ public void OnTablesChecked(Database db, DBResultSet results, const char[] error
         StartNavCapture();
         StartLayoutCapture();
     }
+}
+
+// Holds a flush until the connection is back. Past MAX_PENDING_STMTS the oldest flushes are dropped:
+// an outage long enough to fill it loses its start rather than the server's memory.
+void QueuePending(ArrayList queries, int attempt)
+{
+    int index = g_pending.Push(queries);
+    g_pending.Set(index, attempt, 1);
+    g_pendingStmts += queries.Length;
+    while (g_pendingStmts > MAX_PENDING_STMTS && g_pending.Length > 1)
+    {
+        ArrayList oldest = g_pending.Get(0);
+        g_pendingStmts -= oldest.Length;
+        delete oldest;
+        g_pending.Erase(0);
+        g_pendingDropped++;
+    }
+}
+
+// Sends the flushes held while disconnected, oldest first (the database runs them in that order).
+void SendPending()
+{
+    if (g_pending.Length == 0) return;
+    if (g_pendingDropped > 0)
+        LogError("[STATS2] Connection back: sending %d held flushes; %d older ones were dropped (over %d statements held)",
+                 g_pending.Length, g_pendingDropped, MAX_PENDING_STMTS);
+    else
+        LogMessage("[STATS2] Connection back: sending %d held flushes (%d statements)", g_pending.Length, g_pendingStmts);
+    ArrayList held = g_pending.Clone();
+    g_pending.Clear();
+    g_pendingStmts = 0;
+    g_pendingDropped = 0;
+    for (int i = 0; i < held.Length; i++)
+        Execute(held.Get(i), held.Get(i, 1));
+    delete held;
+}
+
+void ClearPending()
+{
+    for (int i = 0; i < g_pending.Length; i++)
+    {
+        ArrayList queries = g_pending.Get(i);
+        delete queries;
+    }
+    g_pending.Clear();
+    g_pendingStmts = 0;
 }
 
 // A restart or crash ends every session without a player_disconnect, so sessions an earlier boot left
@@ -610,6 +728,12 @@ public void OnResumeMapRun(Database db, DBResultSet results, const char[] error,
             if (results.FetchInt(4) != 0) g_roundOver = true;
         }
         if (g_round > 0) BuildRoundKey();
+    }
+    if (g_db == null)
+    {
+        // Lost meanwhile (DatabaseLost): sessions start afresh, as if none were open.
+        FinishResume();
+        return;
     }
 
     // Oldest first, so a player with more than one open session resumes the latest.
@@ -671,10 +795,55 @@ public void OnAdminDatabaseConnected(Database db, const char[] error, any data)
 {
     if (db == null)
     {
-        LogError("[STATS2] Could not connect to punitive-persistence: %s; IP history not recorded", error);
+        LogError("[STATS2] Could not connect to punitive-persistence: %s; retrying in 30 s", error);
+        CreateTimer(30.0, Timer_AdminReconnect);
+        return;
+    }
+    g_adminReconnecting = false;
+    if (g_adminDb != null)
+    {
+        delete db;
         return;
     }
     g_adminDb = db;
+    g_adminGen++;
+    char q[256];
+    ArrayList held = g_adminPending.Clone();
+    g_adminPending.Clear();
+    for (int i = 0; i < held.Length; i++)
+    {
+        held.GetString(i, q, sizeof(q));
+        SendAdminQuery(q, 0);
+    }
+    delete held;
+}
+
+public Action Timer_AdminReconnect(Handle timer)
+{
+    if (g_adminDb == null)
+    {
+        g_adminReconnecting = true;
+        Database.Connect(OnAdminDatabaseConnected, "punitive-persistence");
+    }
+    else
+        g_adminReconnecting = false;
+    return Plugin_Stop;
+}
+
+// An IP history insert; held while the connection is lost, like a flush.
+void SendAdminQuery(const char[] q, int attempt)
+{
+    if (g_adminDb == null)
+    {
+        if (g_adminPending.Length >= ADMIN_PENDING_MAX) g_adminPending.Erase(0);
+        g_adminPending.PushString(q);
+        return;
+    }
+    DataPack pack = new DataPack();
+    pack.WriteCell(attempt);
+    pack.WriteCell(g_adminGen);
+    pack.WriteString(q);
+    g_adminDb.Query(OnAdminQuery, q, pack);
 }
 
 void ClearBuffers()
@@ -830,7 +999,8 @@ public Action Timer_Flush(Handle timer)
 // Writes everything buffered in one transaction. Must run before the round key changes.
 void Flush()
 {
-    if (!g_ready || g_db == null) return;
+    // Disconnected, it still builds the flush (under the round key of now) and holds it: see Execute.
+    if (!g_ready) return;
     SendLocalisedNames();
     if (g_bufferedRows == 0 && g_plainStmts.Length == 0) return;
 
@@ -966,6 +1136,12 @@ void BuildTupleInserts(ArrayList queries, const char[] head, int table)
 
 void Execute(ArrayList queries, int attempt)
 {
+    if (g_db == null)
+    {
+        QueuePending(queries, attempt);
+        ScheduleReconnect(RECONNECT_DELAY);
+        return;
+    }
     Transaction txn = new Transaction();
     char stmt[STMT_MAX + 1];
     for (int i = 0; i < queries.Length; i++)
@@ -976,6 +1152,7 @@ void Execute(ArrayList queries, int attempt)
     DataPack pack = new DataPack();
     pack.WriteCell(queries);
     pack.WriteCell(attempt);
+    pack.WriteCell(g_dbGen);
     g_db.Execute(txn, OnFlushDone, OnFlushFailed, pack);
 }
 
@@ -991,10 +1168,18 @@ public void OnFlushFailed(Database db, DataPack pack, int numQueries, const char
 {
     pack.Reset();
     ArrayList queries = pack.ReadCell();
-    int attempt = pack.ReadCell();
+    int attempt = pack.ReadCell(), gen = pack.ReadCell();
     delete pack;
 
-    // Only a lost connection is worth resending; a constraint or type error never goes away.
+    // Only a lost connection is worth resending; a constraint or type error never goes away. A connection
+    // that is gone is replaced and the flush held until then; anything else that might pass is retried
+    // on the same connection.
+    if (IsConnectionLost(error) && attempt < RETRY_MAX)
+    {
+        DatabaseLost(gen, error);
+        Execute(queries, attempt + 1);
+        return;
+    }
     bool connection = StrContains(error, "connection", false) != -1 || StrContains(error, "terminat", false) != -1
                    || StrContains(error, "timeout", false) != -1 || StrContains(error, "could not", false) != -1;
     if (connection && attempt < RETRY_MAX)
@@ -1020,11 +1205,6 @@ public Action Timer_Retry(Handle timer, DataPack pack)
     ArrayList queries = pack.ReadCell();
     int attempt = pack.ReadCell();
     delete pack;
-    if (g_db == null)
-    {
-        delete queries;
-        return Plugin_Stop;
-    }
     Execute(queries, attempt);
     return Plugin_Stop;
 }
@@ -1048,6 +1228,8 @@ public void OnMapStart()
     // no floor plans until gg2_stats2 was reloaded.
     if ((g_disabled || !g_haveMaps) && g_db != null)
         CheckTables();
+    if (g_db == null)
+        ScheduleReconnect(0.1);
 }
 
 void StartMap(float startedAt)
@@ -1363,20 +1545,42 @@ bool StartSessionIfNew(int client)
 
     // IP history goes to the admin database only, keyed like the session.
     char ip[64];
-    if (g_adminDb != null && GetClientIP(client, ip, sizeof(ip)))
+    if (GetClientIP(client, ip, sizeof(ip)))
     {
         char qip[80], q[256];
         Quote(ip, qip, sizeof(qip));
         Format(q, sizeof(q), "INSERT INTO player_connections (steam_id, connected_at, ip) VALUES (%s, %s, %s::inet) ON CONFLICT DO NOTHING",
                g_sid[client], ts, qip);
-        g_adminDb.Query(OnAdminQuery, q);
+        SendAdminQuery(q, 0);
     }
     return true;
 }
 
-public void OnAdminQuery(Database db, DBResultSet results, const char[] error, any data)
+public void OnAdminQuery(Database db, DBResultSet results, const char[] error, DataPack pack)
 {
-    if (results == null) LogError("[STATS2] player_connections insert failed: %s", error);
+    pack.Reset();
+    int attempt = pack.ReadCell(), gen = pack.ReadCell();
+    char q[256];
+    pack.ReadString(q, sizeof(q));
+    delete pack;
+    if (results != null) return;
+    if (!IsConnectionLost(error) || attempt >= RETRY_MAX)
+    {
+        LogError("[STATS2] player_connections insert failed: %s", error);
+        return;
+    }
+    // Same as DatabaseLost, for the admin connection.
+    if (g_adminDb != null && gen == g_adminGen)
+    {
+        LogError("[STATS2] Lost the connection to punitive-persistence (%s); reconnecting in %.0f s", error, RECONNECT_DELAY);
+        g_adminDb = null;
+        if (!g_adminReconnecting)
+        {
+            g_adminReconnecting = true;
+            CreateTimer(RECONNECT_DELAY, Timer_AdminReconnect);
+        }
+    }
+    SendAdminQuery(q, attempt + 1);
 }
 
 // The engine keeps a player name to 31 bytes.
@@ -3192,6 +3396,7 @@ void StartNavCapture()
     Format(g_navTupleHead, sizeof(g_navTupleHead), "%s,%d,%d,%d", map, g_navSize, g_navBspSize, g_navAreaCount);
     Format(q, sizeof(q), "SELECT map_version_id FROM map_nav_files WHERE map_name = %s AND nav_size = %d AND nav_bsp_size = %d AND area_count = %d",
            map, g_navSize, g_navBspSize, g_navAreaCount);
+    g_navGen = g_dbGen;
     g_db.Query(OnNavLookup, q, g_navSerial);
 }
 
@@ -3202,6 +3407,13 @@ public void OnNavLookup(Database db, DBResultSet results, const char[] error, in
     {
         LogError("[STATS2] Looking up %s's nav failed: %s", g_map, error);
         delete g_navFile;
+        // Read again once reconnected (OnTablesChecked starts it).
+        if (IsConnectionLost(error))
+        {
+            DatabaseLost(g_navGen, error);
+            ResetNavCapture();
+            StartNavCapture();    // at once if this was an older connection and a new one is up
+        }
         return;
     }
     if (results.FetchRow())
@@ -3344,7 +3556,12 @@ int NavLayoutSubversion()
 
 void SendNavUpload()
 {
-    if (g_db == null) return;
+    if (g_db == null)
+    {
+        // Lost while reading: read it again once reconnected.
+        ResetNavCapture();
+        return;
+    }
     char map[330], stmt[STMT_MAX + 1], bsp[24];
     Quote(g_map, map, sizeof(map));
     if (g_bspSize > 0) IntToString(g_bspSize, bsp, sizeof(bsp));
@@ -3364,6 +3581,7 @@ void SendNavUpload()
     Format(stmt, sizeof(stmt), "SELECT stats_map_nav_finish(%s, %d, %d, %d, %d::smallint, %d::smallint, %s)",
            map, g_navSize, g_navBspSize, g_navAreaCount, g_navVersion, NavLayoutSubversion(), bsp);
     txn.AddQuery(stmt);
+    g_navGen = g_dbGen;
     g_db.Execute(txn, OnNavUploaded, OnNavUploadFailed, g_navSerial);
 }
 
@@ -3375,8 +3593,14 @@ public void OnNavUploaded(Database db, int serial, int numQueries, DBResultSet[]
 
 public void OnNavUploadFailed(Database db, int serial, int numQueries, const char[] error, int failIndex, any[] queryData)
 {
-    // Not retried: the next load of this map tries again.
+    // Not retried, unless the connection was lost: the next load of this map tries again.
     LogError("[STATS2] Recording the floor plan of %s failed at query %d of %d: %s", g_map, failIndex + 1, numQueries, error);
+    if (IsConnectionLost(error) && serial == g_navSerial)
+    {
+        DatabaseLost(g_navGen, error);
+        ResetNavCapture();
+        StartNavCapture();
+    }
 }
 
 // Statements for a flush with round rows: at a round's end, the links from the map run to its floor
@@ -3672,7 +3896,11 @@ void ReadSpawnZones(int cp, const char[] name)
 // Sends the layout to stats_record_layout(); its id comes back for linking map runs.
 void SendLayout()
 {
-    if (g_db == null) return;
+    if (g_db == null)
+    {
+        ResetLayoutCapture();    // read again once reconnected
+        return;
+    }
     char json[STMT_MAX / 2], piece[400], qname[160];
     strcopy(json, sizeof(json), "{\"objectives\":[");
     int objectives = 0;
@@ -3713,17 +3941,27 @@ void SendLayout()
     pack.WriteCell(g_layoutSerial);
     pack.WriteCell(objectives);
     pack.WriteCell(g_layoutZoneCount);
+    pack.WriteCell(g_dbGen);
     g_db.Query(OnLayoutRecorded, q, pack);
 }
 
 public void OnLayoutRecorded(Database db, DBResultSet results, const char[] error, DataPack pack)
 {
     pack.Reset();
-    int serial = pack.ReadCell(), objectives = pack.ReadCell(), zones = pack.ReadCell();
+    int serial = pack.ReadCell(), objectives = pack.ReadCell(), zones = pack.ReadCell(), gen = pack.ReadCell();
     delete pack;
     if (results == null)
     {
         LogError("[STATS2] Recording the objective layout of %s (%s) failed: %s", g_map, g_mode, error);
+        if (IsConnectionLost(error))
+        {
+            DatabaseLost(gen, error);
+            if (serial == g_layoutSerial)
+            {
+                ResetLayoutCapture();
+                StartLayoutCapture();
+            }
+        }
         return;
     }
     if (serial != g_layoutSerial || !results.FetchRow() || results.IsFieldNull(0)) return;
