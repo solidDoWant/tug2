@@ -42,6 +42,7 @@
 #include <sourcemod>
 #include <sdktools>
 #include <sdkhooks>
+#include <dhooks>
 #include <classtemplate>
 #include <theateritems>
 #include <gg2_stats>
@@ -97,7 +98,7 @@ char g_tableInsert[T_COUNT][] = {
     "INSERT INTO v2_fire_support_calls (round_id, called_at, steam_id, support_type, target_x, target_y, target_z, failure_reason, refunded_at) VALUES ",
     "INSERT INTO survival_levels (round_id, level, reached_at) VALUES ",
     "INSERT INTO counterattacks (round_id, control_point, started_at, ended_at, finale) VALUES ",
-    "INSERT INTO hits (round_id, hit_at, victim_steam_id, victim_bot_name, victim_team, victim_bot_class_id, victim_x, victim_y, victim_z, attacker_steam_id, attacker_bot_name, attacker_team, attacker_bot_class_id, attacker_x, attacker_y, attacker_z, weapon_name, hitgroup, damage, health_after, damagebits, attacker_stance, attacker_aim, victim_yaw) VALUES ",
+    "INSERT INTO hits (round_id, hit_at, victim_steam_id, victim_bot_name, victim_team, victim_bot_class_id, victim_x, victim_y, victim_z, attacker_steam_id, attacker_bot_name, attacker_team, attacker_bot_class_id, attacker_x, attacker_y, attacker_z, weapon_name, hitgroup, damage, health_after, damagebits, attacker_stance, attacker_aim, victim_yaw, inflictor) VALUES ",
     "INSERT INTO explosions (round_id, exploded_at, explosive, thrower_steam_id, thrower_bot_name, thrower_team, x, y, z, enemies_affected) VALUES "
 };
 
@@ -156,6 +157,38 @@ bool  g_skipMapStart;         // late load: OnMapStart follows OnPluginStart, bu
 bool  g_closingRound;         // CloseAllAndFlush: the round's last rows (map end, next round, unload)
 float g_roundLive;            // engine time play started (round_freeze_end); 0 = not yet
 char  g_roundKey[1024];       // stats_round_id(...) for the current round
+
+// Issue #113 tracking (see "Objective zones, captures, bots, votes, frame time" below)
+#define MAX_CP 64
+#define PFLAG_SPAWNZONE 0x800
+char  g_hitInflictor[MAXPLAYERS + 1][64];
+int   g_hitInflictorTick[MAXPLAYERS + 1];
+bool  g_capDone[MAX_CP];          // the objective fell: its capping team dropping is no interruption
+int   g_capTeam = -1;             // capping team of the active objective at the last poll
+int   g_capPoint = -1;            // the active objective at the last poll
+float g_zoneSince[MAXPLAYERS + 1];   // in the active zone since (engine time); 0 = not in it
+int   g_zonePoint[MAXPLAYERS + 1];
+float g_stuckAnchor[MAXPLAYERS + 1][3];
+float g_stuckSince[MAXPLAYERS + 1];  // when the bot was last at least the stuck distance from its anchor
+bool  g_stuckOpen[MAXPLAYERS + 1];
+int   g_stuckPoint[MAXPLAYERS + 1];
+float g_exitSpawned[MAXPLAYERS + 1]; // a bot life being tracked: its spawn time; 0 = none
+float g_exitLeft[MAXPLAYERS + 1];
+float g_exitEngaged[MAXPLAYERS + 1];
+float g_exitSeen[MAXPLAYERS + 1];
+char  g_exitClass[MAXPLAYERS + 1][200];
+char  g_exitName[MAXPLAYERS + 1][140];
+int   g_perfFrames;
+float g_perfSum, g_perfMax, g_perfLast;
+int   g_perfOver;
+int   g_perfBots;
+float g_fbLast[MAXPLAYERS + 1];
+ConVar g_cvStuckDistance, g_cvStuckSeconds;
+// The end-of-map vote being recorded (CMapVoting detours plus the MapVoteStart user message).
+bool  g_voteOpen;
+float g_voteStarted;
+char  g_voteKey[200];             // (SELECT vote_id FROM map_votes WHERE ...) for statements
+ArrayList g_voteOptions;          // "map mode" strings of the vote being opened, by index
 
 // Theater capture (issue #87; see "Theater capture" below)
 #define THEATER_PIECE 7000      // raw JSON per statement; escaped it stays under STMT_MAX
@@ -384,6 +417,7 @@ public void OnPluginStart()
     HookEvent("object_destroyed", Event_ObjectDestroyed);
 
     RegServerCmd("sm_stats2_status", Cmd_Status, "Prints gg2_stats2's recording state");
+    StartTracking();
 
     CreateTimer(FLUSH_INTERVAL, Timer_Flush, _, TIMER_REPEAT);
     CreateTimer(1.0, Timer_Second, _, TIMER_REPEAT);
@@ -455,6 +489,7 @@ public Action OnTakeDamage_HealthBefore(int victim, int &attacker, int &inflicto
 {
     g_healthBefore[victim]     = GetClientHealth(victim);
     g_healthBeforeTick[victim] = GetGameTickCount();
+    NoteInflictor(victim, attacker, inflictor);
     return Plugin_Continue;
 }
 
@@ -1268,6 +1303,7 @@ public Action Timer_LateTheater(Handle timer)
 
 public void OnMapEnd()
 {
+    CutShortVote();
     CloseAllAndFlush();
     ResetTheaterCapture(true);
     ResetNavCapture();
@@ -1290,6 +1326,7 @@ void CloseAllAndFlush()
         }
         EndCounterattack(now);
         EmitAllCounters();
+        CloseTracking(now);
     }
     g_closingRound = true;
     Flush();
@@ -1393,6 +1430,7 @@ public void Event_RoundEnd(Event event, const char[] name, bool dontBroadcast)
     }
     EndCounterattack(now);
     EmitAllCounters();
+    CloseTracking(now);
     g_roundOver = true;
     Flush();
 }
@@ -2189,10 +2227,12 @@ void AddHitRow(int victim, int attacker, Event event, int hitgroup, int dmg, int
     char yaw[16];
     VictimYaw(victim, yaw, sizeof(yaw));
 
+    char inflictor[140];
+    InflictorOf(victim, inflictor, sizeof(inflictor));
     char tuple[1536];
-    Format(tuple, sizeof(tuple), "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%d,%d,%d,%s,%s,%s",
+    Format(tuple, sizeof(tuple), "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%d,%d,%d,%s,%s,%s,%s",
            ts, vsid, vbot, vteam, vcls, vx, vy, vz, asid, abot, ateam, acls, ax, ay, az, qweapon, group,
-           dmg, health, event.GetInt("damagebits"), stance, aim, yaw);
+           dmg, health, event.GetInt("damagebits"), stance, aim, yaw, inflictor);
     AddRow(T_HITS, tuple);
 }
 
@@ -2403,7 +2443,8 @@ void RecordPointEvent(Event event, const char[] kind)
     event.GetString("cpname", cpname, sizeof(cpname));
     QuoteOrNull(cpname, qname, sizeof(qname));
     TeamName(event.GetInt("team"), team, sizeof(team));
-    RecordObjective(kind, event.GetInt("cp"), qname, team, "NULL", participants);
+    RecordObjective(kind, event.GetInt("cp"), qname, team, "NULL", participants, AliveOnTeam(event.GetInt("team")));
+    if (StrEqual(kind, "captured")) g_capDone[CpSlot(event.GetInt("cp"))] = true;
 }
 
 public void Event_ObjectDestroyed(Event event, const char[] name, bool dontBroadcast)
@@ -2426,7 +2467,10 @@ public void Event_ObjectDestroyed(Event event, const char[] name, bool dontBroad
     }
     TeamName(event.GetInt("attackerteam"), team, sizeof(team));
     if (StrEqual(team, "NULL")) strcopy(team, sizeof(team), "'security'");
-    RecordObjective("cache_destroyed", event.GetInt("cp"), "NULL", team, qweapon, participants);
+    int attTeam = event.GetInt("attackerteam");
+    RecordObjective("cache_destroyed", event.GetInt("cp"), "NULL", team, qweapon, participants,
+                    attTeam >= TEAM_SECURITY ? AliveOnTeam(attTeam) : -1);
+    g_capDone[CpSlot(event.GetInt("cp"))] = true;
 }
 
 void AppendParticipant(char[] list, int maxlen, int client, const char[] role)
@@ -2436,15 +2480,16 @@ void AppendParticipant(char[] list, int maxlen, int client, const char[] role)
     Format(list, maxlen, "%s(%s,'%s')", list, g_sid[client], role);
 }
 
-void RecordObjective(const char[] kind, int cp, const char[] qname, const char[] team, const char[] qweapon, const char[] participants)
+void RecordObjective(const char[] kind, int cp, const char[] qname, const char[] team, const char[] qweapon, const char[] participants, int attackersAlive = -1)
 {
-    char ts[64], stmt[3500], cpv[16];
+    char ts[64], stmt[3500], cpv[16], alive[16] = "NULL";
+    if (attackersAlive >= 0) IntToString(attackersAlive, alive, sizeof(alive));
     Ts(GetEngineTime(), ts, sizeof(ts));
     if (cp >= 0) IntToString(cp, cpv, sizeof(cpv));
     else strcopy(cpv, sizeof(cpv), "NULL");
     Format(stmt, sizeof(stmt),
-           ", e AS (INSERT INTO objective_events (round_id, at, kind, control_point, cp_name, team, weapon_name) SELECT id, %s, '%s', %s, %s, %s, %s FROM r RETURNING objective_event_id) ",
-           ts, kind, cpv, qname, team, qweapon);
+           ", e AS (INSERT INTO objective_events (round_id, at, kind, control_point, cp_name, team, weapon_name, attackers_alive) SELECT id, %s, '%s', %s, %s, %s, %s, %s FROM r RETURNING objective_event_id) ",
+           ts, kind, cpv, qname, team, qweapon, alive);
     if (participants[0] != '\0')
         Format(stmt, sizeof(stmt), "%sINSERT INTO objective_participants (objective_event_id, steam_id, role) SELECT e.objective_event_id, v.sid, v.role::objective_role FROM e, (VALUES %s) v(sid, role) ON CONFLICT DO NOTHING",
                stmt, participants);
@@ -4479,4 +4524,666 @@ bool LocConditionHolds()
         if (all) return true;
     }
     return false;
+}
+
+// ===================================================================================================
+// Traces (issue #113): gg2_trace says which trace file belongs to this round; the trace-uploader sets
+// json_key, json_bytes and uploaded_at once the file is in the bucket.
+// ===================================================================================================
+
+char g_traceRound[33], g_traceSession[33];
+int  g_traceVersion, g_traceRate, g_traceBotRate;
+
+public void Trace_OnRoundStart(const char[] traceRound, const char[] traceSession, int version, int rateHz, int botRateHz)
+{
+    strcopy(g_traceRound, sizeof(g_traceRound), traceRound);
+    strcopy(g_traceSession, sizeof(g_traceSession), traceSession);
+    g_traceVersion = version;
+    g_traceRate    = rateHz;
+    g_traceBotRate = botRateHz;
+}
+
+// Raised at round end, before gg2_stats2 flushes the round (at the next round_start or map end), so
+// the row goes out with the round's other rows under the same key.
+public void Trace_OnRoundEnd(const char[] traceRound, int humans, int bots)
+{
+    if (!HaveRound() || !StrEqual(traceRound, g_traceRound)) return;
+    char stmt[600];
+    Format(stmt, sizeof(stmt),
+           " INSERT INTO trace_rounds (round_id, trace_round, trace_session, format_version, rate_hz, bot_rate_hz, humans, bots) SELECT id, '%s', '%s', %d, %d, %d, %d, %d FROM r ON CONFLICT DO NOTHING",
+           g_traceRound, g_traceSession, g_traceVersion, g_traceRate, g_traceBotRate, humans, bots);
+    AddStmt(stmt);
+    g_traceRound[0] = '\0';
+}
+
+// ===================================================================================================
+// Objective zones, captures, bots, votes, frame time, feedback (issue #113, stats_14)
+//
+// Everything here is written only for rounds with a person on a team (g_roundHumans), like the round
+// row itself: stats_round_id would otherwise create rows for the rounds an empty server plays.
+// ===================================================================================================
+
+void StartTracking()
+{
+    g_cvStuckDistance = CreateConVar("gg2_stats2_stuck_distance", "32", "bot_stuck_spells: a bot that moves less than this (world units)...", _, true, 1.0);
+    g_cvStuckSeconds  = CreateConVar("gg2_stats2_stuck_seconds", "15", "...for at least this many seconds of live play is stuck", _, true, 1.0);
+    g_voteOptions = new ArrayList(ByteCountToCells(160));
+
+    HookEvent("controlpoint_starttouch", Track_ZoneTouch);
+    HookEvent("controlpoint_endtouch", Track_ZoneTouch);
+    HookEvent("player_spawn", Track_Spawn);
+    HookEvent("player_death", Track_Death);
+    HookEvent("player_disconnect", Track_Disconnect, EventHookMode_Pre);
+    HookEvent("weapon_fire", Track_Fire);
+    HookEvent("player_hurt", Track_Hurt);
+    CreateTimer(0.25, Timer_Track, _, TIMER_REPEAT);
+    CreateTimer(1.0, Timer_TrackSecond, _, TIMER_REPEAT);
+    RegConsoleCmd("sm_fb", Cmd_Feedback, "Send feedback about this map or round: !fb <text>");
+
+    UserMsg um = GetUserMessageId("MapVoteStart");
+    if (um != INVALID_MESSAGE_ID) HookUserMessage(um, UM_MapVoteStart);
+    else LogError("[STATS2] No MapVoteStart user message: map votes are recorded without their options");
+
+    GameData conf = new GameData("tug2.games");
+    if (conf == null) return;
+    DynamicDetour d;
+    if ((d = VoteDetour(conf, "CMapVoting::StartVote")) != null)
+    {
+        d.AddParam(HookParamType_Bool);
+        d.Enable(Hook_Pre, Detour_VoteStartPre);
+        d.Enable(Hook_Post, Detour_VoteStartPost);
+    }
+    if ((d = VoteDetour(conf, "CMapVoting::RegisterVote")) != null)
+    {
+        d.AddParam(HookParamType_CBaseEntity);
+        d.AddParam(HookParamType_Int);
+        d.Enable(Hook_Pre, Detour_VoteRegister);
+    }
+    if ((d = VoteDetour(conf, "CMapVoting::EndVote")) != null)
+    {
+        d.AddParam(HookParamType_Int);
+        d.Enable(Hook_Pre, Detour_VoteEnd);
+    }
+    delete conf;
+}
+
+DynamicDetour VoteDetour(GameData conf, const char[] name)
+{
+    Address addr = conf.GetMemSig(name);
+    if (addr == Address_Null)
+    {
+        LogError("[STATS2] %s not found in gamedata tug2.games: map votes are not recorded", name);
+        return null;
+    }
+    return new DynamicDetour(addr, CallConv_THISCALL, ReturnType_Void, ThisPointer_Address);
+}
+
+bool Tracking()
+{
+    return HaveRound() && !g_roundOver && !g_disabled;
+}
+
+int AliveOnTeam(int team)
+{
+    int n = 0;
+    for (int c = 1; c <= MaxClients; c++)
+        if (IsClientInGame(c) && IsPlayerAlive(c) && GetClientTeam(c) == team) n++;
+    return n;
+}
+
+int CpSlot(int cp)
+{
+    return (cp >= 0 && cp < MAX_CP) ? cp : 0;
+}
+
+int ActivePoint()
+{
+    int ent = FindEntityByClassname(-1, "ins_objective_resource");
+    if (ent == -1) return -1;
+    return GetEntProp(ent, Prop_Send, "m_nActivePushPointIndex");
+}
+
+// The side's identity for a row: "steam_id, bot_name" values, or false when the client has neither
+// (an unauthenticated person).
+bool Who(int client, char[] out, int maxlen)
+{
+    if (IsHuman(client))
+    {
+        NotePlayer(g_sid[client]);
+        Format(out, maxlen, "%s,NULL", g_sid[client]);
+        return true;
+    }
+    if (client < 1 || client > MaxClients || !IsClientInGame(client) || !IsFakeClient(client)) return false;
+    char name[MAX_NAME_LENGTH], q[140];
+    GetClientName(client, name, sizeof(name));
+    Quote(name, q, sizeof(q));
+    Format(out, maxlen, "NULL,%s", q);
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// hits.inflictor: what dealt the damage when it was not the attacker (a grenade, rocket or cache).
+
+void NoteInflictor(int victim, int attacker, int inflictor)
+{
+    g_hitInflictor[victim][0] = '\0';
+    if (inflictor <= MaxClients || inflictor == attacker || !IsValidEntity(inflictor)) return;
+    char cls[64];
+    GetEntityClassname(inflictor, cls, sizeof(cls));
+    if (StrContains(cls, "weapon_") == 0) return;
+    strcopy(g_hitInflictor[victim], sizeof(g_hitInflictor[]), cls);
+    g_hitInflictorTick[victim] = GetGameTickCount();
+}
+
+void InflictorOf(int victim, char[] out, int maxlen)
+{
+    if (g_hitInflictor[victim][0] != '\0' && g_hitInflictorTick[victim] == GetGameTickCount())
+        Quote(g_hitInflictor[victim], out, maxlen);
+    else
+        strcopy(out, maxlen, "NULL");
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Round close: everything still open ends now, and the round's frame time is written.
+
+void CloseTracking(float now)
+{
+    for (int c = 1; c <= MaxClients; c++)
+    {
+        CloseZone(c, now);
+        CloseStuck(c, now);
+        CloseSpawnExit(c, now);
+        g_stuckSince[c] = 0.0;
+    }
+    if (g_roundHumans && g_perfFrames > 0)
+    {
+        float mean = g_perfSum / float(g_perfFrames) * 1000.0, max = g_perfMax * 1000.0;
+        if (max < mean) max = mean;
+        char stmt[400];
+        Format(stmt, sizeof(stmt),
+               " INSERT INTO round_perf (round_id, frames, frame_ms_mean, frame_ms_max, frames_over_tick, max_living_bots) SELECT id, %d, %.3f, %.3f, %d, %d FROM r ON CONFLICT DO NOTHING",
+               g_perfFrames, mean, max, g_perfOver, g_perfBots);
+        AddStmt(stmt);
+    }
+    g_perfFrames = 0;
+    g_perfSum    = 0.0;
+    g_perfMax    = 0.0;
+    g_perfLast   = 0.0;
+    g_perfOver   = 0;
+    g_perfBots   = 0;
+    g_capTeam    = -1;
+    g_capPoint   = -1;
+    for (int i = 0; i < MAX_CP; i++) g_capDone[i] = false;
+}
+
+public void OnGameFrame()
+{
+    if (!Tracking() || g_roundLive <= 0.0)
+    {
+        g_perfLast = 0.0;
+        return;
+    }
+    float now = GetEngineTime();
+    if (g_perfLast > 0.0)
+    {
+        float dt = now - g_perfLast;
+        g_perfFrames++;
+        g_perfSum += dt;
+        if (dt > g_perfMax) g_perfMax = dt;
+        if (dt > 1.5 * GetTickInterval()) g_perfOver++;
+    }
+    g_perfLast = now;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Zone visits: stays in the active objective's capture zone.
+
+public void Track_ZoneTouch(Event event, const char[] name, bool dontBroadcast)
+{
+    if (!Tracking()) return;
+    int client = GetClientOfUserId(event.GetInt("player"));
+    if (client < 1 || !IsClientInGame(client)) return;
+    float now = GetEngineTime();
+    if (StrEqual(name, "controlpoint_starttouch"))
+    {
+        int area = event.GetInt("area");
+        if (area != ActivePoint() || g_zoneSince[client] > 0.0 || !IsPlayerAlive(client)) return;
+        g_zoneSince[client] = now;
+        g_zonePoint[client] = area;
+    }
+    else if (event.GetInt("area") == g_zonePoint[client])
+    {
+        CloseZone(client, now);
+    }
+}
+
+void CloseZone(int client, float now)
+{
+    if (g_zoneSince[client] <= 0.0) return;
+    float since = g_zoneSince[client];
+    g_zoneSince[client] = 0.0;
+    char who[200], team[24], start[64], end[64], stmt[600];
+    if (!g_roundHumans || !IsClientInGame(client) || !Who(client, who, sizeof(who))) return;
+    TeamName(GetClientTeam(client), team, sizeof(team));
+    if (StrEqual(team, "NULL") || StrEqual(team, "'spectator'")) return;
+    Ts(since, start, sizeof(start));
+    Ts(now, end, sizeof(end));
+    Format(stmt, sizeof(stmt),
+           " INSERT INTO objective_zone_visits (round_id, control_point, steam_id, bot_name, team, entered_at, left_at) SELECT id, %d, %s, %s, %s, %s FROM r",
+           g_zonePoint[client], who, team, start, end);
+    AddStmt(stmt);
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Captures (polled), spawn-zone exits and the most bots alive.
+
+public Action Timer_Track(Handle timer)
+{
+    if (!Tracking()) return Plugin_Continue;
+    float now = GetEngineTime();
+    int ent = FindEntityByClassname(-1, "ins_objective_resource");
+    if (ent != -1)
+    {
+        int active = GetEntProp(ent, Prop_Send, "m_nActivePushPointIndex");
+        if (active != g_capPoint)
+        {
+            for (int c = 1; c <= MaxClients; c++) CloseZone(c, now);
+            g_capPoint = active;
+            g_capTeam  = 0;
+        }
+        if (active >= 0 && active < MAX_CP && active < GetEntPropArraySize(ent, Prop_Send, "m_iCappingTeam"))
+        {
+            int capping = GetEntProp(ent, Prop_Send, "m_iCappingTeam", _, active);
+            if (capping != g_capTeam)
+            {
+                if (capping >= TEAM_SECURITY && g_capTeam == 0)
+                    RecordCaptureProgress(active, "start", AliveOnTeam(capping), now);
+                else if (capping == 0 && g_capTeam >= TEAM_SECURITY && !g_capDone[active])
+                    RecordCaptureProgress(active, "interrupted", AliveOnTeam(g_capTeam), now);
+                g_capTeam = capping;
+            }
+        }
+    }
+
+    int bots = 0;
+    for (int c = 1; c <= MaxClients; c++)
+    {
+        if (!IsClientInGame(c) || !IsFakeClient(c) || !IsPlayerAlive(c)) continue;
+        bots++;
+        if (g_exitSpawned[c] > 0.0 && g_exitLeft[c] <= 0.0 && !(GetEntProp(c, Prop_Send, "m_iPlayerFlags") & PFLAG_SPAWNZONE))
+            g_exitLeft[c] = now;
+    }
+    if (bots > g_perfBots) g_perfBots = bots;
+    return Plugin_Continue;
+}
+
+void RecordCaptureProgress(int cp, const char[] kind, int alive, float now)
+{
+    if (!g_roundHumans) return;
+    char ts[64], stmt[300];
+    Ts(now, ts, sizeof(ts));
+    Format(stmt, sizeof(stmt),
+           " INSERT INTO capture_progress (round_id, control_point, at, kind, attackers_alive) SELECT id, %d, %s, '%s', %d FROM r ON CONFLICT DO NOTHING",
+           cp, ts, kind, alive);
+    AddStmt(stmt);
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Bots: stuck spells and spawn exits.
+
+public Action Timer_TrackSecond(Handle timer)
+{
+    if (!Tracking()) return Plugin_Continue;
+    float now = GetEngineTime();
+    bool live = g_roundLive > 0.0 && IsLive();
+    float distance = g_cvStuckDistance.FloatValue, seconds = g_cvStuckSeconds.FloatValue;
+    for (int c = 1; c <= MaxClients; c++)
+    {
+        if (!IsClientInGame(c) || !IsFakeClient(c) || !IsPlayerAlive(c)) continue;
+        float pos[3];
+        GetClientAbsOrigin(c, pos);
+        if (!live || g_stuckSince[c] <= 0.0)
+        {
+            CloseStuck(c, now);
+            g_stuckAnchor[c] = pos;
+            g_stuckSince[c]  = live ? now : 0.0;
+        }
+        else if (GetVectorDistance(pos, g_stuckAnchor[c]) >= distance)
+        {
+            CloseStuck(c, now);
+            g_stuckAnchor[c] = pos;
+            g_stuckSince[c]  = now;
+        }
+        else if (!g_stuckOpen[c] && now - g_stuckSince[c] >= seconds)
+        {
+            g_stuckOpen[c]  = true;
+            g_stuckPoint[c] = ActivePoint();
+        }
+
+        // An enemy in sight while the bot is still in its spawn zone.
+        if (g_exitSpawned[c] > 0.0 && g_exitLeft[c] <= 0.0 && g_exitSeen[c] <= 0.0 && EnemyInSight(c))
+            g_exitSeen[c] = now;
+    }
+    return Plugin_Continue;
+}
+
+bool EnemyInSight(int bot)
+{
+    float eye[3], target[3];
+    GetClientEyePosition(bot, eye);
+    int team = GetClientTeam(bot);
+    for (int c = 1; c <= MaxClients; c++)
+    {
+        if (c == bot || !IsClientInGame(c) || !IsPlayerAlive(c)) continue;
+        int other = GetClientTeam(c);
+        if (other < TEAM_SECURITY || other == team) continue;
+        GetClientEyePosition(c, target);
+        TR_TraceRayFilter(eye, target, MASK_VISIBLE, RayType_EndPoint, Filter_NotPlayers);
+        if (!TR_DidHit()) return true;
+    }
+    return false;
+}
+
+public bool Filter_NotPlayers(int entity, int mask)
+{
+    return entity > MaxClients;
+}
+
+void CloseStuck(int client, float now)
+{
+    if (!g_stuckOpen[client]) return;
+    g_stuckOpen[client] = false;
+    char who[200], start[64], end[64], cp[16] = "NULL", stmt[600];
+    if (!g_roundHumans || !IsClientInGame(client) || !IsFakeClient(client) || !Who(client, who, sizeof(who))) return;
+    Ts(g_stuckSince[client], start, sizeof(start));
+    Ts(now, end, sizeof(end));
+    if (g_stuckPoint[client] >= 0) IntToString(g_stuckPoint[client], cp, sizeof(cp));
+    // who is "NULL,'name'" for a bot: only the name goes in.
+    Format(stmt, sizeof(stmt),
+           " INSERT INTO bot_stuck_spells (round_id, bot_name, started_at, ended_at, x, y, z, control_point) SELECT id, %s, %s, %s, %.1f, %.1f, %.1f, %s FROM r ON CONFLICT DO NOTHING",
+           who[5], start, end, g_stuckAnchor[client][0], g_stuckAnchor[client][1], g_stuckAnchor[client][2], cp);
+    AddStmt(stmt);
+}
+
+public void Track_Spawn(Event event, const char[] name, bool dontBroadcast)
+{
+    int client = GetClientOfUserId(event.GetInt("userid"));
+    if (client < 1 || !IsClientInGame(client)) return;
+    float now = GetEngineTime();
+    CloseZone(client, now);
+    CloseStuck(client, now);
+    CloseSpawnExit(client, now);
+    g_stuckSince[client] = 0.0;
+    if (!Tracking() || !IsFakeClient(client) || GetClientTeam(client) < TEAM_SECURITY) return;
+    g_exitSpawned[client] = now;
+    g_exitLeft[client]    = 0.0;
+    g_exitEngaged[client] = 0.0;
+    g_exitSeen[client]    = 0.0;
+    char n[MAX_NAME_LENGTH], c[64], q[140];
+    GetClientName(client, n, sizeof(n));
+    Quote(n, g_exitName[client], sizeof(g_exitName[]));
+    strcopy(g_exitClass[client], sizeof(g_exitClass[]), "NULL");
+    if (ClassTemplate_Get(client, c, sizeof(c)) && c[0] != '\0')
+    {
+        Quote(c, q, sizeof(q));
+        Format(g_exitClass[client], sizeof(g_exitClass[]), "(SELECT bot_class_id FROM bot_classes WHERE class_template = %s)", q);
+        g_flushBotClasses.SetValue(c, true);
+    }
+}
+
+void CloseSpawnExit(int client, float now)
+{
+    if (g_exitSpawned[client] <= 0.0) return;
+    float spawned = g_exitSpawned[client];
+    g_exitSpawned[client] = 0.0;
+    if (!g_roundHumans) return;
+    char sp[64], left[64] = "NULL", engaged[64] = "NULL", seen[64] = "NULL", end[64], stmt[900];
+    Ts(spawned, sp, sizeof(sp));
+    if (g_exitLeft[client] > 0.0) Ts(g_exitLeft[client], left, sizeof(left));
+    if (g_exitEngaged[client] > 0.0) Ts(g_exitEngaged[client], engaged, sizeof(engaged));
+    if (g_exitSeen[client] > 0.0) Ts(g_exitSeen[client], seen, sizeof(seen));
+    Ts(now, end, sizeof(end));
+    Format(stmt, sizeof(stmt),
+           " INSERT INTO bot_spawn_exits (round_id, bot_name, bot_class_id, spawned_at, left_spawn_at, first_engaged_at, first_enemy_seen_at, ended_at) SELECT id, %s, %s, %s, %s, %s, %s, %s FROM r ON CONFLICT DO NOTHING",
+           g_exitName[client], g_exitClass[client], sp, left, engaged, seen, end);
+    AddStmt(stmt);
+}
+
+void Engaged(int client)
+{
+    if (client >= 1 && client <= MaxClients && g_exitSpawned[client] > 0.0 && g_exitEngaged[client] <= 0.0)
+        g_exitEngaged[client] = GetEngineTime();
+}
+
+public void Track_Fire(Event event, const char[] name, bool dontBroadcast)
+{
+    Engaged(GetClientOfUserId(event.GetInt("userid")));
+}
+
+public void Track_Hurt(Event event, const char[] name, bool dontBroadcast)
+{
+    int victim = GetClientOfUserId(event.GetInt("userid")), attacker = GetClientOfUserId(event.GetInt("attacker"));
+    if (attacker == victim) return;
+    Engaged(victim);
+    Engaged(attacker);
+}
+
+public void Track_Death(Event event, const char[] name, bool dontBroadcast)
+{
+    int client = GetClientOfUserId(event.GetInt("userid"));
+    if (client < 1) return;
+    float now = GetEngineTime();
+    CloseZone(client, now);
+    CloseStuck(client, now);
+    CloseSpawnExit(client, now);
+    g_stuckSince[client] = 0.0;
+}
+
+public Action Track_Disconnect(Event event, const char[] name, bool dontBroadcast)
+{
+    int client = GetClientOfUserId(event.GetInt("userid"));
+    if (client < 1) return Plugin_Continue;
+    float now = GetEngineTime();
+    CloseZone(client, now);
+    CloseStuck(client, now);
+    CloseSpawnExit(client, now);
+    g_stuckSince[client] = 0.0;
+    g_fbLast[client] = 0.0;
+    return Plugin_Continue;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// The end-of-map vote. StartVote opens it and sends MapVoteStart (a count byte, then "map mode"
+// strings, index 0 first); RegisterVote is each ballot; EndVote(winner) closes it: a map index, -1 this
+// map again, -4 nobody voted (the game then starts another vote). An admin map change leaves it open:
+// it is closed as cut_short at map end.
+
+public Action UM_MapVoteStart(UserMsg msg_id, BfRead msg, const int[] players, int playersNum, bool reliable, bool init)
+{
+    g_voteOptions.Clear();
+    int count = msg.ReadByte();
+    char option[160];
+    for (int i = 0; i < count && msg.BytesLeft > 0; i++)
+    {
+        msg.ReadString(option, sizeof(option));
+        g_voteOptions.PushString(option);
+    }
+    if (g_voteOpen) WriteVoteOptions();
+    return Plugin_Continue;
+}
+
+public MRESReturn Detour_VoteStartPre(Address self, DHookParam p)
+{
+    if (g_voteOpen) CutShortVote();
+    g_voteOptions.Clear();
+    return MRES_Ignored;
+}
+
+public MRESReturn Detour_VoteStartPost(Address self, DHookParam p)
+{
+    if (!HaveRound() || !g_roundHumans || g_disabled) return MRES_Ignored;
+    g_voteStarted = GetEngineTime();
+    char ts[64], stmt[600];
+    Ts(g_voteStarted, ts, sizeof(ts));
+    Format(g_voteKey, sizeof(g_voteKey),
+           "(SELECT vote_id FROM map_votes WHERE map_run_id = (SELECT map_run_id FROM rounds WHERE round_id = (SELECT id FROM r)) AND started_at = %s)", ts);
+    Format(stmt, sizeof(stmt),
+           " INSERT INTO map_votes (map_run_id, started_at) SELECT map_run_id, %s FROM rounds WHERE round_id = (SELECT id FROM r) ON CONFLICT DO NOTHING", ts);
+    AddStmt(stmt);
+    g_voteOpen = true;
+    if (g_voteOptions.Length > 0) WriteVoteOptions();
+    return MRES_Ignored;
+}
+
+void WriteVoteOptions()
+{
+    char option[160], map[160], mode[64], qmap[340], qmode[140], values[STMT_MAX / 2] = "", stmt[STMT_MAX];
+    for (int i = 0; i < g_voteOptions.Length; i++)
+    {
+        g_voteOptions.GetString(i, option, sizeof(option));
+        int space = FindCharInString(option, ' ', true);
+        if (space <= 0) continue;
+        strcopy(map, space + 1 < sizeof(map) ? space + 1 : sizeof(map), option);
+        strcopy(mode, sizeof(mode), option[space + 1]);
+        if (map[0] == '\0' || mode[0] == '\0') continue;
+        Quote(map, qmap, sizeof(qmap));
+        Quote(mode, qmode, sizeof(qmode));
+        Format(stmt, sizeof(stmt), "INSERT INTO v2_maps (map_name) VALUES (%s) ON CONFLICT DO NOTHING", qmap);
+        AddPlain(stmt);
+        Format(stmt, sizeof(stmt), "INSERT INTO game_modes (game_mode) VALUES (%s) ON CONFLICT DO NOTHING", qmode);
+        AddPlain(stmt);
+        if (strlen(values) + strlen(qmap) + strlen(qmode) + 32 >= sizeof(values)) break;
+        Format(values, sizeof(values), "%s%s(%d,%s,%s)", values, values[0] ? "," : "", i, qmap, qmode);
+    }
+    g_voteOptions.Clear();
+    if (values[0] == '\0') return;
+    Format(stmt, sizeof(stmt),
+           ", k AS (SELECT %s AS id) INSERT INTO map_vote_options (vote_id, option_index, map_name, game_mode) SELECT k.id, v.i, v.m, v.g FROM k, (VALUES %s) v(i, m, g) WHERE k.id IS NOT NULL ON CONFLICT DO NOTHING",
+           g_voteKey, values);
+    AddStmt(stmt);
+}
+
+public MRESReturn Detour_VoteRegister(Address self, DHookParam p)
+{
+    if (!g_voteOpen || p.IsNull(1)) return MRES_Ignored;
+    int client = p.Get(1), option = p.Get(2);
+    if (!IsHuman(client)) return MRES_Ignored;
+    NotePlayer(g_sid[client]);
+    char ts[64], stmt[1400];
+    Ts(GetEngineTime(), ts, sizeof(ts));
+    if (option < 0)
+    {
+        // A special option (this map again, random, ...): a row with no map, so the ballot can name it.
+        Format(stmt, sizeof(stmt),
+               ", k AS (SELECT %s AS id) INSERT INTO map_vote_options (vote_id, option_index) SELECT id, %d FROM k WHERE id IS NOT NULL ON CONFLICT DO NOTHING",
+               g_voteKey, option);
+        AddStmt(stmt);
+    }
+    // Only for an option that was recorded: a ballot never fails the flush.
+    Format(stmt, sizeof(stmt),
+           ", k AS (SELECT %s AS id) INSERT INTO map_vote_ballots (vote_id, option_index, steam_id, voted_at) SELECT k.id, %d, %s, %s FROM k WHERE EXISTS (SELECT 1 FROM map_vote_options o WHERE o.vote_id = k.id AND o.option_index = %d) ON CONFLICT DO NOTHING",
+           g_voteKey, option, g_sid[client], ts, option);
+    AddStmt(stmt);
+    return MRES_Ignored;
+}
+
+public MRESReturn Detour_VoteEnd(Address self, DHookParam p)
+{
+    if (!g_voteOpen) return MRES_Ignored;
+    int winner = p.Get(1);
+    char result[16], option[16] = "NULL", ts[64], stmt[900];
+    if (winner >= 0)
+    {
+        strcopy(result, sizeof(result), "map");
+        IntToString(winner, option, sizeof(option));
+    }
+    else if (winner == -1) strcopy(result, sizeof(result), "same_map");
+    else if (winner == -4) strcopy(result, sizeof(result), "no_votes");
+    else
+    {
+        // Not seen on the test server: left open, closed as cut_short at map end.
+        LogMessage("[STATS2] Map vote ended with unknown result %d", winner);
+        return MRES_Ignored;
+    }
+    g_voteOpen = false;
+    Ts(GetEngineTime(), ts, sizeof(ts));
+    Format(stmt, sizeof(stmt),
+           " UPDATE map_votes SET ended_at = %s, result = '%s', winner_option = %s WHERE vote_id = %s AND result IS NULL",
+           ts, result, option, g_voteKey);
+    AddStmt(stmt);
+    return MRES_Ignored;
+}
+
+void CutShortVote()
+{
+    if (!g_voteOpen) return;
+    g_voteOpen = false;
+    if (!HaveRound()) return;
+    char stmt[600];
+    Format(stmt, sizeof(stmt), " UPDATE map_votes SET result = 'cut_short' WHERE vote_id = %s AND result IS NULL", g_voteKey);
+    AddStmt(stmt);
+}
+
+// ---------------------------------------------------------------------------------------------------
+// !fb: free-text feedback with where the player stood and looked.
+
+public Action Cmd_Feedback(int client, int args)
+{
+    if (client < 1) return Plugin_Handled;
+    if (!IsHuman(client) || g_disabled)
+    {
+        ReplyToCommand(client, "[SM] Feedback can't be recorded right now.");
+        return Plugin_Handled;
+    }
+    char body[512];
+    GetCmdArgString(body, sizeof(body));
+    StripQuotes(body);
+    TrimString(body);
+    if (body[0] == '\0')
+    {
+        ReplyToCommand(client, "[SM] Usage: !fb <your feedback about this map or round>");
+        return Plugin_Handled;
+    }
+    float now = GetEngineTime();
+    if (g_fbLast[client] > 0.0 && now - g_fbLast[client] < 30.0)
+    {
+        ReplyToCommand(client, "[SM] Please wait a little before sending more feedback.");
+        return Plugin_Handled;
+    }
+    g_fbLast[client] = now;
+    // At most 256 bytes (so at most 256 characters), cut on a UTF-8 character boundary.
+    if (strlen(body) > 256)
+    {
+        int cut = 256;
+        while (cut > 0 && (body[cut] & 0xc0) == 0x80) cut--;
+        body[cut] = '\0';
+    }
+    char qbody[1100], ts[64], pos[160] = "NULL, NULL, NULL, NULL, NULL", stmt[1500];
+    Quote(body, qbody, sizeof(qbody));
+    Ts(now, ts, sizeof(ts));
+    if (IsPlayerAlive(client) && GetClientTeam(client) >= TEAM_SECURITY)
+    {
+        float o[3], a[3];
+        GetClientAbsOrigin(client, o);
+        GetClientEyeAngles(client, a);
+        float pitch = a[0] > 180.0 ? a[0] - 360.0 : a[0];
+        Format(pos, sizeof(pos), "%.1f, %.1f, %.1f, %.1f, %.1f", o[0], o[1], o[2], a[1], pitch);
+    }
+    NotePlayer(g_sid[client]);
+    if (HaveRound() && g_roundHumans)
+    {
+        Format(stmt, sizeof(stmt),
+               " INSERT INTO player_feedback (steam_id, at, round_id, x, y, z, yaw, pitch, body) SELECT %s, %s, id, %s, %s FROM r ON CONFLICT DO NOTHING",
+               g_sid[client], ts, pos, qbody);
+        AddStmt(stmt);
+    }
+    else
+    {
+        Format(stmt, sizeof(stmt),
+               "INSERT INTO player_feedback (steam_id, at, round_id, x, y, z, yaw, pitch, body) VALUES (%s, %s, NULL, %s, %s) ON CONFLICT DO NOTHING",
+               g_sid[client], ts, pos, qbody);
+        AddPlain(stmt);
+    }
+    ReplyToCommand(client, "[SM] Thanks, your feedback was recorded.");
+    return Plugin_Handled;
 }

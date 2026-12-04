@@ -421,3 +421,81 @@ func TestIntegrationHTTP(t *testing.T) {
 		t.Errorf("lifetime list has a window")
 	}
 }
+
+// TestIntegrationIssue113 checks what issue #113 added (stats_14): map votes, retention, capture
+// times, stuck bots, defender spawn times, objective time and friendly damage by cause.
+func TestIntegrationIssue113(t *testing.T) {
+	s := integrationStore(t)
+	ctx := context.Background()
+
+	maps, _ := must2(s.ListMaps(ctx, "vote_share", 50, 0))(t)
+	eq(t, "most voted map", maps[0].MapName, "sinjar")
+	eq(t, "sinjar vote share", val(maps[0].VoteShare), 100.0)
+	eq(t, "sinjar offered (the vote nobody voted in is left out)", maps[0].TimesOffered, int64(1))
+	eq(t, "sinjar chosen", maps[0].TimesChosen, int64(1))
+
+	m := must(s.GetMap(ctx, "ministry", 10))(t)
+	eq(t, "ministry vote share", val(m.VoteShare), 0.0)
+	eq(t, "ministry retention: bravo stayed, delta left", val(m.Retention), 50.0)
+	eq(t, "preference buckets", len(m.Preference), 2)
+	eq(t, "first bucket", m.Preference[0].Players, "all")
+	eq(t, "second bucket", m.Preference[1].Players, "1-8")
+	eq(t, "objective rows (mode, point)", len(m.ObjectiveTimes), 2)
+	eq(t, "point A completed", m.ObjectiveTimes[0].Completed, int64(2))
+	eq(t, "point A median capture", val(m.ObjectiveTimes[0].MedianCaptureSeconds), 120.0)
+	eq(t, "point A interruptions", val(m.ObjectiveTimes[0].MeanInterruptions), 0.5)
+	eq(t, "point A attackers alive", val(m.ObjectiveTimes[0].MeanAttackersAlive), 4.0)
+	eq(t, "cache has no capture time", m.ObjectiveTimes[1].MedianCaptureSeconds, (*float64)(nil))
+	eq(t, "stuck spells", len(m.StuckPositions), 1)
+	eq(t, "stuck seconds", m.StuckPositions[0].Seconds, 20.0)
+	eq(t, "stuck x", m.StuckPositions[0].X, 100.0)
+	eq(t, "median defender spawn time", val(m.MedianDefenderSpawnSeconds), 15.0)
+
+	run := must(s.GetMapRun(ctx, 1))(t)
+	eq(t, "votes", len(run.Votes), 2)
+	eq(t, "first vote", val(run.Votes[0].Result), "no_votes")
+	eq(t, "second vote winner", val(run.Votes[1].WinnerMap), "sinjar")
+	eq(t, "humans present", run.Votes[1].HumansPresent, int64(3))
+	eq(t, "voters", run.Votes[1].Voters, int64(2))
+	eq(t, "options", len(run.Votes[1].Options), 3)
+	eq(t, "special option first", run.Votes[1].Options[0].Index, int64(-1))
+	eq(t, "special option has no map", run.Votes[1].Options[0].MapName, (*string)(nil))
+	eq(t, "sinjar votes (alpha's last choice counts)", run.Votes[1].Options[1].Votes, int64(2))
+	eq(t, "ministry votes", run.Votes[1].Options[2].Votes, int64(0))
+	if run.Retention == nil {
+		t.Fatal("run 1 retention is null")
+	}
+	eq(t, "stayed", run.Retention.Stayed, int64(1))
+	eq(t, "left", run.Retention.Left, int64(1))
+	eq(t, "joined", run.Retention.Joined, int64(1))
+	eq(t, "next run", val(run.Retention.NextMapRunID), int64(2))
+	eq(t, "no retention before the next map", must(s.GetMapRun(ctx, 2))(t).Retention, (*MapRunRetention)(nil))
+
+	r := must(s.GetRound(ctx, 1))(t)
+	var starts, interrupts int
+	for _, e := range r.Timeline {
+		switch e.Type {
+		case "capture_start":
+			starts++
+		case "capture_interrupted":
+			interrupts++
+			eq(t, "attackers alive at the interruption", val(e.AttackersAlive), int64(3))
+		case "objective":
+			eq(t, "attackers alive at the capture", val(e.AttackersAlive), int64(4))
+		}
+	}
+	eq(t, "capture starts", starts, 2)
+	eq(t, "capture interruptions", interrupts, 1)
+
+	players, _ := must2(s.ListPlayers(ctx, nil, "objective_time", "", 50, 0))(t)
+	eq(t, "most objective time", players[0].SteamID, "76561198000000001")
+	eq(t, "objective seconds", players[0].ObjectiveSeconds, int64(110))
+	in := must(s.GetPlayer(ctx, &Window{Since: day("2026-11-25T17:16:00Z"), Until: day("2026-11-26T00:00:00Z")}, bravo))(t)
+	eq(t, "objective seconds in a window", in.ObjectiveSeconds, int64(15))
+
+	tks, _ := must2(s.ListTeamKills(ctx, nil, "friendly_damage", 50, 0))(t)
+	eq(t, "most friendly damage", tks[0].SteamID, "76561198000000001")
+	eq(t, "gunfire", tks[0].FriendlyDamageGunfire, int64(40))
+	eq(t, "explosives", tks[0].FriendlyDamageExplosives, int64(30))
+	eq(t, "cache", tks[0].FriendlyDamageCache, int64(50))
+}

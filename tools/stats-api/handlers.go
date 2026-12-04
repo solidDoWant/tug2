@@ -109,7 +109,7 @@ func (in SteamIDInput) steamID() (int64, error) {
 }
 
 type ListPlayersInput struct {
-	Sort string `query:"sort" default:"score" enum:"score,kills,deaths,kd,assists,wins,play_time,accuracy,revives,heals,caps,headshot_kills,killstreak,last_seen" doc:"Column to order by, descending. accuracy ranks players with at least 500 shots by enemy hit rate; everyone else follows. killstreak is lifetime only (no order with a window)."`
+	Sort string `query:"sort" default:"score" enum:"score,kills,deaths,kd,assists,wins,play_time,accuracy,revives,heals,caps,headshot_kills,killstreak,last_seen,objective_time" doc:"Column to order by, descending. accuracy ranks players with at least 500 shots by enemy hit rate; everyone else follows. killstreak is lifetime only (no order with a window). objective_time is seconds in the active objective's zone."`
 	Name string `query:"name" maxLength:"128" doc:"Only players whose current in-game name contains this text (case-insensitive, literal)."`
 	PageInput
 	PeriodInput
@@ -170,7 +170,7 @@ type WeaponPlayersOutput struct {
 }
 
 type ListMapsInput struct {
-	Sort string `query:"sort" default:"rounds" enum:"rounds,play_time,last_played,win_rate" doc:"Order by rounds, play time, most recent play, or win rate (maps without results last); descending."`
+	Sort string `query:"sort" default:"rounds" enum:"rounds,play_time,last_played,win_rate,vote_share,retention" doc:"Order by rounds, play time, most recent play, win rate (maps without results last), share of map-vote votes when offered, or the share of players who stayed after it; descending."`
 	PageInput
 }
 
@@ -180,7 +180,7 @@ type MapsOutput struct {
 
 type MapInput struct {
 	MapName        string `path:"map_name" example:"ministry" maxLength:"128" doc:"Map name."`
-	LimitPositions int    `query:"limit_positions" default:"2000" minimum:"0" maximum:"10000" doc:"How many recent kill positions to return."`
+	LimitPositions int    `query:"limit_positions" default:"2000" minimum:"0" maximum:"10000" doc:"How many recent kill positions, and stuck-bot positions, to return."`
 }
 
 type MapOutput struct {
@@ -231,7 +231,7 @@ type MedicsOutput struct {
 }
 
 type ListTeamKillsInput struct {
-	Sort string `query:"sort" default:"team_kills" enum:"team_kills,team_killed,forgiven" doc:"Order by team kills given, taken, or forgiven; descending."`
+	Sort string `query:"sort" default:"team_kills" enum:"team_kills,team_killed,forgiven,friendly_damage" doc:"Order by team kills given, taken, or forgiven, or by damage dealt to teammates; descending."`
 	PageInput
 	PeriodInput
 }
@@ -285,9 +285,9 @@ func (s *Server) register(api huma.API) {
 	huma.Register(api, op("list-weapons", "/weapons", "Weapons across all players", "weapons"), s.listWeapons)
 	huma.Register(api, op("get-weapon-players", "/weapons/{weapon_name}", "Top players with one weapon", "weapons"), s.getWeaponPlayers)
 	huma.Register(api, op("list-maps", "/maps", "Per-map rounds, results and play time", "maps"), s.listMaps)
-	huma.Register(api, op("get-map", "/maps/{map_name}", "One map with recent runs and kill positions", "maps"), s.getMap)
+	huma.Register(api, op("get-map", "/maps/{map_name}", "One map with recent runs, kill and stuck-bot positions, votes and capture times", "maps"), s.getMap)
 	huma.Register(api, op("list-map-runs", "/map-runs", "Map runs, newest first", "maps"), s.listMapRuns)
-	huma.Register(api, op("get-map-run", "/map-runs/{id}", "One map run with its rounds and scoreboard", "maps"), s.getMapRun)
+	huma.Register(api, op("get-map-run", "/map-runs/{id}", "One map run with its rounds, scoreboard, end-of-map votes and who stayed", "maps"), s.getMapRun)
 	huma.Register(api, op("get-round", "/rounds/{id}", "One round with its timeline", "maps"), s.getRound)
 	huma.Register(api, op("list-bots", "/bots", "Bots ranked by kills of players", "bots"), s.listBots)
 	huma.Register(api, op("get-bot-weapons", "/bots/{bot_name}/weapons", "A bot's kills per weapon", "bots"), s.getBotWeapons)
