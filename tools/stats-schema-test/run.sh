@@ -6,7 +6,10 @@
 # test.sql seeds old and v2 data as the plugins would and checks the views' arithmetic, and
 # plugin_sql.sql replays two of gg2_stats2's flushes statement for statement, and results.sql checks
 # the per-round results cache, and
-# theaters.sql records test's theaters as gg2_stats2 sends them (theater_doc.py builds the same JSON).
+# theaters.sql records test's theaters as gg2_stats2 sends them (theater_doc.py builds the same JSON),
+# and names.sql upserts localised names as gg2_stats2 does and checks the discord-bot role can read them,
+# and maps.sql records nav floor plans and objective layouts as gg2_stats2 does, and traces.sql checks
+# issue #113's votes, retention, map preference, stuck bots, trace index and mapgen_* views.
 #
 #   tools/stats-schema-test/run.sh             # a new database; needs docker and psql
 #   tools/stats-schema-test/run.sh <git-ref>   # an upgrade: lay out and seed the database with
@@ -14,6 +17,8 @@
 #
 # The upgrade form checks that every stats view returns exactly what it did before the upgrade
 # (e.g. phase 3 to phase 4, whose stats_00_legacy_rename.sql renames tables under live data).
+#
+# Upgrades from an earlier release are tested by upgrade.sh.
 #
 # The database runs in a non-UTC zone on purpose: the old tables hold local wall-clock time.
 set -euo pipefail
@@ -35,6 +40,7 @@ for _ in $(seq 60); do psql "$ADMIN dbname=postgres" -Atc 'select 1' > /dev/null
 
 psql "$ADMIN dbname=postgres" -q -v ON_ERROR_STOP=1 <<'EOF'
 CREATE ROLE "insurgency-test" LOGIN PASSWORD 't';
+CREATE ROLE "discord-bot" NOLOGIN;
 CREATE DATABASE "sourcemod-insurgency-stats";
 EOF
 psql "$ADMIN dbname=sourcemod-insurgency-stats" -q -v ON_ERROR_STOP=1 <<'EOF'
@@ -50,7 +56,7 @@ OLD=(firesupport d_dy_pull_rag gg2_bot_smoke_suppress gg2_forceretry gg2_fuckyea
      gg2_medic_tracker gg2_messages gg2_mstats2 gg2_mstats2_shots gg2_mstats2_history gg2_teamkill map_logger)
 
 # Boots twice the way test's database-migrations.cfg orders the files: stats_00 (if any), the old
-# schema files, the other stats files. stats_12_retire_old.sql takes write access to the old tables
+# schema files, the other stats files. stats_15_retire_old.sql takes write access to the old tables
 # away, so it runs separately, after the seed.
 boot_twice() {   # <dir>
     local dir=$1 pass f size
@@ -62,7 +68,7 @@ boot_twice() {   # <dir>
             OLD_TABLES=$(psql "$USER_DB" -Atc "SELECT string_agg(relname, ',') FROM pg_class
                 WHERE relnamespace = current_schema()::regnamespace AND relkind IN ('r', 'v')")
         fi
-        for f in $(cd "$dir" && ls stats_*.sql | grep -v 'stats_00_legacy_rename\|stats_12_retire_old'); do
+        for f in $(cd "$dir" && ls stats_*.sql | grep -v 'stats_00_legacy_rename\|stats_15_retire_old'); do
             size=$(wc -c < "$dir/$f")
             # DatabaseMigrator refuses a file over MAX_SQL_FILE_SIZE.
             if (( size > 1048576 )); then echo "FAIL: $f is $size bytes (migrator max 1048576)"; exit 1; fi
@@ -123,6 +129,29 @@ else
         | psql "$USER_DB" -q -v ON_ERROR_STOP=1 -f - > /dev/null
     echo "theaters: ok"
     rm -rf "$TMP"
+    # Map floor plans and objective layouts (stats_13_maps.sql), as gg2_stats2 writes them.
+    psql "$USER_DB" -q -v ON_ERROR_STOP=1 -f maps.sql > /dev/null
+    echo "maps: ok"
+    # Issue #113 (stats_14_traces.sql): votes, retention, map preference, stuck bots, the trace index, mapgen views.
+    psql "$USER_DB" -q -v ON_ERROR_STOP=1 -f traces.sql > /dev/null
+    echo "traces: ok"
+    # Localised names (stats_12_names.sql), then the bot's grants as DatabaseMigrator applies them last.
+    psql "$USER_DB" -q -v ON_ERROR_STOP=1 -f names.sql > /dev/null
+    apply "$SQL_DIR" discord_bot_grants.sql
+    if [ "$(psql "$ADMIN dbname=sourcemod-insurgency-stats" -Atc "SELECT has_table_privilege('discord-bot', '\"insurgency-test\".localised_names', 'SELECT')")" != t ]; then
+        echo "FAIL: discord-bot cannot read localised_names"; exit 1
+    fi
+    echo "names: ok"
+    # The bot reads the issue #113 tables, but not player feedback or the mapgen_* views.
+    for t in map_votes bot_stuck_spells v_map_preference; do
+        [ "$(psql "$ADMIN dbname=sourcemod-insurgency-stats" -Atc "SELECT has_table_privilege('discord-bot', '\"insurgency-test\".$t', 'SELECT')")" = t ] \
+            || { echo "FAIL: discord-bot cannot read $t"; exit 1; }
+    done
+    for t in player_feedback mapgen_hits mapgen_sessions; do
+        [ "$(psql "$ADMIN dbname=sourcemod-insurgency-stats" -Atc "SELECT has_table_privilege('discord-bot', '\"insurgency-test\".$t', 'SELECT')")" = f ] \
+            || { echo "FAIL: discord-bot can read $t"; exit 1; }
+    done
+    echo "bot grants: ok"
     # A boot recomputes rounds cached by an older definition (results.sql marked two).
     apply "$SQL_DIR" stats_03_results.sql
 fi
@@ -138,13 +167,13 @@ fi
 
 # Phase 4: the old tables become read-only to their owner (twice: every boot re-runs it), the views
 # still read them, and the old schema files' DDL still applies.
-if [ -f "$SQL_DIR/stats_12_retire_old.sql" ]; then
-    apply "$SQL_DIR" stats_12_retire_old.sql
-    apply "$SQL_DIR" stats_12_retire_old.sql
+if [ -f "$SQL_DIR/stats_15_retire_old.sql" ]; then
+    apply "$SQL_DIR" stats_15_retire_old.sql
+    apply "$SQL_DIR" stats_15_retire_old.sql
     boot_twice "$SQL_DIR" > /dev/null
     psql "$USER_DB" -q -v ON_ERROR_STOP=1 -c 'SELECT count(*) FROM v_player_lifetime' > /dev/null
     if psql "$USER_DB" -q -c 'INSERT INTO player_stats (steam_id) VALUES ($$76561198000000099$$)' 2> /dev/null; then
-        echo "FAIL: the old tables still accept writes after stats_12_retire_old.sql"; exit 1
+        echo "FAIL: the old tables still accept writes after stats_15_retire_old.sql"; exit 1
     fi
 fi
 echo "OK"

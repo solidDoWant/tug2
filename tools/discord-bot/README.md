@@ -3,7 +3,7 @@
 A Discord bot that answers questions about the game servers in plain English,
 and helps players file bug reports and feature requests on GitHub. It uses a
 Claude model with a fixed set of tools; the model can only read stats, query
-server state, search and read issues, and draft issues. Filing an issue always needs
+server state, suggest loadouts, search and read issues, and draft issues. Filing an issue always needs
 the reporter to press **Confirm**.
 
 ## What it does
@@ -46,6 +46,94 @@ the reporter to press **Confirm**.
   the Source server query (A2S) on the game port, so it needs no RCON password.
   Round and objective are parsed from the hostname that `gg2_hostname_rounds`
   writes for the server browser, so that plugin must be running.
+- **Loadout suggestions:** "best medic loadout", "a good cheap sniper build
+  for Ministry", "something underrated for support", "a long-range kit", "a
+  random kit on test". The `suggest_loadout` tool only makes loadouts the class
+  could actually buy on that server and mode: items it is sold, weapons that
+  fit the slots its gear gives, attachments that fit the weapon and each other,
+  all within the starting supply or a budget. The rules are the theater the
+  server last ran in that mode, as `gg2_stats2` recorded it
+  (`stats_11_theaters.sql`, issue #87), so a theater change reaches the bot at
+  the next map with no rebuild. [`loadouts.go`](loadouts.go) lists which rules
+  are read and which assumed. Free cosmetic attachments (skins) are never
+  suggested.
+
+  Which valid loadout it picks comes from play. [`loadoutstats.go`](loadoutstats.go)
+  reads it:
+  - Every spawn's loadout (`spawn_items`, `spawn_upgrades`) is a life, which
+    lasts until the death, the next spawn or the round's end.
+  - Each life gets six measures: enemy kills, time alive, damage dealt,
+    objective captures, revives and heals given, and team kills. Each is divided
+    by that player's own average, so an item gets no credit for the player who
+    carries it.
+  - Lives are weighted by age (60-day half-life).
+  - An item's lives from before its theater definition last changed are left
+    out (a cost, rate of fire or magazine change starts its record afresh).
+  - Lives are summed for the mode, the class, the class on maps of one
+    engagement range, and the class on one map. A map's range is close, medium
+    or long, from the median distance of player kills there.
+
+  [`loadoutmodel.go`](loadoutmodel.go) fits the model:
+  - Weapons and gear are rated by a ridge regression over all items together,
+    with an intercept. An item carried alongside a good one doesn't take its
+    credit, and one everyone carries doesn't take the baseline. Attachments are
+    rated against their weapon's lives.
+  - Each scope is shrunk toward the one above it, using only its own lives, so
+    a few lives move little and nothing counts twice.
+  - Items used by fewer than 3 players count as no data, and their stats aren't
+    shown.
+  - `focus` picks which measures count: balanced (default) weighs them all,
+    with revives and heals counting most for medics; or kills, survival,
+    damage, objectives or teamwork alone.
+  - `pick` is best (default), popular, underrated or random. Popularity is only
+    a bounded tie-breaker in best.
+  - Each suggestion is the best of 40 candidates under one Thompson draw from
+    every item's uncertainty. Asking again gives something else, and untested
+    items are tried now and then. `variety` scales the draws.
+  - A budget below the starting supply, or a cheap build, makes cheaper items
+    win near-ties.
+
+  The stats cover the last 120 days. They are read in one query (20 s limit)
+  and cached for an hour per server and mode, refreshed in the background. If
+  they can't be read, the picks ignore them and say so.
+
+  `check_loadout` takes a loadout someone describes, with items by name in
+  part. It reports whether the class can buy it, its cost and each item's
+  stats. It also lists the single changes the model rates best (swap or drop
+  a weapon, gear item or attachment), each with its estimated gain and new
+  cost.
+
+  Item and class names are the game's English names. `gg2_stats2` records them
+  from the server's own localisation files into `localised_names`
+  (`stats_12_names.sql`). Where a name is missing, the bot shows a tidied
+  theater name. Nothing about items is built into the bot.
+
+  With `loadout_codes` set for a server (see below), each loadout also gets a
+  code. Players type `!loadcode <code>` in game to buy it for their current
+  class (LoadoutSaverSlots' `sm_loadcode`; knives aren't in codes). The bot
+  never applies anything itself.
+
+  Suggestions are text only, and the bot never ties them to a player. The
+  tools are offered wherever `query_stats` is (`STATS_DB_URL` plus a server's
+  `stats_db_schema`). A server that hasn't recorded a theater yet says so.
+
+  **Checking the model** (`loadout-backtest`): fits the model on older lives
+  and tests it on the most recent ones it hasn't seen, for several ridge
+  strengths and half-lives. For each setting it reports the rank correlation
+  of predicted and actual results (0 is no better than chance) and the actual
+  result by fifth of prediction. Use it to tell whether "best" beats random,
+  and to choose `ridgeLambda` and `loadoutHalfLifeDays` once there is data.
+  It only reads, but runs long queries, so run it off-peak:
+
+  ```sh
+  STATS_DB_URL=... discord-bot loadout-backtest -schema public -mode checkpoint \
+    -test-days 21 -train-days 120 -lambda 5,10,30,100 -half-life 30,60,120
+  ```
+- **Map heatmaps:** "where do people die on Ministry?", "where do bots kill
+  us from on mountain lake?", "kill lines at B last week". `map_heatmap` draws
+  where things happened over the map's floor plan, with its objectives and
+  spawn zones, and posts the image below the reply with buttons to switch
+  layers. See [Map heatmaps](#map-heatmaps).
 - **Using the API:** gives people links to the public stats API, its docs and
   curl examples. These come from a built-in endpoint reference that a test
   checks against the stats API's OpenAPI spec, so the bot doesn't invent
@@ -503,6 +591,53 @@ Times are converted from the database's local wall-clock time to UTC.
 The pool holds one connection, on top of `query_stats`'s two, and the role's
 `CONNECTION LIMIT` covers both, so it has to allow at least three.
 
+## Map heatmaps
+
+`map_heatmap` draws one map of where things happened in a server's games, as
+a PNG posted in its own message after the reply. Everything comes from the
+stats database ([`stats_13_maps.sql`](../../plugins/sourcemod/configs/sql-init-scripts/pgsql/stats_13_maps.sql)),
+so the bot needs no map files and no rebuild when maps change:
+
+- **The floor plan** is the map's nav mesh (the areas bots walk on), which
+  `gg2_stats2` records the first time a map version loads
+  (`map_versions`, `map_nav_areas`). Lighter areas are higher. A map that
+  hasn't loaded since then can't be drawn yet, and the tool says so.
+- **Objectives and spawn zones** come from the map's objective file, recorded
+  for each map and mode when the map loads (`objective_layouts`), so a map
+  shows them before anyone has played it. They are lettered in play order;
+  in outpost and survival they are the possible locations the game picks
+  among. Spawn zones are where players resupply, tagged with the objective
+  being attacked while each is active (survival spawns on the nav mesh and
+  has none).
+- **The heat** is one of: where bots were killed by players, where players
+  died, where players or bots stood when they killed, damage players took
+  (deaths plus hits they survived), or where explosives went off. Colour
+  always says whose position it is: orange for bots, cyan for players, gold
+  for explosions. Only one heat is drawn at a time; two blended hues read as
+  neither.
+- **Overlays:** player deaths as rings, killer-to-victim lines (grouped into
+  flows between ~20 m areas above 100 kills), and player deaths outlined over
+  a bots' heat.
+- **Views:** a single heat, two side by side (`view=compare`), or a difference
+  map of where players die more or less than their share of the map's kills
+  (`view=difference`; noisy until a map has a few hundred player deaths).
+- **Filters:** period, game mode, a player (SteamID from `find_players`), a
+  weapon, and in checkpoint the objective phase: while attacking A, B, ... or
+  during counterattacks, from each round's capture and counterattack times.
+
+The model gets counts back (totals per kind, and events within 25 m of each
+objective) for a short text answer; it never sees the image, so images cost
+no tokens.
+
+**Buttons.** The image's message has toggles for objectives, spawn zones,
+player-death rings, kill lines and death outlines, a menu for what the heat
+shows, and in checkpoint one for the objective phase. The asker's clicks
+redraw the message for everyone; anyone else's give them a copy only they
+can see, with its own buttons. Each component's ID carries the image's whole
+state (`hm:<request>:<s|e>:<state>:<action>`), and the request's data (read
+once, in one query batch with an 8 s limit) stays in memory for 6 hours, at
+most 40 requests. A click after that, or after a restart, gets "ask again".
+
 ## Deployment: run exactly one replica
 
 Run **one** replica, and in Kubernetes use the `Recreate` strategy rather
@@ -517,8 +652,9 @@ doesn't help a bot that lives in one server.
 
 One replica is enough: the bot spends nearly all its time waiting on the
 model, and `MAX_CONCURRENT_QUESTIONS` controls how many questions it answers
-at once. It keeps no state that a restart loses, apart from rate-limit counts
-and any answer in progress, so a crashed pod just needs restarting. Point the
+at once. It keeps no state that a restart loses, apart from rate-limit counts,
+any answer in progress and the data behind recent heatmaps' buttons, so a
+crashed pod just needs restarting. Point the
 liveness probe at `/livez` and readiness at `/readyz` on `HEALTH_ADDR`.
 
 ## Configuration
@@ -582,10 +718,15 @@ liveness probe at `/livez` and readiness at `/readyz` on `HEALTH_ADDR`.
     "public_stats_api_url": "https://test-stats.example.com",
     "query_address": "game.example.com:27001",
     "stats_db_schema": "insurgency-test",
-    "loadout_db_schema": "insurgency-test"
+    "loadout_db_schema": "insurgency-test",
+    "loadout_codes": true
   }
 ]
 ```
+
+- `loadout_codes` adds a `!loadcode` code to each suggested loadout. Set it
+  only once the server runs a LoadoutSaverSlots with `sm_loadcode`, or players
+  get an unknown command.
 
 - `stats_api_url` is the address the bot itself calls, typically in-cluster.
   It is never shown to users or to the model.

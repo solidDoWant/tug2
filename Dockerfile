@@ -593,12 +593,20 @@ RUN --mount=type=bind,source=./plugins/sourcemod,target=/plugin-source \
 
 FROM sourcemod-plugins-base AS sourcemod-plugins-gg2-stats2
 
-# Build gg2_stats2, the stats v2 recorder (issue #44), and ship its schema files: stats_*.sql for the
+# Build gg2_stats2, the stats v2 recorder (issue #44), and gg2_trace, which writes each round's trace for
+# insurgency-mapgen (issue #113; the trace-uploader sidecar uploads them), and ship gg2_stats2's schema
+# files: stats_*.sql for the
 # stats database and player_connections.sql for punitive-persistence. They are only applied on servers
 # whose database-migrations.cfg lists them; the plugin records nothing until the stats tables exist.
+# This repo's own localisation goes in too (clients get it through fastdl): the server never shows it,
+# but gg2_stats2 reads resource/ui/*english*.txt to record items' English names (localised_names).
 COPY plugins/sourcemod/gamedata/ /insurgency/addons/sourcemod/gamedata/
 RUN --mount=type=bind,source=./plugins/sourcemod,target=/plugin-source \
+    --mount=type=bind,source=./fastdl/src/localization,target=/localization-source \
     /sourcemod/addons/sourcemod/scripting/spcomp --include=/plugin-source/scripting/include  /plugin-source/scripting/gg2_stats2.sp -o /insurgency/addons/sourcemod/plugins/gg2_stats2.smx && \
+    /sourcemod/addons/sourcemod/scripting/spcomp --include=/plugin-source/scripting/include  /plugin-source/scripting/gg2_trace.sp -o /insurgency/addons/sourcemod/plugins/gg2_trace.smx && \
+    mkdir -p /insurgency/resource/ui && \
+    cp /localization-source/*.txt /insurgency/resource/ui/ && \
     mkdir -p /insurgency/addons/sourcemod/configs/sql-init-scripts/pgsql && \
     cp /plugin-source/configs/sql-init-scripts/pgsql/stats_*.sql /insurgency/addons/sourcemod/configs/sql-init-scripts/pgsql/ && \
     cp /plugin-source/configs/sql-init-scripts/pgsql/player_connections.sql /insurgency/addons/sourcemod/configs/sql-init-scripts/pgsql/ && \
@@ -761,6 +769,9 @@ COPY --from=gameserver-mods-metamod --chown=0:0 /insurgency /opt/insurgency-serv
 COPY --from=gameserver-mods-sourcemod --chown=0:0 /insurgency /opt/insurgency-server/insurgency/
 # TODO symlink this or configure source mod to write this elsewhere
 COPY --from=gameserver-builder --chown=1000:1000 --chmod=755 /empty-directory /opt/insurgency-server/insurgency/addons/sourcemod/logs
+# gg2_trace's spool (issue #113), shared with the trace-uploader sidecar through a volume. Made here,
+# owned by the server's user, so a fresh named volume mounted on it starts with that owner.
+COPY --from=gameserver-builder --chown=1000:1000 --chmod=755 /empty-directory /traces
 
 # Copy the default config
 COPY ["server config/base/", "/"]

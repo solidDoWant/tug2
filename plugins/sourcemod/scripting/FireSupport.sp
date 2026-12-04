@@ -57,7 +57,7 @@ char          distantArtillerySound[]    = "tug/arty_distant_1.wav";
 
 // Global forward for other plugins to hook fire support calls
 GlobalForward FireSupportCalledForward;
-GlobalForward StatsCallResultForward, StatsRefundForward;    // gg2_stats2 (include/gg2_stats.inc)
+GlobalForward StatsCallResultForward, StatsRefundForward, StatsShellForward;    // gg2_stats2 and gg2_trace (include/gg2_stats.inc)
 
 // Support type configuration
 enum struct SupportType
@@ -209,6 +209,7 @@ public void OnPluginStart()
 
     StatsCallResultForward = new GlobalForward("FireSupport_OnCallResult", ET_Ignore, Param_Cell, Param_String, Param_Array, Param_Cell, Param_String);
     StatsRefundForward     = new GlobalForward("FireSupport_OnRefund", ET_Ignore, Param_Cell);
+    StatsShellForward      = new GlobalForward("FireSupport_OnShell", ET_Ignore, Param_Cell, Param_String, Param_Cell);
 
     // Load translations
     LoadTranslations("firesupport.phrases");
@@ -1370,6 +1371,12 @@ public Action Timer_LaunchMissile(Handle timer, DataPack pack)
         if (rocket > 0 && IsValidEntity(rocket))
         {
             gActiveRockets.Push(EntIndexToEntRef(rocket));
+
+            Call_StartForward(StatsShellForward);
+            Call_PushCell(client);
+            Call_PushString(gSupportTypes[supportType].weapon);
+            Call_PushCell(rocket);
+            Call_Finish();
 
             // Store fire support info for this rocket to track kill counts
             DataPack rocketInfo = new DataPack();

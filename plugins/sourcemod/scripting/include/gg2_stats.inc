@@ -77,9 +77,43 @@ forward void FireSupport_OnCallResult(int client, const char[] supportType, cons
 forward void FireSupport_OnRefund(int client);
 
 /**
+ * A shell of an accepted strike was fired (FireSupport). Where it lands is where the projectile is
+ * when it is destroyed (gg2_trace's fire_support_impact).
+ *
+ * @param client        Caller.
+ * @param supportType   Strike type, as in FireSupport_OnCallResult.
+ * @param projectile    The shell's entity index.
+ */
+forward void FireSupport_OnShell(int client, const char[] supportType, int projectile);
+
+/**
  * A team kill victim forgave their killer (gg2_teamkill).
  *
  * @param victim        Client who forgave.
  * @param attacker      Client forgiven.
  */
 forward void TeamKill_OnForgiven(int victim, int attacker);
+
+/**
+ * gg2_trace is recording this round's trace (issue #113): raised when the freeze ends
+ * (round_freeze_end), once gg2_stats2 has the round's key. gg2_stats2 keeps these values for the
+ * round's trace_rounds row, which it writes from Trace_OnRoundEnd.
+ *
+ * @param traceRound    The trace's random round id (32 hex digits).
+ * @param traceSession  The trace's random map run id.
+ * @param version       Trace format version.
+ * @param rateHz        Samples per second for people.
+ * @param botRateHz     Samples per second for bots.
+ */
+forward void Trace_OnRoundStart(const char[] traceRound, const char[] traceSession, int version, int rateHz, int botRateHz);
+
+/**
+ * gg2_trace finished a round's trace file with a person in it (a round without one is discarded and
+ * not announced); the trace-uploader takes it from here. Raised at round_end, map end or unload.
+ *
+ * @param traceRound    As in Trace_OnRoundStart.
+ * @param humans        People in the trace.
+ * @param bots          Bots in the trace.
+ */
+forward void Trace_OnRoundEnd(const char[] traceRound, int humans, int bots);
+

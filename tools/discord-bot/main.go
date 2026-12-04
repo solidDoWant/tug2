@@ -18,6 +18,15 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
+	// A command line tool, not the bot: loadoutbacktest.go.
+	if len(os.Args) > 1 && os.Args[1] == "loadout-backtest" {
+		if err := runLoadoutBacktest(ctx, os.Args[2:], os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "loadout-backtest:", err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	if err := run(ctx); err != nil {
 		slog.Error("fatal", "err", err)
 		os.Exit(1)

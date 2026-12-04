@@ -54,9 +54,28 @@ func (s *Store) ListMedics(ctx context.Context, w *Window, sort string, limit, o
 
 // teamKillSorts maps the /teamkills sort values to ORDER BY clauses.
 var teamKillSorts = map[string]string{
-	"team_kills":  "team_kills DESC NULLS LAST",
-	"team_killed": "team_killed DESC NULLS LAST",
-	"forgiven":    "forgiven DESC",
+	"team_kills":      "team_kills DESC NULLS LAST",
+	"team_killed":     "team_killed DESC NULLS LAST",
+	"forgiven":        "forgiven DESC",
+	"friendly_damage": "(friendly_damage_gunfire + friendly_damage_explosives + friendly_damage_cache) DESC",
+}
+
+// friendlyDamage is a query summing hits on teammates by cause, grouped by the given column of hits
+// (attacker_steam_id or weapon_name), in the window by hit_at. The cause is hits.inflictor: none is
+// gunfire or melee, obj_weapon_cache a cache blast, anything else an explosive.
+func friendlyDamage(w *Window, args *[]any, by string) string {
+	where := ""
+	if w != nil {
+		where = " AND " + w.bind(args)("hit_at")
+	}
+	return `SELECT ` + by + ` AS key,
+		       COALESCE(sum(damage) FILTER (WHERE inflictor IS NULL), 0)::bigint AS friendly_damage_gunfire,
+		       COALESCE(sum(damage) FILTER (WHERE inflictor IS NOT NULL AND inflictor <> 'obj_weapon_cache'), 0)::bigint AS friendly_damage_explosives,
+		       COALESCE(sum(damage) FILTER (WHERE inflictor = 'obj_weapon_cache'), 0)::bigint AS friendly_damage_cache
+		FROM hits
+		WHERE attacker_steam_id IS NOT NULL AND attacker_team = victim_team
+		  AND victim_steam_id IS DISTINCT FROM attacker_steam_id` + where + `
+		GROUP BY ` + by
 }
 
 // ListTeamKills returns a page of players with team kills given or taken,
@@ -75,13 +94,17 @@ func (s *Store) ListTeamKills(ctx context.Context, w *Window, sort string, limit
 	}
 	from := `
 		SELECT t.steam_id::text AS steam_id, p.name, t.kills, t.team_kills, t.team_killed,
-		       COALESCE(f.forgiven, 0) AS forgiven
+		       COALESCE(f.forgiven, 0) AS forgiven,
+		       COALESCE(d.friendly_damage_gunfire, 0) AS friendly_damage_gunfire,
+		       COALESCE(d.friendly_damage_explosives, 0) AS friendly_damage_explosives,
+		       COALESCE(d.friendly_damage_cache, 0) AS friendly_damage_cache
 		FROM (` + totals + `) t
 		LEFT JOIN v_players p ON p.steam_id = t.steam_id
 		LEFT JOIN (
 			SELECT attacker_steam_id AS steam_id, count(*) FILTER (WHERE forgiven) AS forgiven
 			FROM v_team_kills ` + tkFilter + ` GROUP BY attacker_steam_id
 		) f ON f.steam_id = t.steam_id
+		LEFT JOIN (` + friendlyDamage(w, &args, "attacker_steam_id") + `) d ON d.key = t.steam_id
 		WHERE COALESCE(t.team_kills, 0) > 0 OR COALESCE(t.team_killed, 0) > 0`
 	return page[TeamKillStats](ctx, s, from, args, order+", steam_id", limit, offset)
 }
@@ -93,8 +116,13 @@ func (s *Store) ListTeamKillWeapons(ctx context.Context, w *Window, limit, offse
 	if w != nil {
 		where = "WHERE " + w.bind(&args)("killed_at")
 	}
-	from := `SELECT weapon_name, count(*) AS team_kills, count(*) FILTER (WHERE forgiven) AS forgiven
-		FROM v_team_kills ` + where + ` GROUP BY weapon_name`
+	from := `SELECT k.weapon_name, k.team_kills, k.forgiven,
+		       COALESCE(d.friendly_damage_gunfire, 0) AS friendly_damage_gunfire,
+		       COALESCE(d.friendly_damage_explosives, 0) AS friendly_damage_explosives,
+		       COALESCE(d.friendly_damage_cache, 0) AS friendly_damage_cache
+		FROM (SELECT weapon_name, count(*) AS team_kills, count(*) FILTER (WHERE forgiven) AS forgiven
+		      FROM v_team_kills ` + where + ` GROUP BY weapon_name) k
+		LEFT JOIN (` + friendlyDamage(w, &args, "weapon_name") + `) d ON d.key = k.weapon_name`
 	return page[TeamKillWeaponStats](ctx, s, from, args, "team_kills DESC, weapon_name NULLS LAST", limit, offset)
 }
 

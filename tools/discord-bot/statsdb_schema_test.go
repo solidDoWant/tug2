@@ -322,6 +322,7 @@ func TestSchemaFromMigrations(t *testing.T) {
 	statsDB := migrateDatabase(t, ctx, adminURL, "statsmig", "insurgency-stats", nil)
 	stats, statsSchemas := botSchemaDoc(t, ctx, statsDB)
 	checkFindPlayers(t, ctx, adminURL, statsDB)
+	checkHeatmapData(t, ctx, statsDB)
 	// Main still has LoadoutSaver's legacy table, which must stay unreadable.
 	loadouts, _ := botSchemaDoc(t, ctx, migrateDatabase(t, ctx, adminURL, "loadoutmig", "loadoutsaver",
 		map[string][]string{"main": {"loadout_saver.sql"}, "test": {"loadout_saver.sql"}}))

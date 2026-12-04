@@ -7,7 +7,7 @@
 // stored: the views in stats_05..07.sql derive them. See stats_01_schema.sql for the tables.
 //
 // It replaced the old stats plugins (gg2_mstats2, gg2_medic_tracker, map_logger, gg2_connection_tracker),
-// whose tables are now read-only history (stats_12_retire_old.sql). It also shows players their score at
+// whose tables are now read-only history (stats_15_retire_old.sql). It also shows players their score at
 // round end, as gg2_mstats2 did.
 //
 // Writing:
@@ -20,11 +20,21 @@
 //     never a 32-bit float of a Unix time, which would be ~2 minutes coarse.
 //   - Connection errors are retried; anything else (a constraint the data broke) is logged with the
 //     query and dropped, since resending it can never succeed and would block every later flush.
+//   - SourceMod's pgsql driver never reconnects a handle: after a Postgres restart or failover every
+//     query on it fails with "no connection to the server". A lost connection is replaced (as
+//     gg2_mstats2 does), and flushes made meanwhile wait in g_pending, already keyed to their rounds,
+//     until it is back. Before this, one restart stopped all v2 recording until the next server boot.
 //   - A flush for a round that is over (its end, and anything after) ends with stats_refresh_round(), which
 //     recomputes the round's cached results (stats_03_results.sql) from everything written for it.
 //   - Recording is off until the stats_*.sql migrations have created the v2 tables in the server's
 //     schema (checked at connect and each map start), so a server that does not list them records
 //     nothing.
+//   - Once per map, the theater it runs (stats_11_theaters.sql) and the English text of the names that
+//     theater's items show players, read from the mounted localisation files (stats_12_names.sql).
+//     See "Theater capture" and "Localised names" below.
+//   - At map load, the map's floor plan from its nav mesh and the mode's objectives and spawn zones
+//     (stats_13_maps.sql), for the Discord bot's heatmaps. See "Map floor plan" and "Objective
+//     layouts" below.
 
 #pragma semicolon 1
 #pragma newdecls required
@@ -33,6 +43,7 @@
 #include <sourcemod>
 #include <sdktools>
 #include <sdkhooks>
+#include <dhooks>
 #include <classtemplate>
 #include <theateritems>
 #include <gg2_stats>
@@ -44,6 +55,9 @@
 #define MAX_BUFFERED   20000    // rows kept while the database is unreachable; older ones are dropped
 #define STMT_MAX       16000    // longest statement built (multi-row inserts are split to fit)
 #define RETRY_MAX      5
+#define RECONNECT_DELAY 10.0
+#define MAX_PENDING_STMTS 1500  // statements of flushes held while disconnected (~16 KB each); oldest dropped
+#define ADMIN_PENDING_MAX 200   // player_connections inserts held while disconnected
 
 #define TEAM_SPECTATOR 1
 #define TEAM_SECURITY  2
@@ -75,16 +89,18 @@ enum
     T_LEVELS,
     T_COUNTERATTACKS,
     T_HITS,
+    T_EXPLOSIONS,
     T_COUNT
 };
 
 char g_tableInsert[T_COUNT][] = {
-    "INSERT INTO kills (round_id, killed_at, victim_steam_id, victim_bot_name, victim_team, victim_bot_class_id, victim_x, victim_y, victim_z, attacker_steam_id, attacker_bot_name, attacker_team, attacker_bot_class_id, attacker_x, attacker_y, attacker_z, assister_steam_id, assister_bot_name, weapon_name, hitgroup, headshot, domination, revenge, savior, offensive, defensive, damagebits, customkill, attacker_stance, attacker_aim, damage) VALUES ",
+    "INSERT INTO kills (round_id, killed_at, victim_steam_id, victim_bot_name, victim_team, victim_bot_class_id, victim_x, victim_y, victim_z, attacker_steam_id, attacker_bot_name, attacker_team, attacker_bot_class_id, attacker_x, attacker_y, attacker_z, assister_steam_id, assister_bot_name, weapon_name, hitgroup, headshot, domination, revenge, savior, offensive, defensive, damagebits, customkill, attacker_stance, attacker_aim, damage, victim_yaw) VALUES ",
     "INSERT INTO player_spans (round_id, steam_id, started_at, ended_at, team, squad, squad_slot, class_template) VALUES ",
     "INSERT INTO fire_support_calls (round_id, called_at, steam_id, support_type, target_x, target_y, target_z, failure_reason, refunded_at) VALUES ",
     "INSERT INTO survival_levels (round_id, level, reached_at) VALUES ",
     "INSERT INTO counterattacks (round_id, control_point, started_at, ended_at, finale) VALUES ",
-    "INSERT INTO hits (round_id, hit_at, victim_steam_id, victim_bot_name, victim_team, victim_bot_class_id, victim_x, victim_y, victim_z, attacker_steam_id, attacker_bot_name, attacker_team, attacker_bot_class_id, attacker_x, attacker_y, attacker_z, weapon_name, hitgroup, damage, health_after, damagebits, attacker_stance, attacker_aim) VALUES "
+    "INSERT INTO hits (round_id, hit_at, victim_steam_id, victim_bot_name, victim_team, victim_bot_class_id, victim_x, victim_y, victim_z, attacker_steam_id, attacker_bot_name, attacker_team, attacker_bot_class_id, attacker_x, attacker_y, attacker_z, weapon_name, hitgroup, damage, health_after, damagebits, attacker_stance, attacker_aim, victim_yaw, inflictor) VALUES ",
+    "INSERT INTO explosions (round_id, exploded_at, explosive, thrower_steam_id, thrower_bot_name, thrower_team, x, y, z, enemies_affected) VALUES "
 };
 
 char g_tableSuffix[T_COUNT][] = {
@@ -93,6 +109,7 @@ char g_tableSuffix[T_COUNT][] = {
     "",
     " ON CONFLICT DO NOTHING",
     " ON CONFLICT DO NOTHING",
+    "",
     ""
 };
 
@@ -111,6 +128,14 @@ int       g_bufferedRows;
 
 Database g_db;
 Database g_adminDb;           // punitive-persistence, for player_connections
+ArrayList g_pending;          // flushes made while g_db is lost: [queries, attempt], oldest first
+int       g_pendingStmts;     // statements in g_pending
+int       g_pendingDropped;   // flushes dropped from g_pending since the connection was lost
+bool      g_reconnecting;     // a connect to insurgency-stats is under way or scheduled
+int       g_dbGen;            // bumped at each connect; a query's callback says which connection it ran on
+ArrayList g_adminPending;     // player_connections inserts made while g_adminDb is lost
+bool      g_adminReconnecting;
+int       g_adminGen;
 bool     g_ready;             // connected and the v2 tables found
 bool     g_disabled;          // no v2 tables in this server's schema: record nothing
 
@@ -133,6 +158,38 @@ bool  g_skipMapStart;         // late load: OnMapStart follows OnPluginStart, bu
 bool  g_closingRound;         // CloseAllAndFlush: the round's last rows (map end, next round, unload)
 float g_roundLive;            // engine time play started (round_freeze_end); 0 = not yet
 char  g_roundKey[1024];       // stats_round_id(...) for the current round
+
+// Issue #113 tracking (see "Objective zones, captures, bots, votes, frame time" below)
+#define MAX_CP 64
+#define PFLAG_SPAWNZONE 0x800
+char  g_hitInflictor[MAXPLAYERS + 1][64];
+int   g_hitInflictorTick[MAXPLAYERS + 1];
+bool  g_capDone[MAX_CP];          // the objective fell: its capping team dropping is no interruption
+int   g_capTeam = -1;             // capping team of the active objective at the last poll
+int   g_capPoint = -1;            // the active objective at the last poll
+float g_zoneSince[MAXPLAYERS + 1];   // in the active zone since (engine time); 0 = not in it
+int   g_zonePoint[MAXPLAYERS + 1];
+float g_stuckAnchor[MAXPLAYERS + 1][3];
+float g_stuckSince[MAXPLAYERS + 1];  // when the bot was last at least the stuck distance from its anchor
+bool  g_stuckOpen[MAXPLAYERS + 1];
+int   g_stuckPoint[MAXPLAYERS + 1];
+float g_exitSpawned[MAXPLAYERS + 1]; // a bot life being tracked: its spawn time; 0 = none
+float g_exitLeft[MAXPLAYERS + 1];
+float g_exitEngaged[MAXPLAYERS + 1];
+float g_exitSeen[MAXPLAYERS + 1];
+char  g_exitClass[MAXPLAYERS + 1][200];
+char  g_exitName[MAXPLAYERS + 1][140];
+int   g_perfFrames;
+float g_perfSum, g_perfMax, g_perfLast;
+int   g_perfOver;
+int   g_perfBots;
+float g_fbLast[MAXPLAYERS + 1];
+ConVar g_cvStuckDistance, g_cvStuckSeconds;
+// The end-of-map vote being recorded (CMapVoting detours plus the MapVoteStart user message).
+bool  g_voteOpen;
+float g_voteStarted;
+char  g_voteKey[200];             // (SELECT vote_id FROM map_votes WHERE ...) for statements
+ArrayList g_voteOptions;          // "map mode" strings of the vote being opened, by index
 
 // Theater capture (issue #87; see "Theater capture" below)
 #define THEATER_PIECE 7000      // raw JSON per statement; escaped it stays under STMT_MAX
@@ -158,6 +215,68 @@ char      g_theaterCall[4096];  // pending stats_record_theater call, after the 
 char g_json[THEATER_PIECE + 64];
 int  g_jsonLen;
 ArrayList g_jsonPieces;
+
+// Localised names (see "Localised names" below)
+#define LOC_TOKEN_MAX 1024      // code points kept of one quoted string in a localisation file
+#define LOC_TEXT_MAX  200       // code points of text recorded per token (item names are short)
+#define LOC_ESC_MAX   (LOC_TEXT_MAX * 9 + 8)   // that text as the body of a U&'' literal
+
+StringMap g_locWanted;          // print_name tokens of the theater being read: lower case, no '#'
+StringMap g_locText;            // token -> its text, as the body of a U&'' literal
+ArrayList g_locFiles;           // localisation files to read, in order (later ones win)
+StringMap g_locFileSeen;        // lower-case paths already in g_locFiles
+ArrayList g_locQueries;         // pending localised_names upserts, sent in their own transaction
+
+File g_locFile;                 // the file being read, through the engine's file system
+bool g_locUtf16;
+int  g_locBuf[4096];            // bytes read ahead
+int  g_locBufLen;
+int  g_locBufPos;
+int  g_locUnitBack = -1;        // a code unit read ahead (an unpaired surrogate's successor)
+int  g_locCharBack = -1;        // a code point read ahead (the end of a bare word)
+int  g_tok[LOC_TOKEN_MAX];      // the current token's code points
+int  g_tokLen;
+
+// Map floor plan (see "Map floor plan" below)
+#define NAV_MAGIC           0xFEEDFACE
+#define NAV_AREAS_PER_TICK  800         // areas read per timer tick while uploading a new nav
+
+bool      g_haveMaps;           // stats_13_maps.sql is applied: map versions and layouts are recorded
+bool      g_navStarted;         // this map's nav was looked at (or given up on)
+bool      g_navKnown;           // its fingerprint is in map_nav_files, so map runs can be linked to it
+int       g_navSerial;          // bumped at each map change, so a late callback is ignored
+int       g_navGen;             // g_dbGen the nav's query in flight was sent on
+int       g_navSize, g_navBspSize, g_navAreaCount, g_navVersion, g_navSubversion, g_bspSize;
+int       g_navAreasRead;
+int       g_navHideSize;        // bytes per hiding spot the areas are being read with: 17 or 19
+bool      g_navHideRetried;     // the other size was tried after the first failed
+int       g_navAreasStart;      // file position of the first area, to read again from
+File      g_navFile;
+ArrayList g_navStmts;           // upload statements, filled as the areas are read
+char      g_navStmt[STMT_MAX + 1];
+char      g_navTupleHead[400];  // the fingerprint columns every staging row starts with
+
+// Objective layouts (see "Objective layouts" below)
+#define LAYOUT_MAX_POINTS 32
+#define LAYOUT_MAX_ZONES  64
+#define LAYOUT_RETRY      2.0   // seconds between map-load reads, until the objectives' entities exist
+#define LAYOUT_TRIES      15
+
+bool  g_layoutStarted;          // this map's layout read was started (or given up on)
+int   g_layoutSerial;           // bumped at each map change, so a late timer or callback is ignored
+int   g_layoutTries;
+int   g_layoutId;               // objective_layouts id once recorded; 0 = none yet
+int   g_layoutCount;            // objectives, by control point index 0..count-1
+bool  g_layoutSeen[LAYOUT_MAX_POINTS];
+bool  g_layoutCache[LAYOUT_MAX_POINTS];
+bool  g_layoutHasZone[LAYOUT_MAX_POINTS];
+float g_layoutPos[LAYOUT_MAX_POINTS][3];
+float g_layoutZone[LAYOUT_MAX_POINTS][6];
+char  g_layoutName[LAYOUT_MAX_POINTS][64];
+int   g_layoutZoneCount;
+int   g_layoutZoneCp[LAYOUT_MAX_ZONES];
+int   g_layoutZoneTeam[LAYOUT_MAX_ZONES];
+float g_layoutZoneBox[LAYOUT_MAX_ZONES][6];
 
 // counterattack in progress
 bool  g_counterActive;
@@ -233,6 +352,7 @@ bool  g_healOpen[MAXPLAYERS + 1];
 int   g_healPatient[MAXPLAYERS + 1];
 float g_healStart[MAXPLAYERS + 1];
 float g_healLast[MAXPLAYERS + 1];
+float g_healPos[MAXPLAYERS + 1][3];   // where the patient was when the heal started
 int   g_healHp[MAXPLAYERS + 1];
 bool  g_healFull[MAXPLAYERS + 1];
 ArrayList g_healHolds[MAXPLAYERS + 1];    // {start, end, reason} rows
@@ -262,6 +382,7 @@ public void OnPluginStart()
     g_flushItems    = new StringMap();
     g_sessionStart  = new StringMap();
     g_sessionName   = new StringMap();
+    g_navStmts      = new ArrayList(ByteCountToCells(STMT_MAX + 1));
     ResetTheaterCapture(true);
 
     // Whole seconds of wall time minus engine uptime; a reload can land a second off, which
@@ -291,16 +412,22 @@ public void OnPluginStart()
     HookEvent("time_weapon", Event_TimeWeapon);
     HookEvent("grenade_thrown", Event_GrenadeThrown);
     HookEvent("grenade_detonate", Event_GrenadeDetonate);
+    HookEvent("missile_detonate", Event_MissileDetonate);
     HookEvent("controlpoint_captured", Event_ControlPointCaptured);
     HookEvent("controlpoint_neutralized", Event_ControlPointNeutralized);
     HookEvent("object_destroyed", Event_ObjectDestroyed);
 
     RegServerCmd("sm_stats2_status", Cmd_Status, "Prints gg2_stats2's recording state");
+    StartTracking();
 
     CreateTimer(FLUSH_INTERVAL, Timer_Flush, _, TIMER_REPEAT);
     CreateTimer(1.0, Timer_Second, _, TIMER_REPEAT);
 
+    g_pending      = new ArrayList(2);
+    g_adminPending = new ArrayList(ByteCountToCells(256));
+    g_reconnecting = true;
     Database.Connect(OnDatabaseConnected, "insurgency-stats");
+    g_adminReconnecting = true;
     Database.Connect(OnAdminDatabaseConnected, "punitive-persistence");
 
     // Late load: pick up the map, the round and whoever is already here. The round number comes from
@@ -338,9 +465,14 @@ public Action Cmd_Status(int args)
     PrintToServer("[STATS2] ready=%d disabled=%d db=%d map_active=%d round=%d round_over=%d live=%d game_state=%d buffered=%d stmts=%d plain=%d",
                   g_ready, g_disabled, g_db != null, g_mapActive, g_round, g_roundOver, IsLive(),
                   GameRules_GetProp("m_iGameState"), g_bufferedRows, g_stmts.Length, g_plainStmts.Length);
+    PrintToServer("[STATS2] connection: reconnecting=%d pending=%d flushes (%d statements, %d dropped); admin: db=%d reconnecting=%d pending=%d",
+                  g_reconnecting, g_pending.Length, g_pendingStmts, g_pendingDropped, g_adminDb != null, g_adminReconnecting, g_adminPending.Length);
     PrintToServer("[STATS2] round key: %s", g_roundKey);
     PrintToServer("[STATS2] theater: items_ready=%d captured=%d pending=%d pieces=%d file=%s_%s",
                   g_theaterItemsReady, g_theaterCaptured, g_theaterCall[0] != '\0', g_theaterParts.Length, g_theater, g_mode);
+    PrintToServer("[STATS2] maps: schema=%d nav_started=%d known=%d reading=%d areas=%d/%d size=%d bsp=%d/%d sub=%d; layout: started=%d tries=%d id=%d objectives=%d zones=%d",
+                  g_haveMaps, g_navStarted, g_navKnown, g_navFile != null, g_navAreasRead, g_navAreaCount, g_navSize,
+                  g_navBspSize, g_bspSize, g_navSubversion, g_layoutStarted, g_layoutTries, g_layoutId, g_layoutCount, g_layoutZoneCount);
     for (int client = 1; client <= MaxClients; client++)
         if (IsClientInGame(client) && !IsFakeClient(client))
             PrintToServer("[STATS2] client %d: human=%d team=%d", client, IsHuman(client), GetClientTeam(client));
@@ -358,6 +490,7 @@ public Action OnTakeDamage_HealthBefore(int victim, int &attacker, int &inflicto
 {
     g_healthBefore[victim]     = GetClientHealth(victim);
     g_healthBeforeTick[victim] = GetGameTickCount();
+    NoteInflictor(victim, attacker, inflictor);
     return Plugin_Continue;
 }
 
@@ -431,8 +564,48 @@ public void OnDatabaseConnected(Database db, const char[] error, any data)
         CreateTimer(30.0, Timer_Reconnect);
         return;
     }
+    g_reconnecting = false;
+    if (g_db != null)
+    {
+        delete db;
+        return;
+    }
     g_db = db;
+    g_dbGen++;
     CheckTables();
+}
+
+// The error of a query on a connection that is gone: Postgres restarted, failed over, or ended it.
+// The first query after a restart sees "server closed the connection unexpectedly" (or the
+// "terminating connection due to administrator command" it was sent), every later one "no connection
+// to the server".
+bool IsConnectionLost(const char[] error)
+{
+    return StrContains(error, "no connection to the server", false) != -1
+        || StrContains(error, "server closed the connection", false) != -1
+        || StrContains(error, "terminating connection", false) != -1;
+}
+
+// Drops a connection that is gone and connects afresh in RECONNECT_DELAY seconds. Only the current
+// connection counts: failures of queries sent before it was replaced arrive later, from the old one.
+// That is told by gen (g_dbGen when the query was sent), not by the callback's Database, which
+// SourceMod makes afresh for each callback. A callback can also run inside the Query call itself, so a
+// caller that resends or restarts on failure relies on this emptying g_db to stop. The handle is let go
+// rather than deleted, as gg2_mstats2 does, since queries still queued on it hold it.
+void DatabaseLost(int gen, const char[] error)
+{
+    if (g_db == null || gen != g_dbGen) return;
+    LogError("[STATS2] Lost the connection to insurgency-stats (%s); reconnecting in %.0f s", error, RECONNECT_DELAY);
+    g_db = null;
+    g_pendingDropped = 0;
+    ScheduleReconnect(RECONNECT_DELAY);
+}
+
+void ScheduleReconnect(float delay)
+{
+    if (g_reconnecting || g_db != null) return;
+    g_reconnecting = true;
+    CreateTimer(delay, Timer_Reconnect);
 }
 
 // The v2 tables exist once the stats_*.sql migrations have run in this server's schema; stats_round_id
@@ -440,21 +613,30 @@ public void OnDatabaseConnected(Database db, const char[] error, any data)
 // a PostgreSQL boolean as 0.
 void CheckTables()
 {
-    g_db.Query(OnTablesChecked, "SELECT (to_regproc('stats_round_id') IS NOT NULL)::int, current_schema()");
+    g_db.Query(OnTablesChecked, "SELECT (to_regproc('stats_round_id') IS NOT NULL)::int, current_schema(), "
+                              ... "(to_regproc('stats_record_layout') IS NOT NULL AND to_regproc('stats_map_nav_finish') IS NOT NULL)::int",
+                g_dbGen);
 }
 
 public Action Timer_Reconnect(Handle timer)
 {
     if (g_db == null)
+    {
+        g_reconnecting = true;
         Database.Connect(OnDatabaseConnected, "insurgency-stats");
+    }
+    else
+        g_reconnecting = false;
     return Plugin_Stop;
 }
 
-public void OnTablesChecked(Database db, DBResultSet results, const char[] error, any data)
+public void OnTablesChecked(Database db, DBResultSet results, const char[] error, int gen)
 {
     if (results == null || !results.FetchRow())
     {
         LogError("[STATS2] Table check failed: %s", error);
+        if (results == null && IsConnectionLost(error))
+            DatabaseLost(gen, error);
         return;
     }
     char schema[128];
@@ -465,15 +647,68 @@ public void OnTablesChecked(Database db, DBResultSet results, const char[] error
             LogMessage("[STATS2] No stats v2 tables in schema %s (stats_*.sql not applied): not recording", schema);
         g_disabled = true;
         ClearBuffers();
+        ClearPending();
         return;
     }
     g_disabled = false;
-    LogMessage("[STATS2] Recording into schema %s", schema);
+    g_haveMaps = results.FetchInt(2) != 0;
+    LogMessage("[STATS2] Recording into schema %s%s", schema, g_haveMaps ? "" : " (no stats_13_maps.sql: no floor plans or objective layouts)");
     CloseEarlierBootsSessions();
+    SendPending();
     if (g_resuming)
         ResumeFromDatabase();
     else
+    {
         g_ready = true;
+        StartNavCapture();
+        StartLayoutCapture();
+    }
+}
+
+// Holds a flush until the connection is back. Past MAX_PENDING_STMTS the oldest flushes are dropped:
+// an outage long enough to fill it loses its start rather than the server's memory.
+void QueuePending(ArrayList queries, int attempt)
+{
+    int index = g_pending.Push(queries);
+    g_pending.Set(index, attempt, 1);
+    g_pendingStmts += queries.Length;
+    while (g_pendingStmts > MAX_PENDING_STMTS && g_pending.Length > 1)
+    {
+        ArrayList oldest = g_pending.Get(0);
+        g_pendingStmts -= oldest.Length;
+        delete oldest;
+        g_pending.Erase(0);
+        g_pendingDropped++;
+    }
+}
+
+// Sends the flushes held while disconnected, oldest first (the database runs them in that order).
+void SendPending()
+{
+    if (g_pending.Length == 0) return;
+    if (g_pendingDropped > 0)
+        LogError("[STATS2] Connection back: sending %d held flushes; %d older ones were dropped (over %d statements held)",
+                 g_pending.Length, g_pendingDropped, MAX_PENDING_STMTS);
+    else
+        LogMessage("[STATS2] Connection back: sending %d held flushes (%d statements)", g_pending.Length, g_pendingStmts);
+    ArrayList held = g_pending.Clone();
+    g_pending.Clear();
+    g_pendingStmts = 0;
+    g_pendingDropped = 0;
+    for (int i = 0; i < held.Length; i++)
+        Execute(held.Get(i), held.Get(i, 1));
+    delete held;
+}
+
+void ClearPending()
+{
+    for (int i = 0; i < g_pending.Length; i++)
+    {
+        ArrayList queries = g_pending.Get(i);
+        delete queries;
+    }
+    g_pending.Clear();
+    g_pendingStmts = 0;
 }
 
 // A restart or crash ends every session without a player_disconnect, so sessions an earlier boot left
@@ -530,6 +765,12 @@ public void OnResumeMapRun(Database db, DBResultSet results, const char[] error,
         }
         if (g_round > 0) BuildRoundKey();
     }
+    if (g_db == null)
+    {
+        // Lost meanwhile (DatabaseLost): sessions start afresh, as if none were open.
+        FinishResume();
+        return;
+    }
 
     // Oldest first, so a player with more than one open session resumes the latest.
     char q[512];
@@ -582,16 +823,63 @@ void FinishResume()
             StartSessionIfNew(client);
     g_ready = true;
     LogMessage("[STATS2] Late load: resumed round %d", g_round);
+    StartNavCapture();
+    StartLayoutCapture();
 }
 
 public void OnAdminDatabaseConnected(Database db, const char[] error, any data)
 {
     if (db == null)
     {
-        LogError("[STATS2] Could not connect to punitive-persistence: %s; IP history not recorded", error);
+        LogError("[STATS2] Could not connect to punitive-persistence: %s; retrying in 30 s", error);
+        CreateTimer(30.0, Timer_AdminReconnect);
+        return;
+    }
+    g_adminReconnecting = false;
+    if (g_adminDb != null)
+    {
+        delete db;
         return;
     }
     g_adminDb = db;
+    g_adminGen++;
+    char q[256];
+    ArrayList held = g_adminPending.Clone();
+    g_adminPending.Clear();
+    for (int i = 0; i < held.Length; i++)
+    {
+        held.GetString(i, q, sizeof(q));
+        SendAdminQuery(q, 0);
+    }
+    delete held;
+}
+
+public Action Timer_AdminReconnect(Handle timer)
+{
+    if (g_adminDb == null)
+    {
+        g_adminReconnecting = true;
+        Database.Connect(OnAdminDatabaseConnected, "punitive-persistence");
+    }
+    else
+        g_adminReconnecting = false;
+    return Plugin_Stop;
+}
+
+// An IP history insert; held while the connection is lost, like a flush.
+void SendAdminQuery(const char[] q, int attempt)
+{
+    if (g_adminDb == null)
+    {
+        if (g_adminPending.Length >= ADMIN_PENDING_MAX) g_adminPending.Erase(0);
+        g_adminPending.PushString(q);
+        return;
+    }
+    DataPack pack = new DataPack();
+    pack.WriteCell(attempt);
+    pack.WriteCell(g_adminGen);
+    pack.WriteString(q);
+    g_adminDb.Query(OnAdminQuery, q, pack);
 }
 
 void ClearBuffers()
@@ -747,7 +1035,9 @@ public Action Timer_Flush(Handle timer)
 // Writes everything buffered in one transaction. Must run before the round key changes.
 void Flush()
 {
-    if (!g_ready || g_db == null) return;
+    // Disconnected, it still builds the flush (under the round key of now) and holds it: see Execute.
+    if (!g_ready) return;
+    SendLocalisedNames();
     if (g_bufferedRows == 0 && g_plainStmts.Length == 0) return;
 
     bool haveRoundRows = g_stmts.Length > 0;
@@ -796,6 +1086,7 @@ void Flush()
             queries.PushString(stmt);
         }
         AddTheaterCall(queries, head);
+        AddMapStatements(queries, head);
         // A round that is over gets its cached results (re)computed with everything written for it,
         // in the same transaction (stats_03_results.sql). It never fails the flush.
         if (g_roundOver || g_closingRound)
@@ -881,6 +1172,12 @@ void BuildTupleInserts(ArrayList queries, const char[] head, int table)
 
 void Execute(ArrayList queries, int attempt)
 {
+    if (g_db == null)
+    {
+        QueuePending(queries, attempt);
+        ScheduleReconnect(RECONNECT_DELAY);
+        return;
+    }
     Transaction txn = new Transaction();
     char stmt[STMT_MAX + 1];
     for (int i = 0; i < queries.Length; i++)
@@ -891,6 +1188,7 @@ void Execute(ArrayList queries, int attempt)
     DataPack pack = new DataPack();
     pack.WriteCell(queries);
     pack.WriteCell(attempt);
+    pack.WriteCell(g_dbGen);
     g_db.Execute(txn, OnFlushDone, OnFlushFailed, pack);
 }
 
@@ -906,10 +1204,18 @@ public void OnFlushFailed(Database db, DataPack pack, int numQueries, const char
 {
     pack.Reset();
     ArrayList queries = pack.ReadCell();
-    int attempt = pack.ReadCell();
+    int attempt = pack.ReadCell(), gen = pack.ReadCell();
     delete pack;
 
-    // Only a lost connection is worth resending; a constraint or type error never goes away.
+    // Only a lost connection is worth resending; a constraint or type error never goes away. A connection
+    // that is gone is replaced and the flush held until then; anything else that might pass is retried
+    // on the same connection.
+    if (IsConnectionLost(error) && attempt < RETRY_MAX)
+    {
+        DatabaseLost(gen, error);
+        Execute(queries, attempt + 1);
+        return;
+    }
     bool connection = StrContains(error, "connection", false) != -1 || StrContains(error, "terminat", false) != -1
                    || StrContains(error, "timeout", false) != -1 || StrContains(error, "could not", false) != -1;
     if (connection && attempt < RETRY_MAX)
@@ -935,11 +1241,6 @@ public Action Timer_Retry(Handle timer, DataPack pack)
     ArrayList queries = pack.ReadCell();
     int attempt = pack.ReadCell();
     delete pack;
-    if (g_db == null)
-    {
-        delete queries;
-        return Plugin_Stop;
-    }
     Execute(queries, attempt);
     return Plugin_Stop;
 }
@@ -958,9 +1259,13 @@ public void OnMapStart()
     float now = GetEngineTime();
     g_loadSeconds = g_lastMapEnd >= 0.0 ? now - g_lastMapEnd : -1.0;
     StartMap(now);
-    // A first boot can connect before DatabaseMigrator has created the tables.
-    if (g_disabled && g_db != null)
+    // A first boot can connect before DatabaseMigrator has created the tables, or before a later
+    // migration (stats_13_maps.sql) has: main's 0.0.122 rollout checked a second too early and recorded
+    // no floor plans until gg2_stats2 was reloaded.
+    if ((g_disabled || !g_haveMaps) && g_db != null)
         CheckTables();
+    if (g_db == null)
+        ScheduleReconnect(0.1);
 }
 
 void StartMap(float startedAt)
@@ -981,6 +1286,10 @@ void StartMap(float startedAt)
     // gg2_theater_items may have read this map's tables before this ran.
     ResetTheaterCapture(false);
     if (g_theaterItemsReady) CaptureTheater();
+    ResetNavCapture();
+    StartNavCapture();
+    ResetLayoutCapture();
+    StartLayoutCapture();
 }
 
 public Action Timer_LateTheater(Handle timer)
@@ -995,8 +1304,11 @@ public Action Timer_LateTheater(Handle timer)
 
 public void OnMapEnd()
 {
+    CutShortVote();
     CloseAllAndFlush();
     ResetTheaterCapture(true);
+    ResetNavCapture();
+    ResetLayoutCapture();
     g_mapActive  = false;
     g_round      = 0;
     g_lastMapEnd = GetEngineTime();
@@ -1015,6 +1327,7 @@ void CloseAllAndFlush()
         }
         EndCounterattack(now);
         EmitAllCounters();
+        CloseTracking(now);
     }
     g_closingRound = true;
     Flush();
@@ -1119,6 +1432,7 @@ public void Event_RoundEnd(Event event, const char[] name, bool dontBroadcast)
     }
     EndCounterattack(now);
     EmitAllCounters();
+    CloseTracking(now);
     g_roundOver = true;
     Flush();
 }
@@ -1283,20 +1597,42 @@ bool StartSessionIfNew(int client)
 
     // IP history goes to the admin database only, keyed like the session.
     char ip[64];
-    if (g_adminDb != null && GetClientIP(client, ip, sizeof(ip)))
+    if (GetClientIP(client, ip, sizeof(ip)))
     {
         char qip[80], q[256];
         Quote(ip, qip, sizeof(qip));
         Format(q, sizeof(q), "INSERT INTO player_connections (steam_id, connected_at, ip) VALUES (%s, %s, %s::inet) ON CONFLICT DO NOTHING",
                g_sid[client], ts, qip);
-        g_adminDb.Query(OnAdminQuery, q);
+        SendAdminQuery(q, 0);
     }
     return true;
 }
 
-public void OnAdminQuery(Database db, DBResultSet results, const char[] error, any data)
+public void OnAdminQuery(Database db, DBResultSet results, const char[] error, DataPack pack)
 {
-    if (results == null) LogError("[STATS2] player_connections insert failed: %s", error);
+    pack.Reset();
+    int attempt = pack.ReadCell(), gen = pack.ReadCell();
+    char q[256];
+    pack.ReadString(q, sizeof(q));
+    delete pack;
+    if (results != null) return;
+    if (!IsConnectionLost(error) || attempt >= RETRY_MAX)
+    {
+        LogError("[STATS2] player_connections insert failed: %s", error);
+        return;
+    }
+    // Same as DatabaseLost, for the admin connection.
+    if (g_adminDb != null && gen == g_adminGen)
+    {
+        LogError("[STATS2] Lost the connection to punitive-persistence (%s); reconnecting in %.0f s", error, RECONNECT_DELAY);
+        g_adminDb = null;
+        if (!g_adminReconnecting)
+        {
+            g_adminReconnecting = true;
+            CreateTimer(RECONNECT_DELAY, Timer_AdminReconnect);
+        }
+    }
+    SendAdminQuery(q, attempt + 1);
 }
 
 // The engine keeps a player name to 31 bytes.
@@ -1509,6 +1845,12 @@ public void Event_PlayerSpawn(Event event, const char[] name, bool dontBroadcast
     DataPack pack = new DataPack();
     pack.WriteCell(GetClientUserId(client));
     pack.WriteFloat(GetEngineTime());
+    // Where the game placed them; the loadout is read a moment later, by when they may have moved.
+    float pos[3];
+    GetClientAbsOrigin(client, pos);
+    pack.WriteFloat(pos[0]);
+    pack.WriteFloat(pos[1]);
+    pack.WriteFloat(pos[2]);
     // The game hands the loadout out just after the spawn event.
     CreateTimer(0.5, Timer_RecordSpawn, pack, TIMER_FLAG_NO_MAPCHANGE | TIMER_DATA_HNDL_CLOSE);
 }
@@ -1518,14 +1860,18 @@ public Action Timer_RecordSpawn(Handle timer, DataPack pack)
     pack.Reset();
     int   client  = GetClientOfUserId(pack.ReadCell());
     float spawned = pack.ReadFloat();
+    float pos[3];
+    pos[0] = pack.ReadFloat();
+    pos[1] = pack.ReadFloat();
+    pos[2] = pack.ReadFloat();
     if (!IsHuman(client) || !IsPlayerAlive(client) || !HaveRound()) return Plugin_Stop;
 
     char ts[64], stmt[4096], item[96];
     Ts(spawned, ts, sizeof(ts));
     // Continues the "WITH r AS (...)" the flush puts in front.
     Format(stmt, sizeof(stmt),
-           ", s AS (INSERT INTO spawns (round_id, steam_id, spawned_at) SELECT id, %s, %s FROM r ON CONFLICT DO NOTHING RETURNING spawn_id) ",
-           g_sid[client], ts);
+           ", s AS (INSERT INTO spawns (round_id, steam_id, spawned_at, x, y, z) SELECT id, %s, %s, %.1f, %.1f, %.1f FROM r ON CONFLICT DO NOTHING RETURNING spawn_id) ",
+           g_sid[client], ts, pos[0], pos[1], pos[2]);
 
     // Items: gear by theater name, weapons by classname. One row each; duplicates collapse.
     StringMap seen  = new StringMap();
@@ -1541,6 +1887,9 @@ public Action Timer_RecordSpawn(Handle timer, DataPack pack)
             AppendItem(seen, item, values, sizeof(values));
         }
     }
+    // Each weapon's upgrades (attachments), as (weapon, upgrade) pairs: their own statements, since a
+    // full loadout's would not fit this one's buffer slot (see AddSpawnUpgrades).
+    ArrayList upgradeWeapons = new ArrayList(ByteCountToCells(96)), upgrades = new ArrayList(ByteCountToCells(96));
     int count = GetEntPropArraySize(client, Prop_Send, "m_hMyWeapons");
     for (int i = 0; i < count; i++)
     {
@@ -1548,6 +1897,8 @@ public Action Timer_RecordSpawn(Handle timer, DataPack pack)
         if (weapon <= 0 || !IsValidEntity(weapon)) continue;
         GetEntityClassname(weapon, item, sizeof(item));
         AppendItem(seen, item, values, sizeof(values));
+        if (TheaterItem_Ready() && HasEntProp(weapon, Prop_Send, "m_upgradeSlots"))
+            CollectUpgrades(weapon, item, upgradeWeapons, upgrades);
     }
     delete seen;
 
@@ -1562,7 +1913,72 @@ public Action Timer_RecordSpawn(Handle timer, DataPack pack)
         StrCat(stmt, sizeof(stmt), "SELECT 1 FROM s");
     }
     AddStmt(stmt);
+    AddSpawnUpgrades(g_sid[client], ts, upgradeWeapons, upgrades);
+    delete upgradeWeapons;
+    delete upgrades;
     return Plugin_Stop;
+}
+
+// The engine's marker for an empty upgrade slot: m_upgradeSlots is an 8-bit SendProp.
+#define UPGRADE_NONE 255
+
+// Appends weapon's upgrades, named by the theater, to upgrades, and its classname to weapons beside
+// each (two parallel lists).
+void CollectUpgrades(int weapon, const char[] weaponName, ArrayList weapons, ArrayList upgrades)
+{
+    char upgrade[96];
+    int n = GetEntPropArraySize(weapon, Prop_Send, "m_upgradeSlots");
+    for (int u = 0; u < n; u++)
+    {
+        int id = GetEntProp(weapon, Prop_Send, "m_upgradeSlots", 4, u);
+        if (id <= 0 || id == UPGRADE_NONE) continue;
+        if (!TheaterItem_Name(TheaterCategory_Upgrade, id, upgrade, sizeof(upgrade))) continue;
+        weapons.PushString(weaponName);
+        upgrades.PushString(upgrade);
+    }
+}
+
+// Queues the spawn's upgrades, found by its key (steam_id, spawned_at) since they run as statements of
+// their own after the spawn's. Each statement takes as many pairs as fit its 4 KB buffer slot.
+void AddSpawnUpgrades(const char[] sid, const char[] ts, ArrayList weapons, ArrayList upgrades)
+{
+    if (upgrades.Length == 0) return;
+    char values[3000], tuple[420], qw[200], qu[200], stmt[4000], weapon[96], upgrade[96];
+    values[0] = '\0';
+    for (int i = 0; i < upgrades.Length; i++)
+    {
+        weapons.GetString(i, weapon, sizeof(weapon));
+        upgrades.GetString(i, upgrade, sizeof(upgrade));
+        g_flushItems.SetValue(weapon, true);
+        g_flushItems.SetValue(upgrade, true);
+        Quote(weapon, qw, sizeof(qw));
+        Quote(upgrade, qu, sizeof(qu));
+        Format(tuple, sizeof(tuple), "(%s,%s)", qw, qu);
+        if (values[0] != '\0' && strlen(values) + strlen(tuple) + 2 >= sizeof(values))
+        {
+            FormatSpawnUpgrades(stmt, sizeof(stmt), sid, ts, values);
+            AddStmt(stmt);
+            values[0] = '\0';
+        }
+        if (values[0] != '\0') StrCat(values, sizeof(values), ",");
+        StrCat(values, sizeof(values), tuple);
+    }
+    FormatSpawnUpgrades(stmt, sizeof(stmt), sid, ts, values);
+    AddStmt(stmt);
+}
+
+// One statement inserting a spawn's (weapon, upgrade) pairs; it continues the "WITH r AS (...)" the
+// flush puts in front. Only weapons recorded in the spawn's items count, which the foreign key needs.
+void FormatSpawnUpgrades(char[] stmt, int maxlen, const char[] sid, const char[] ts, const char[] values)
+{
+    Format(stmt, maxlen,
+           "INSERT INTO spawn_upgrades (spawn_id, weapon_item_id, upgrade_item_id) "
+         ... "SELECT sp.spawn_id, w.item_id, u.item_id FROM spawns sp, (VALUES %s) v(weapon, upgrade) "
+         ... "JOIN items w ON w.item_name = v.weapon JOIN items u ON u.item_name = v.upgrade "
+         ... "WHERE sp.steam_id = %s AND sp.spawned_at = %s "
+         ... "AND EXISTS (SELECT 1 FROM spawn_items si WHERE si.spawn_id = sp.spawn_id AND si.item_id = w.item_id) "
+         ... "ON CONFLICT DO NOTHING",
+           values, sid, ts);
 }
 
 void AppendItem(StringMap seen, const char[] item, char[] values, int maxlen)
@@ -1643,19 +2059,33 @@ public Action Event_PlayerDeath(Event event, const char[] name, bool dontBroadca
         IntToString(g_killDamage[victim], damage, sizeof(damage));
     g_killDamageTick[victim] = -1;
 
+    char yaw[16];
+    VictimYaw(victim, yaw, sizeof(yaw));
+
     int flags = event.GetInt("deathflags");
     char tuple[1536];
     Format(tuple, sizeof(tuple),
-           "%s,%s,%s,%s,%s,%.1f,%.1f,%.1f,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%d,%d,%s,%s,%s",
+           "%s,%s,%s,%s,%s,%.1f,%.1f,%.1f,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%d,%d,%s,%s,%s,%s",
            ts, vsid, vbot, vteam, vcls,
            event.GetFloat("x"), event.GetFloat("y"), event.GetFloat("z"),
            asid, abot, ateam, acls, ax, ay, az, ssid, sbot, qweapon, hitgroup,
            (flags & 0x10) ? "true" : "false", (flags & 0x04) ? "true" : "false",
            (flags & 0x08) ? "true" : "false", (flags & 0x20) ? "true" : "false",
            (flags & 0x40) ? "true" : "false", (flags & 0x80) ? "true" : "false",
-           event.GetInt("damagebits"), event.GetInt("customkill"), stance, aim, damage);
+           event.GetInt("damagebits"), event.GetInt("customkill"), stance, aim, damage, yaw);
     AddRow(T_KILLS, tuple);
     return Plugin_Continue;
+}
+
+// The direction a player faces, in degrees (0 = +x, 90 = +y), from their view angles.
+void VictimYaw(int client, char[] out, int maxlen)
+{
+    float ang[3];
+    GetClientEyeAngles(client, ang);
+    float yaw = ang[1];
+    while (yaw > 180.0) yaw -= 360.0;
+    while (yaw < -180.0) yaw += 360.0;
+    Format(out, maxlen, "%.1f", yaw);
 }
 
 // One side of a kill: a human's SteamID, or a bot's name, team and class.
@@ -1808,11 +2238,15 @@ void AddHitRow(int victim, int attacker, Event event, int hitgroup, int dmg, int
     }
     char group[24] = "NULL";
     HitgroupName(hitgroup, group, sizeof(group));
+    char yaw[16];
+    VictimYaw(victim, yaw, sizeof(yaw));
 
+    char inflictor[140];
+    InflictorOf(victim, inflictor, sizeof(inflictor));
     char tuple[1536];
-    Format(tuple, sizeof(tuple), "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%d,%d,%d,%s,%s",
+    Format(tuple, sizeof(tuple), "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%d,%d,%d,%s,%s,%s,%s",
            ts, vsid, vbot, vteam, vcls, vx, vy, vz, asid, abot, ateam, acls, ax, ay, az, qweapon, group,
-           dmg, health, event.GetInt("damagebits"), stance, aim);
+           dmg, health, event.GetInt("damagebits"), stance, aim, yaw, inflictor);
     AddRow(T_HITS, tuple);
 }
 
@@ -1937,6 +2371,7 @@ public void Event_PlayerBlind(Event event, const char[] name, bool dontBroadcast
 
 public void Event_GrenadeDetonate(Event event, const char[] name, bool dontBroadcast)
 {
+    RecordExplosion(event, true);
     int tick     = GetGameTickCount();
     int thrower  = GetClientOfUserId(event.GetInt("userid"));
     bool counted = HaveRound() && IsHuman(thrower);
@@ -1949,6 +2384,46 @@ public void Event_GrenadeDetonate(Event event, const char[] name, bool dontBroad
         if (GetClientTeam(i) == team) g_teammatesFlashed[thrower]++;
         else g_enemiesFlashed[thrower]++;
     }
+}
+
+public void Event_MissileDetonate(Event event, const char[] name, bool dontBroadcast)
+{
+    RecordExplosion(event, false);
+}
+
+// One explosions row: where a grenade, rocket or other explosive went off, and who threw or fired it.
+// Smoke grenades are left out (nothing explodes). Only rounds a human plays are written, so a bots-only
+// server records nothing.
+void RecordExplosion(Event event, bool grenade)
+{
+    if (!HaveRound() || g_roundOver || !g_roundHumans) return;
+    char explosive[64], qexplosive[140] = "NULL";
+    explosive[0] = '\0';
+    int ent = event.GetInt("entityid");
+    if (ent > MaxClients && IsValidEntity(ent))
+        GetEntityClassname(ent, explosive, sizeof(explosive));
+    if (StrContains(explosive, "smoke", false) != -1) return;
+    if (explosive[0] != '\0')
+    {
+        NoteWeapon(explosive);
+        Quote(explosive, qexplosive, sizeof(qexplosive));
+    }
+
+    char sid[24] = "NULL", bot[140] = "NULL", team[24] = "NULL", cls[200] = "NULL";
+    int thrower = GetClientOfUserId(event.GetInt("userid"));
+    if (thrower >= 1 && thrower <= MaxClients && IsClientInGame(thrower) && (IsHuman(thrower) || IsFakeClient(thrower)))
+        DescribeSide(thrower, sid, bot, team, cls);
+
+    char ts[64], enemies[12] = "NULL", tuple[600];
+    Ts(GetEngineTime(), ts, sizeof(ts));
+    if (grenade)
+    {
+        int n = event.GetInt("effectedEnemies");
+        IntToString(n < 0 ? 0 : (n > 32767 ? 32767 : n), enemies, sizeof(enemies));
+    }
+    Format(tuple, sizeof(tuple), "%s,%s,%s,%s,%s,%.1f,%.1f,%.1f,%s",
+           ts, qexplosive, sid, bot, team, event.GetFloat("x"), event.GetFloat("y"), event.GetFloat("z"), enemies);
+    AddRow(T_EXPLOSIONS, tuple);
 }
 
 // ===================================================================================================
@@ -1982,7 +2457,8 @@ void RecordPointEvent(Event event, const char[] kind)
     event.GetString("cpname", cpname, sizeof(cpname));
     QuoteOrNull(cpname, qname, sizeof(qname));
     TeamName(event.GetInt("team"), team, sizeof(team));
-    RecordObjective(kind, event.GetInt("cp"), qname, team, "NULL", participants);
+    RecordObjective(kind, event.GetInt("cp"), qname, team, "NULL", participants, AliveOnTeam(event.GetInt("team")));
+    if (StrEqual(kind, "captured")) g_capDone[CpSlot(event.GetInt("cp"))] = true;
 }
 
 public void Event_ObjectDestroyed(Event event, const char[] name, bool dontBroadcast)
@@ -2003,9 +2479,15 @@ public void Event_ObjectDestroyed(Event event, const char[] name, bool dontBroad
         NoteWeapon(stripped);
         Quote(stripped, qweapon, sizeof(qweapon));
     }
+    // team is the destroyer's: a defender whose own grenade, rocket or fire set the cache off is
+    // credited too (the game names whichever player it scores the kill to). attackers_alive is always
+    // the attacking side, the team that does not own the cache, whoever destroyed it.
     TeamName(event.GetInt("attackerteam"), team, sizeof(team));
     if (StrEqual(team, "NULL")) strcopy(team, sizeof(team), "'security'");
-    RecordObjective("cache_destroyed", event.GetInt("cp"), "NULL", team, qweapon, participants);
+    int owner = event.GetInt("team");
+    int attackers = owner == TEAM_INSURGENT ? TEAM_SECURITY : owner == TEAM_SECURITY ? TEAM_INSURGENT : TEAM_SECURITY;
+    RecordObjective("cache_destroyed", event.GetInt("cp"), "NULL", team, qweapon, participants, AliveOnTeam(attackers));
+    g_capDone[CpSlot(event.GetInt("cp"))] = true;
 }
 
 void AppendParticipant(char[] list, int maxlen, int client, const char[] role)
@@ -2015,15 +2497,16 @@ void AppendParticipant(char[] list, int maxlen, int client, const char[] role)
     Format(list, maxlen, "%s(%s,'%s')", list, g_sid[client], role);
 }
 
-void RecordObjective(const char[] kind, int cp, const char[] qname, const char[] team, const char[] qweapon, const char[] participants)
+void RecordObjective(const char[] kind, int cp, const char[] qname, const char[] team, const char[] qweapon, const char[] participants, int attackersAlive = -1)
 {
-    char ts[64], stmt[3500], cpv[16];
+    char ts[64], stmt[3500], cpv[16], alive[16] = "NULL";
+    if (attackersAlive >= 0) IntToString(attackersAlive, alive, sizeof(alive));
     Ts(GetEngineTime(), ts, sizeof(ts));
     if (cp >= 0) IntToString(cp, cpv, sizeof(cpv));
     else strcopy(cpv, sizeof(cpv), "NULL");
     Format(stmt, sizeof(stmt),
-           ", e AS (INSERT INTO objective_events (round_id, at, kind, control_point, cp_name, team, weapon_name) SELECT id, %s, '%s', %s, %s, %s, %s FROM r RETURNING objective_event_id) ",
-           ts, kind, cpv, qname, team, qweapon);
+           ", e AS (INSERT INTO objective_events (round_id, at, kind, control_point, cp_name, team, weapon_name, attackers_alive) SELECT id, %s, '%s', %s, %s, %s, %s, %s FROM r RETURNING objective_event_id) ",
+           ts, kind, cpv, qname, team, qweapon, alive);
     if (participants[0] != '\0')
         Format(stmt, sizeof(stmt), "%sINSERT INTO objective_participants (objective_event_id, steam_id, role) SELECT e.objective_event_id, v.sid, v.role::objective_role FROM e, (VALUES %s) v(sid, role) ON CONFLICT DO NOTHING",
                stmt, participants);
@@ -2050,9 +2533,11 @@ public void Stats_OnRevive(int reviver, int revived, float startedAt, int method
     }
     NotePlayer(g_sid[reviver]);
     NotePlayer(g_sid[revived]);
+    float pos[3];
+    GetClientAbsOrigin(revived, pos);
     Format(stmt, sizeof(stmt),
-           ", v AS (INSERT INTO revives (round_id, started_at, revived_at, reviver_steam_id, revived_steam_id, method) SELECT id, %s, %s, %s, %s, '%s' FROM r RETURNING revive_id) ",
-           start, done, g_sid[reviver], g_sid[revived], m);
+           ", v AS (INSERT INTO revives (round_id, started_at, revived_at, reviver_steam_id, revived_steam_id, method, x, y, z) SELECT id, %s, %s, %s, %s, '%s', %.1f, %.1f, %.1f FROM r RETURNING revive_id) ",
+           start, done, g_sid[reviver], g_sid[revived], m, pos[0], pos[1], pos[2]);
     list[0] = '\0';
     for (int i = 0; i < helperCount; i++)
     {
@@ -2090,6 +2575,7 @@ void OpenHeal(int healer, int patient, float now)
     g_healLast[healer]    = now;
     g_healHp[healer]      = 0;
     g_healFull[healer]    = false;
+    GetClientAbsOrigin(patient, g_healPos[healer]);
     delete g_healHolds[healer];
 }
 
@@ -2154,9 +2640,9 @@ void CloseHeal(int healer)
     NotePlayer(g_sid[healer]);
     NotePlayer(g_sid[patient]);
     Format(stmt, sizeof(stmt),
-           ", h AS (INSERT INTO heals (round_id, started_at, ended_at, healer_steam_id, patient_steam_id, hp_healed, to_full) SELECT id, %s, %s, %s, %s, %d, %s FROM r RETURNING heal_id) ",
+           ", h AS (INSERT INTO heals (round_id, started_at, ended_at, healer_steam_id, patient_steam_id, hp_healed, to_full, patient_x, patient_y, patient_z) SELECT id, %s, %s, %s, %s, %d, %s, %.1f, %.1f, %.1f FROM r RETURNING heal_id) ",
            start, end, g_sid[healer], g_sid[patient], g_healHp[healer] > 32767 ? 32767 : g_healHp[healer],
-           g_healFull[healer] ? "true" : "false");
+           g_healFull[healer] ? "true" : "false", g_healPos[healer][0], g_healPos[healer][1], g_healPos[healer][2]);
     if (g_healHolds[healer] != null && g_healHolds[healer].Length > 0)
     {
         static const char reasons[][] = { "full_health", "keys_released", "lost_target", "death", "disconnect", "round_end", "map_end" };
@@ -2525,6 +3011,7 @@ bool ReadTheater(const char[] path)
     }
 
     g_jsonPieces = new ArrayList(ByteCountToCells(THEATER_PIECE + 64));
+    g_locWanted = new StringMap();
     g_json[0] = '\0';
     g_jsonLen = 0;
     bool ok = true;
@@ -2553,6 +3040,7 @@ bool ReadTheater(const char[] path)
         }
         JsonAppend("}");
         JsonCut();
+        FindLocalisationFiles(kv);
     }
     delete kv;
 
@@ -2570,6 +3058,10 @@ bool ReadTheater(const char[] path)
                    path, counts[1], counts[2], counts[0], counts[3], counts[4], g_jsonPieces.Length);
     }
     delete g_jsonPieces;
+    if (ok) RecordLocalisedNames();
+    delete g_locWanted;
+    delete g_locFiles;
+    delete g_locFileSeen;
     return ok;
 }
 
@@ -2657,6 +3149,9 @@ bool EmitSection(KeyValues kv, int s, int &count)
             }
         }
         count++;
+        // Weapons, upgrades, gear and classes: the token of the name players see.
+        if (s >= 1 && PairValue(resolved, "print_name", value, sizeof(value)))
+            WantLocalisedName(value);
         if (!firstOut) JsonAppend(",");
         firstOut = false;
         JsonAppend("[");
@@ -2888,4 +3383,1824 @@ void StringToLower(char[] s)
 {
     for (int i = 0; s[i] != '\0'; i++)
         s[i] = CharToLower(s[i]);
+}
+
+// ===================================================================================================
+// Map floor plan (stats_13_maps.sql)
+// ===================================================================================================
+//
+// Once per map, the map's nav mesh: the walkable areas bots move on, which the Discord bot draws as the
+// floor plan under its heatmaps. maps/<map>.nav is found through the engine's file system: loose, packed
+// into the map, or in a VPK (a fixed-nav workshop pack overrides some maps' own navs).
+//
+// A fingerprint read from the file (its size, the map size in its header, its area count) is looked
+// up in map_nav_files. A nav seen before uploads nothing. A new one is read a few thousand areas per
+// timer tick, keeping only each area's id, flags and corners (Insurgency navs are version 16; the
+// visibility lists that make one tens of MB are skipped), and sent in one transaction: staging rows,
+// then stats_map_nav_finish(), which stores a new version or reuses one with identical areas. Map runs are linked to the version at their rounds' ends (AddMapStatements).
+
+void ResetNavCapture()
+{
+    g_navSerial++;
+    g_navStarted    = false;
+    g_navKnown      = false;
+    g_navAreasRead  = 0;
+    g_navAreaCount  = 0;
+    g_navSize = g_navBspSize = g_navVersion = g_navSubversion = g_bspSize = 0;
+    g_navHideRetried = false;
+    delete g_navFile;
+    g_navStmts.Clear();
+    g_navStmt[0] = '\0';
+}
+
+// Starts this map's capture once the map is up and the database ready; called from both.
+void StartNavCapture()
+{
+    if (g_navStarted || !g_mapActive || !g_ready || g_disabled || !g_haveMaps || g_db == null) return;
+    g_navStarted = true;
+
+    char path[PLATFORM_MAX_PATH];
+    Format(path, sizeof(path), "maps/%s.nav", g_map);
+    File f = OpenFile(path, "rb", true, NULL_STRING);
+    if (f == null)
+    {
+        LogMessage("[STATS2] No nav for %s: no floor plan recorded", g_map);
+        return;
+    }
+    int magic, places, unnamed, len;
+    bool ok = f.ReadInt32(magic) && magic == NAV_MAGIC && f.ReadInt32(g_navVersion) && f.ReadInt32(g_navSubversion)
+           && f.ReadInt32(g_navBspSize) && NavSkip(f, 1) && f.ReadUint16(places);
+    for (int i = 0; ok && i < places; i++)
+        ok = f.ReadUint16(len) && NavSkip(f, len);
+    ok = ok && f.ReadUint8(unnamed) && f.ReadInt32(g_navAreaCount);
+    if (!ok || g_navVersion != 16 || g_navAreaCount <= 0 || g_navAreaCount > 200000)
+    {
+        LogError("[STATS2] %s: nav format not understood (version %d.%d, %d areas): no floor plan recorded",
+                 path, g_navVersion, g_navSubversion, g_navAreaCount);
+        delete f;
+        return;
+    }
+    // The subversion says how big a hiding spot is: 17 bytes up to 3, 19 from 4. Some maps pack a nav
+    // whose subversion field holds the map's size instead (dusty_anguish_coopvfix's says 63295835 over
+    // an otherwise intact 16.3 file), so it is only a first guess: the other size is tried if the areas
+    // don't read.
+    g_navHideSize = g_navSubversion == 4 ? 19 : 17;
+    g_navAreasStart = f.Position;
+    g_navFile = f;
+    g_navSize = FileSize(path, true, NULL_STRING);
+    Format(path, sizeof(path), "maps/%s.bsp", g_map);
+    g_bspSize = FileSize(path, true, NULL_STRING);
+    if (g_bspSize > 0 && g_bspSize != g_navBspSize)
+        LogMessage("[STATS2] %s.nav was built for a %d-byte map but the map is %d bytes: its floor plan may not match", g_map, g_navBspSize, g_bspSize);
+
+    char map[330], q[700];
+    Quote(g_map, map, sizeof(map));
+    Format(g_navTupleHead, sizeof(g_navTupleHead), "%s,%d,%d,%d", map, g_navSize, g_navBspSize, g_navAreaCount);
+    Format(q, sizeof(q), "SELECT map_version_id FROM map_nav_files WHERE map_name = %s AND nav_size = %d AND nav_bsp_size = %d AND area_count = %d",
+           map, g_navSize, g_navBspSize, g_navAreaCount);
+    g_navGen = g_dbGen;
+    g_db.Query(OnNavLookup, q, g_navSerial);
+}
+
+public void OnNavLookup(Database db, DBResultSet results, const char[] error, int serial)
+{
+    if (serial != g_navSerial) return;
+    if (results == null)
+    {
+        LogError("[STATS2] Looking up %s's nav failed: %s", g_map, error);
+        delete g_navFile;
+        // Read again once reconnected (OnTablesChecked starts it).
+        if (IsConnectionLost(error))
+        {
+            DatabaseLost(g_navGen, error);
+            ResetNavCapture();
+            StartNavCapture();    // at once if this was an older connection and a new one is up
+        }
+        return;
+    }
+    if (results.FetchRow())
+    {
+        g_navKnown = true;
+        delete g_navFile;
+        return;
+    }
+    LogMessage("[STATS2] New nav for %s (%d areas, version %d.%d): recording its floor plan", g_map, g_navAreaCount, g_navVersion, g_navSubversion);
+    CreateTimer(0.1, Timer_ReadNav, serial, TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
+}
+
+public Action Timer_ReadNav(Handle timer, int serial)
+{
+    if (serial != g_navSerial || g_navFile == null) return Plugin_Stop;
+    char tuple[400];
+    for (int n = 0; n < NAV_AREAS_PER_TICK && g_navAreasRead < g_navAreaCount; n++)
+    {
+        if (!ReadNavArea(g_navFile, tuple, sizeof(tuple)))
+        {
+            if (!g_navHideRetried && g_navFile.Seek(g_navAreasStart, SEEK_SET) && g_navFile.Position == g_navAreasStart)
+            {
+                g_navHideRetried = true;
+                g_navHideSize = g_navHideSize == 19 ? 17 : 19;
+                g_navAreasRead = 0;
+                g_navStmts.Clear();
+                g_navStmt[0] = '\0';
+                return Plugin_Continue;
+            }
+            LogError("[STATS2] %s.nav: area %d of %d not understood (version %d.%d): no floor plan recorded",
+                     g_map, g_navAreasRead + 1, g_navAreaCount, g_navVersion, g_navSubversion);
+            delete g_navFile;
+            g_navStmts.Clear();
+            return Plugin_Stop;
+        }
+        AddNavTuple(tuple);
+        g_navAreasRead++;
+    }
+    if (g_navAreasRead < g_navAreaCount) return Plugin_Continue;
+
+    delete g_navFile;
+    if (g_navStmt[0] != '\0')
+    {
+        g_navStmts.PushString(g_navStmt);
+        g_navStmt[0] = '\0';
+    }
+    SendNavUpload();
+    return Plugin_Stop;
+}
+
+// Skips n bytes. Always from the start of the file: on a file the game serves from a VPK (navs from a
+// fixed-nav workshop pack) a seek from the current position lands near the end of the file instead.
+bool NavSkip(File f, int n)
+{
+    int to = f.Position + n;
+    return f.Seek(to, SEEK_SET) && f.Position == to;
+}
+
+void SwapFloat(float &a, float &b)
+{
+    float t = a;
+    a = b;
+    b = t;
+}
+
+// Reads one area at the file's position into a staging row's VALUES tuple. False if the bytes don't
+// fit the layout: the capture then reads again with the other hiding-spot size, or ends.
+bool ReadNavArea(File f, char[] tuple, int maxlen)
+{
+    int id, attributes, n, v;
+    float c[8];
+    if (!f.ReadInt32(id) || !f.ReadInt32(attributes)) return false;
+    for (int i = 0; i < 8; i++)
+    {
+        if (!f.ReadInt32(v)) return false;
+        c[i] = view_as<float>(v);
+    }
+    // c: nw x y z, se x y z, ne z, sw z. Bytes read with the wrong layout come out as coordinates far
+    // outside any map.
+    for (int i = 0; i < 8; i++)
+        if (!(FloatAbs(c[i]) <= 32768.0)) return false;
+    // A few areas are stored mirrored (the_burbs_coop has one 17 units "inverted" north to south):
+    // name the corners so that nw is the smallest x and y.
+    if (c[0] > c[3])
+    {
+        SwapFloat(c[0], c[3]);
+        SwapFloat(c[2], c[6]);                                 // nw z <-> ne z
+        SwapFloat(c[5], c[7]);                                 // se z <-> sw z
+    }
+    if (c[1] > c[4])
+    {
+        SwapFloat(c[1], c[4]);
+        SwapFloat(c[2], c[7]);                                 // nw z <-> sw z
+        SwapFloat(c[5], c[6]);                                 // se z <-> ne z
+    }
+    for (int dir = 0; dir < 4; dir++)                          // connections
+        if (!f.ReadInt32(n) || n < 0 || n > 4096 || !NavSkip(f, 4 * n)) return false;
+    if (!f.ReadUint8(n) || !NavSkip(f, n * g_navHideSize)) return false;   // hiding spots
+    // Encounter paths (most navs have none): from area and direction, to area and direction, then the
+    // spots along the way, 5 bytes each.
+    int spots;
+    if (!f.ReadInt32(n) || n < 0 || n > 100000) return false;
+    for (int k = 0; k < n; k++)
+        if (!NavSkip(f, 10) || !f.ReadUint8(spots) || !NavSkip(f, 5 * spots)) return false;
+    if (!NavSkip(f, 2)) return false;                          // place
+    for (int dir = 0; dir < 2; dir++)                          // ladders
+        if (!f.ReadInt32(n) || n < 0 || n > 4096 || !NavSkip(f, 4 * n)) return false;
+    if (!NavSkip(f, 24)) return false;                         // earliest occupy times, light intensity
+    if (!f.ReadInt32(n) || n < 0 || n > 1000000 || !NavSkip(f, 5 * n)) return false;   // visible areas
+    if (!NavSkip(f, 8)) return false;                          // inherited visibility, Insurgency's own data
+    Format(tuple, maxlen, "(%s,%d,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f)",
+           g_navTupleHead, id, attributes, c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]);
+    return true;
+}
+
+void AddNavTuple(const char[] tuple)
+{
+    static const char insert[] = "INSERT INTO map_nav_upload (map_name, nav_size, nav_bsp_size, area_count, area_id, attributes, nw_x, nw_y, nw_z, se_x, se_y, se_z, ne_z, sw_z) VALUES ";
+    static const char suffix[] = " ON CONFLICT DO NOTHING";
+    if (g_navStmt[0] != '\0' && strlen(g_navStmt) + strlen(tuple) + sizeof(suffix) + 2 >= STMT_MAX)
+    {
+        StrCat(g_navStmt, sizeof(g_navStmt), suffix);
+        g_navStmts.PushString(g_navStmt);
+        g_navStmt[0] = '\0';
+    }
+    if (g_navStmt[0] == '\0')
+        strcopy(g_navStmt, sizeof(g_navStmt), insert);
+    else
+        StrCat(g_navStmt, sizeof(g_navStmt), ",");
+    StrCat(g_navStmt, sizeof(g_navStmt), tuple);
+}
+
+// The subversion recorded for the nav: its own when that matches the layout it was read with, else the
+// first subversion with that layout (a junk value wouldn't fit a smallint anyway).
+int NavLayoutSubversion()
+{
+    if (g_navHideSize == 19) return g_navSubversion >= 4 && g_navSubversion <= 32767 ? g_navSubversion : 4;
+    return g_navSubversion >= 0 && g_navSubversion <= 3 ? g_navSubversion : 3;
+}
+
+void SendNavUpload()
+{
+    if (g_db == null)
+    {
+        // Lost while reading: read it again once reconnected.
+        ResetNavCapture();
+        return;
+    }
+    char map[330], stmt[STMT_MAX + 1], bsp[24];
+    Quote(g_map, map, sizeof(map));
+    if (g_bspSize > 0) IntToString(g_bspSize, bsp, sizeof(bsp));
+    else strcopy(bsp, sizeof(bsp), "NULL");
+
+    Transaction txn = new Transaction();
+    Format(stmt, sizeof(stmt), "DELETE FROM map_nav_upload WHERE map_name = %s AND nav_size = %d AND nav_bsp_size = %d AND area_count = %d",
+           map, g_navSize, g_navBspSize, g_navAreaCount);
+    txn.AddQuery(stmt);
+    for (int i = 0; i < g_navStmts.Length; i++)
+    {
+        g_navStmts.GetString(i, stmt, sizeof(stmt));
+        if (StrContains(stmt, " ON CONFLICT DO NOTHING") == -1) StrCat(stmt, sizeof(stmt), " ON CONFLICT DO NOTHING");
+        txn.AddQuery(stmt);
+    }
+    g_navStmts.Clear();
+    Format(stmt, sizeof(stmt), "SELECT stats_map_nav_finish(%s, %d, %d, %d, %d::smallint, %d::smallint, %s)",
+           map, g_navSize, g_navBspSize, g_navAreaCount, g_navVersion, NavLayoutSubversion(), bsp);
+    txn.AddQuery(stmt);
+    g_navGen = g_dbGen;
+    g_db.Execute(txn, OnNavUploaded, OnNavUploadFailed, g_navSerial);
+}
+
+public void OnNavUploaded(Database db, int serial, int numQueries, DBResultSet[] results, any[] queryData)
+{
+    LogMessage("[STATS2] Recorded the floor plan of %s", g_map);
+    if (serial == g_navSerial) g_navKnown = true;
+}
+
+public void OnNavUploadFailed(Database db, int serial, int numQueries, const char[] error, int failIndex, any[] queryData)
+{
+    // Not retried, unless the connection was lost: the next load of this map tries again.
+    LogError("[STATS2] Recording the floor plan of %s failed at query %d of %d: %s", g_map, failIndex + 1, numQueries, error);
+    if (IsConnectionLost(error) && serial == g_navSerial)
+    {
+        DatabaseLost(g_navGen, error);
+        ResetNavCapture();
+        StartNavCapture();
+    }
+}
+
+// Statements for a flush with round rows: at a round's end, the links from the map run to its floor
+// plan and its objective layout.
+void AddMapStatements(ArrayList queries, const char[] head)
+{
+    if (!g_haveMaps) return;
+    char stmt[STMT_MAX + 1];
+    if (g_navKnown && (g_roundOver || g_closingRound))
+    {
+        char map[330];
+        Quote(g_map, map, sizeof(map));
+        Format(stmt, sizeof(stmt),
+               "%sUPDATE map_runs SET map_version_id = f.map_version_id FROM map_nav_files f "
+             ... "WHERE map_runs.map_run_id = (SELECT map_run_id FROM rounds WHERE round_id = (SELECT id FROM r)) AND map_runs.map_version_id IS NULL "
+             ... "AND f.map_name = %s AND f.nav_size = %d AND f.nav_bsp_size = %d AND f.area_count = %d",
+               head, map, g_navSize, g_navBspSize, g_navAreaCount);
+        queries.PushString(stmt);
+    }
+    if (g_layoutId > 0 && (g_roundOver || g_closingRound))
+    {
+        Format(stmt, sizeof(stmt),
+               "%sUPDATE map_runs SET objective_layout_id = %d WHERE map_run_id = (SELECT map_run_id FROM rounds WHERE round_id = (SELECT id FROM r)) "
+             ... "AND objective_layout_id IS NULL",
+               head, g_layoutId);
+        queries.PushString(stmt);
+    }
+}
+
+// ===================================================================================================
+// Objective layouts (stats_13_maps.sql)
+// ===================================================================================================
+//
+// At map load, the mode's objectives and the spawn zones that go with each, read from the map's
+// objective file (maps/<map>.txt, through the engine's file system) and placed from the live entities:
+//
+//   - The "<mode>" block's "controlpoint" entries, in order, are the objectives (control point 0 = A).
+//     Each is at the point_controlpoint of that name. It is a cache when an obj_weapon_cache stands
+//     there, and its capture zone is the smallest trigger_capture_zone around it. In outpost and
+//     survival these are the possible locations the game chooses among.
+//   - The block's "spawnzones" list names, per objective, the zone enabled while it is the target; each
+//     ins_spawnzone of that name gives a team's zone (where players resupply). Survival spawns on the
+//     nav mesh and lists none.
+//
+// The read is retried every LAYOUT_RETRY seconds until the objectives' entities exist (the mode's own
+// entities are spawned at level start), then sent to stats_record_layout(), which reuses an identical
+// layout of the map and mode or stores a new one. Nothing needs a round: map runs are linked to it at
+// their rounds' ends (AddMapStatements). A map without an objective file for its mode falls back to
+// the objectives ins_objective_resource has.
+
+void ResetLayoutCapture()
+{
+    g_layoutSerial++;
+    g_layoutStarted   = false;
+    g_layoutTries     = 0;
+    g_layoutId        = 0;
+    g_layoutCount     = 0;
+    g_layoutZoneCount = 0;
+}
+
+// Starts this map's read once the map is up and the database ready; called from both.
+void StartLayoutCapture()
+{
+    if (g_layoutStarted || !g_mapActive || !g_ready || g_disabled || !g_haveMaps || g_db == null) return;
+    g_layoutStarted = true;
+    CreateTimer(LAYOUT_RETRY, Timer_ReadLayout, g_layoutSerial, TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
+}
+
+public Action Timer_ReadLayout(Handle timer, int serial)
+{
+    if (serial != g_layoutSerial) return Plugin_Stop;
+    bool last = ++g_layoutTries >= LAYOUT_TRIES;
+    if (ReadLayout(last))
+    {
+        SendLayout();
+        return Plugin_Stop;
+    }
+    if (last)
+    {
+        LogMessage("[STATS2] No objectives found for %s (%s): no objective layout recorded", g_map, g_mode);
+        return Plugin_Stop;
+    }
+    return Plugin_Continue;
+}
+
+// Reads the mode's objectives and spawn zones. False to try again later: an objective's entity is not
+// there yet (on the last try those objectives are left out), or none were found.
+bool ReadLayout(bool last)
+{
+    for (int i = 0; i < LAYOUT_MAX_POINTS; i++) g_layoutSeen[i] = false;
+    g_layoutCount     = 0;
+    g_layoutZoneCount = 0;
+
+    char path[PLATFORM_MAX_PATH], key[64], value[96];
+    Format(path, sizeof(path), "maps/%s.txt", g_map);
+    KeyValues kv = new KeyValues("cpsetup");
+    if (!kv.ImportFromFile(path) || !kv.JumpToKey(g_mode))
+    {
+        delete kv;
+        ReadObjectivesFromResource();
+        return g_layoutCount > 0;
+    }
+
+    ArrayList zoneNames = new ArrayList(ByteCountToCells(sizeof(value)));
+    bool missing = false;
+    if (kv.GotoFirstSubKey(false))
+    {
+        do
+        {
+            kv.GetSectionName(key, sizeof(key));
+            if (StrEqual(key, "controlpoint", false))
+            {
+                kv.GetString(NULL_STRING, value, sizeof(value));
+                if (g_layoutCount >= LAYOUT_MAX_POINTS) continue;
+                if (!PlaceObjective(g_layoutCount, value)) missing = true;
+                g_layoutCount++;
+            }
+            else if (StrEqual(key, "spawnzones", false) && kv.GotoFirstSubKey(false))
+            {
+                do
+                {
+                    kv.GetSectionName(key, sizeof(key));
+                    if (!IsAllDigits(key) || key[0] == '\0') continue;
+                    kv.GetString(NULL_STRING, value, sizeof(value));
+                    int cp = StringToInt(key);
+                    if (cp < 0 || cp >= LAYOUT_MAX_POINTS) continue;
+                    while (zoneNames.Length <= cp) zoneNames.PushString("");
+                    zoneNames.SetString(cp, value);
+                }
+                while (kv.GotoNextKey(false));
+                kv.GoBack();
+            }
+        }
+        while (kv.GotoNextKey(false));
+    }
+    delete kv;
+    if (missing && !last)
+    {
+        delete zoneNames;
+        return false;
+    }
+    for (int cp = 0; cp < zoneNames.Length && cp < g_layoutCount; cp++)
+    {
+        zoneNames.GetString(cp, value, sizeof(value));
+        if (value[0] != '\0' && g_layoutSeen[cp]) ReadSpawnZones(cp, value);
+    }
+    delete zoneNames;
+    for (int cp = 0; cp < g_layoutCount; cp++)
+        if (g_layoutSeen[cp]) return true;
+    return false;
+}
+
+// Places objective cp at the point_controlpoint named name. False if there is none (yet).
+bool PlaceObjective(int cp, const char[] name)
+{
+    int point = NamedEntity("point_controlpoint", name);
+    if (point == -1 || !HasEntProp(point, Prop_Data, "m_vecAbsOrigin")) return false;
+    float pos[3];
+    GetEntPropVector(point, Prop_Data, "m_vecAbsOrigin", pos);
+    strcopy(g_layoutName[cp], sizeof(g_layoutName[]), name);
+    SetObjective(cp, pos);
+    return true;
+}
+
+// Objectives from ins_objective_resource, for a map without an objective file for its mode: named
+// after the point_controlpoint at each.
+void ReadObjectivesFromResource()
+{
+    int res = FindEntityByClassname(-1, "ins_objective_resource");
+    if (res == -1 || !HasEntProp(res, Prop_Send, "m_iNumControlPoints") || !HasEntProp(res, Prop_Send, "m_vCPPositions")) return;
+    int n = GetEntProp(res, Prop_Send, "m_iNumControlPoints");
+    int size = GetEntPropArraySize(res, Prop_Send, "m_vCPPositions");
+    if (n > size) n = size;
+    if (n > LAYOUT_MAX_POINTS) n = LAYOUT_MAX_POINTS;
+    for (int cp = 0; cp < n; cp++)
+    {
+        float pos[3];
+        GetEntPropVector(res, Prop_Send, "m_vCPPositions", pos, cp);
+        if (pos[0] == 0.0 && pos[1] == 0.0 && pos[2] == 0.0) continue;
+        g_layoutName[cp][0] = '\0';
+        int point = NearEntity("point_controlpoint", pos, 96.0, 200.0);
+        if (point != -1 && HasEntProp(point, Prop_Data, "m_iName"))
+            GetEntPropString(point, Prop_Data, "m_iName", g_layoutName[cp], sizeof(g_layoutName[]));
+        SetObjective(cp, pos);
+    }
+    g_layoutCount = n;
+}
+
+// Records objective cp at pos: whether it is a cache, and its capture zone.
+void SetObjective(int cp, const float pos[3])
+{
+    g_layoutSeen[cp]    = true;
+    g_layoutPos[cp]     = pos;
+    g_layoutCache[cp]   = NearEntity("obj_weapon_cache", pos, 160.0, 200.0) != -1;
+    g_layoutHasZone[cp] = false;
+    if (g_layoutCache[cp]) return;
+    // The smallest capture zone around the objective.
+    float best = -1.0, box[6];
+    int e = -1;
+    while ((e = FindEntityByClassname(e, "trigger_capture_zone")) != -1)
+    {
+        if (!EntityBox(e, box)) continue;
+        if (pos[0] < box[0] - 32.0 || pos[0] > box[3] + 32.0 || pos[1] < box[1] - 32.0 || pos[1] > box[4] + 32.0
+            || pos[2] < box[2] - 256.0 || pos[2] > box[5] + 256.0) continue;
+        float area = (box[3] - box[0]) * (box[4] - box[1]);
+        if (best >= 0.0 && area >= best) continue;
+        best = area;
+        for (int i = 0; i < 6; i++) g_layoutZone[cp][i] = box[i];
+        g_layoutHasZone[cp] = true;
+    }
+}
+
+// The first entity of a class with the given targetname (any case), or -1.
+int NamedEntity(const char[] classname, const char[] name)
+{
+    char buf[96];
+    int e = -1;
+    while ((e = FindEntityByClassname(e, classname)) != -1)
+    {
+        if (!HasEntProp(e, Prop_Data, "m_iName")) continue;
+        GetEntPropString(e, Prop_Data, "m_iName", buf, sizeof(buf));
+        if (StrEqual(buf, name, false)) return e;
+    }
+    return -1;
+}
+
+// The entity of a class nearest pos within the given horizontal and vertical distances, or -1.
+int NearEntity(const char[] classname, const float pos[3], float maxXY, float maxZ)
+{
+    int best = -1, e = -1;
+    float bestDist = maxXY, o[3];
+    while ((e = FindEntityByClassname(e, classname)) != -1)
+    {
+        if (!HasEntProp(e, Prop_Data, "m_vecAbsOrigin")) continue;
+        GetEntPropVector(e, Prop_Data, "m_vecAbsOrigin", o);
+        float d = SquareRoot((o[0] - pos[0]) * (o[0] - pos[0]) + (o[1] - pos[1]) * (o[1] - pos[1]));
+        if (d <= bestDist && FloatAbs(o[2] - pos[2]) <= maxZ)
+        {
+            best     = e;
+            bestDist = d;
+        }
+    }
+    return best;
+}
+
+// A brush entity's world bounds as {min x, y, z, max x, y, z}: its origin plus its collision bounds.
+bool EntityBox(int e, float box[6])
+{
+    float o[3], mins[3], maxs[3];
+    if (HasEntProp(e, Prop_Send, "m_vecMins") && HasEntProp(e, Prop_Send, "m_vecMaxs"))
+    {
+        GetEntPropVector(e, Prop_Send, "m_vecMins", mins);
+        GetEntPropVector(e, Prop_Send, "m_vecMaxs", maxs);
+    }
+    else if (HasEntProp(e, Prop_Data, "m_vecMins") && HasEntProp(e, Prop_Data, "m_vecMaxs"))
+    {
+        GetEntPropVector(e, Prop_Data, "m_vecMins", mins);
+        GetEntPropVector(e, Prop_Data, "m_vecMaxs", maxs);
+    }
+    else
+        return false;
+    if (maxs[0] <= mins[0] || maxs[1] <= mins[1] || !HasEntProp(e, Prop_Data, "m_vecAbsOrigin")) return false;
+    GetEntPropVector(e, Prop_Data, "m_vecAbsOrigin", o);
+    for (int i = 0; i < 3; i++)
+    {
+        box[i]     = o[i] + mins[i];
+        box[i + 3] = o[i] + maxs[i];
+    }
+    return true;
+}
+
+// Every ins_spawnzone named name, as objective cp's zones for their teams.
+void ReadSpawnZones(int cp, const char[] name)
+{
+    char buf[96];
+    float box[6];
+    int e = -1;
+    while ((e = FindEntityByClassname(e, "ins_spawnzone")) != -1)
+    {
+        if (!HasEntProp(e, Prop_Data, "m_iName") || !HasEntProp(e, Prop_Data, "m_iTeamNum")) continue;
+        GetEntPropString(e, Prop_Data, "m_iName", buf, sizeof(buf));
+        if (!StrEqual(buf, name, false)) continue;
+        int team = GetEntProp(e, Prop_Data, "m_iTeamNum");
+        if (team != TEAM_SECURITY && team != TEAM_INSURGENT) continue;
+        if (!EntityBox(e, box) || g_layoutZoneCount >= LAYOUT_MAX_ZONES) continue;
+        g_layoutZoneCp[g_layoutZoneCount]   = cp;
+        g_layoutZoneTeam[g_layoutZoneCount] = team;
+        for (int i = 0; i < 6; i++) g_layoutZoneBox[g_layoutZoneCount][i] = box[i];
+        g_layoutZoneCount++;
+    }
+}
+
+// Sends the layout to stats_record_layout(); its id comes back for linking map runs.
+void SendLayout()
+{
+    if (g_db == null)
+    {
+        ResetLayoutCapture();    // read again once reconnected
+        return;
+    }
+    char json[STMT_MAX / 2], piece[400], qname[160];
+    strcopy(json, sizeof(json), "{\"objectives\":[");
+    int objectives = 0;
+    for (int cp = 0; cp < g_layoutCount; cp++)
+    {
+        if (!g_layoutSeen[cp]) continue;
+        JsonQuote(g_layoutName[cp], qname, sizeof(qname));
+        Format(piece, sizeof(piece), "%s{\"cp\":%d,\"name\":%s,\"kind\":\"%s\",\"pos\":[%.1f,%.1f,%.1f],\"zone\":",
+               objectives > 0 ? "," : "", cp, qname, g_layoutCache[cp] ? "cache" : "capture",
+               g_layoutPos[cp][0], g_layoutPos[cp][1], g_layoutPos[cp][2]);
+        if (g_layoutHasZone[cp])
+            Format(piece, sizeof(piece), "%s[%.1f,%.1f,%.1f,%.1f,%.1f,%.1f]}", piece, g_layoutZone[cp][0], g_layoutZone[cp][1],
+                   g_layoutZone[cp][2], g_layoutZone[cp][3], g_layoutZone[cp][4], g_layoutZone[cp][5]);
+        else
+            StrCat(piece, sizeof(piece), "null}");
+        if (strlen(json) + strlen(piece) + 64 >= sizeof(json)) break;
+        StrCat(json, sizeof(json), piece);
+        objectives++;
+    }
+    StrCat(json, sizeof(json), "],\"spawn_zones\":[");
+    for (int i = 0; i < g_layoutZoneCount; i++)
+    {
+        Format(piece, sizeof(piece), "%s{\"cp\":%d,\"team\":\"%s\",\"box\":[%.1f,%.1f,%.1f,%.1f,%.1f,%.1f]}",
+               i > 0 ? "," : "", g_layoutZoneCp[i], g_layoutZoneTeam[i] == TEAM_SECURITY ? "security" : "insurgents",
+               g_layoutZoneBox[i][0], g_layoutZoneBox[i][1], g_layoutZoneBox[i][2],
+               g_layoutZoneBox[i][3], g_layoutZoneBox[i][4], g_layoutZoneBox[i][5]);
+        if (strlen(json) + strlen(piece) + 8 >= sizeof(json)) break;
+        StrCat(json, sizeof(json), piece);
+    }
+    StrCat(json, sizeof(json), "]}");
+
+    char quoted[STMT_MAX / 2 + 200], map[330], mode[140], q[STMT_MAX];
+    Quote(json, quoted, sizeof(quoted));
+    Quote(g_map, map, sizeof(map));
+    Quote(g_mode, mode, sizeof(mode));
+    Format(q, sizeof(q), "SELECT stats_record_layout(%s, %s, %s::jsonb)", map, mode, quoted);
+    DataPack pack = new DataPack();
+    pack.WriteCell(g_layoutSerial);
+    pack.WriteCell(objectives);
+    pack.WriteCell(g_layoutZoneCount);
+    pack.WriteCell(g_dbGen);
+    g_db.Query(OnLayoutRecorded, q, pack);
+}
+
+public void OnLayoutRecorded(Database db, DBResultSet results, const char[] error, DataPack pack)
+{
+    pack.Reset();
+    int serial = pack.ReadCell(), objectives = pack.ReadCell(), zones = pack.ReadCell(), gen = pack.ReadCell();
+    delete pack;
+    if (results == null)
+    {
+        LogError("[STATS2] Recording the objective layout of %s (%s) failed: %s", g_map, g_mode, error);
+        if (IsConnectionLost(error))
+        {
+            DatabaseLost(gen, error);
+            if (serial == g_layoutSerial)
+            {
+                ResetLayoutCapture();
+                StartLayoutCapture();
+            }
+        }
+        return;
+    }
+    if (serial != g_layoutSerial || !results.FetchRow() || results.IsFieldNull(0)) return;
+    g_layoutId = results.FetchInt(0);
+    LogMessage("[STATS2] Objective layout of %s (%s): %d objectives, %d spawn zones (layout %d)", g_map, g_mode, objectives, zones, g_layoutId);
+}
+
+// ===================================================================================================
+// Localised names
+// ===================================================================================================
+//
+// With each theater it records, the English text of every print_name token the recorded weapons,
+// upgrades, gear and classes use (#M4A1 -> "M4A1") is upserted into localised_names
+// (stats_12_names.sql), one row per token, so readers such as the Discord bot need no copy of the
+// game's text. Only those tokens are kept, never whole files.
+//
+// The text is in the localisation files the server mounts, read through the engine's file system
+// (use_valve_fs), which sees the stock VPKs and workshop items as KeyValues.ImportFromFile does. The
+// files, in the order read, later ones winning a token both define:
+//   1. resource/insurgency_english.txt, the stock text;
+//   2. every *english*.txt directly in resource/ and resource/ui/, by name (closecaption_* and
+//      subtitles_* skipped: they are large and name no items);
+//   3. the files the theater's core/precache block names with "localize" (%language% -> english),
+//      which is how a mod's text reaches clients; one the server does not have is skipped.
+//
+// The files are UTF-16 LE with a byte order mark (UTF-8 is also read, with or without one), in the
+// KeyValues-like form "lang" { "Language" "English" "Tokens" { "token" "text" ... } }, with //
+// comments. A pair followed by a condition is kept only when it holds on a Windows client
+// ([$WIN32], [!$X360]; console ones are dropped). The text is decoded to code points here (surrogate
+// pairs joined, anything malformed U+FFFD) and sent as U&'' escapes, so the statement is plain ASCII
+// and can never carry invalid UTF-8.
+//
+// The upserts go in their own transaction with the next flush, so a problem with them can never
+// drop recorded stats.
+
+void WantLocalisedName(const char[] printName)
+{
+    if (printName[0] != '#' || printName[1] == '\0') return;
+    char token[128];
+    strcopy(token, sizeof(token), printName[1]);
+    StringToLower(token);
+    g_locWanted.SetValue(token, true);
+}
+
+// The files to read, in order. kv is at the theater's root.
+void FindLocalisationFiles(KeyValues kv)
+{
+    g_locFiles = new ArrayList(ByteCountToCells(PLATFORM_MAX_PATH));
+    g_locFileSeen = new StringMap();
+    AddLocalisationFile("resource/insurgency_english.txt");
+    AddLocalisationDir("resource");
+    AddLocalisationDir("resource/ui");
+
+    char key[64], value[PLATFORM_MAX_PATH];
+    if (kv.JumpToKey("core"))
+    {
+        if (kv.JumpToKey("precache"))
+        {
+            if (kv.GotoFirstSubKey(false))
+            {
+                do
+                {
+                    if (kv.GetDataType(NULL_STRING) == KvData_None) continue;
+                    kv.GetSectionName(key, sizeof(key));
+                    if (!StrEqual(key, "localize", false)) continue;
+                    kv.GetString(NULL_STRING, value, sizeof(value));
+                    ReplaceString(value, sizeof(value), "%language%", "english", false);
+                    AddLocalisationFile(value);
+                }
+                while (kv.GotoNextKey(false));
+                kv.GoBack();
+            }
+            kv.GoBack();
+        }
+        kv.GoBack();
+    }
+}
+
+void AddLocalisationFile(const char[] path)
+{
+    char lower[PLATFORM_MAX_PATH];
+    strcopy(lower, sizeof(lower), path);
+    StringToLower(lower);
+    ReplaceString(lower, sizeof(lower), "\\", "/");
+    if (g_locFileSeen.ContainsKey(lower)) return;
+    g_locFileSeen.SetValue(lower, true);
+    if (!FileExists(path, true))
+    {
+        LogMessage("[STATS2] Localisation file %s not found: its names are not recorded", path);
+        return;
+    }
+    g_locFiles.PushString(path);
+}
+
+void AddLocalisationDir(const char[] dir)
+{
+    DirectoryListing listing = OpenDirectory(dir, true);
+    if (listing == null) return;
+    ArrayList names = new ArrayList(ByteCountToCells(PLATFORM_MAX_PATH));
+    char name[PLATFORM_MAX_PATH], lower[PLATFORM_MAX_PATH], path[PLATFORM_MAX_PATH];
+    FileType type;
+    while (listing.GetNext(name, sizeof(name), type))
+    {
+        if (type != FileType_File) continue;
+        strcopy(lower, sizeof(lower), name);
+        StringToLower(lower);
+        int n = strlen(lower);
+        if (n < 4 || !StrEqual(lower[n - 4], ".txt") || StrContains(lower, "english") == -1) continue;
+        if (StrContains(lower, "closecaption") == 0 || StrContains(lower, "subtitles") == 0) continue;
+        names.PushString(name);
+    }
+    delete listing;
+    names.Sort(Sort_Ascending, Sort_String);
+    for (int i = 0; i < names.Length; i++)
+    {
+        names.GetString(i, name, sizeof(name));
+        Format(path, sizeof(path), "%s/%s", dir, name);
+        AddLocalisationFile(path);
+    }
+    delete names;
+}
+
+// Reads the files and queues the upserts.
+void RecordLocalisedNames()
+{
+    if (g_locWanted.Size == 0 || g_locFiles == null) return;
+    float started = GetEngineTime();
+    g_locText = new StringMap();
+    char path[PLATFORM_MAX_PATH], used[1024], piece[PLATFORM_MAX_PATH + 16];
+    used[0] = '\0';
+    for (int i = 0; i < g_locFiles.Length; i++)
+    {
+        g_locFiles.GetString(i, path, sizeof(path));
+        int found = ReadLocalisationFile(path);
+        if (found < 0)
+        {
+            LogError("[STATS2] Could not read localisation file %s", path);
+            continue;
+        }
+        if (found == 0) continue;
+        Format(piece, sizeof(piece), "%s%s (%d)", used[0] == '\0' ? "" : ", ", path, found);
+        StrCat(used, sizeof(used), piece);
+    }
+
+    // The tokens no file defines, for the log.
+    char missing[600], token[128], text[LOC_ESC_MAX];
+    missing[0] = '\0';
+    int nMissing = 0;
+    StringMapSnapshot snap = g_locWanted.Snapshot();
+    for (int i = 0; i < snap.Length; i++)
+    {
+        snap.GetKey(i, token, sizeof(token));
+        if (g_locText.ContainsKey(token)) continue;
+        if (nMissing++ < 20)
+        {
+            if (missing[0] != '\0') StrCat(missing, sizeof(missing), " ");
+            StrCat(missing, sizeof(missing), token);
+        }
+    }
+    delete snap;
+
+    // INSERT ... ON CONFLICT, split to fit STMT_MAX.
+    char head[] = "INSERT INTO localised_names (token, english, recorded_at) VALUES ";
+    char tail[] = " ON CONFLICT (token) DO UPDATE SET english = EXCLUDED.english, recorded_at = EXCLUDED.recorded_at";
+    char stmt[STMT_MAX + 1], tuple[LOC_ESC_MAX + 300], qtoken[300];
+    stmt[0] = '\0';
+    if (g_locQueries == null) g_locQueries = new ArrayList(ByteCountToCells(STMT_MAX + 1));
+    g_locQueries.Clear();
+    snap = g_locText.Snapshot();
+    for (int i = 0; i < snap.Length; i++)
+    {
+        snap.GetKey(i, token, sizeof(token));
+        g_locText.GetString(token, text, sizeof(text));
+        Quote(token, qtoken, sizeof(qtoken));
+        Format(tuple, sizeof(tuple), "(%s,U&'%s',now())", qtoken, text);
+        if (stmt[0] != '\0' && strlen(stmt) + strlen(tuple) + sizeof(tail) + 2 >= STMT_MAX)
+        {
+            StrCat(stmt, sizeof(stmt), tail);
+            g_locQueries.PushString(stmt);
+            stmt[0] = '\0';
+        }
+        if (stmt[0] == '\0') strcopy(stmt, sizeof(stmt), head);
+        else StrCat(stmt, sizeof(stmt), ",");
+        StrCat(stmt, sizeof(stmt), tuple);
+    }
+    delete snap;
+    if (stmt[0] != '\0')
+    {
+        StrCat(stmt, sizeof(stmt), tail);
+        g_locQueries.PushString(stmt);
+    }
+
+    LogMessage("[STATS2] Localised names: %d of %d tokens found in %d files in %.2f s (%d statements); from: %s",
+               g_locText.Size, g_locWanted.Size, g_locFiles.Length, GetEngineTime() - started, g_locQueries.Length,
+               used[0] == '\0' ? "none" : used);
+    if (nMissing > 0)
+        LogMessage("[STATS2] Localised names: %d tokens defined by no file, e.g. %s", nMissing, missing);
+    delete g_locText;
+}
+
+// Sends the queued upserts, in their own transaction (Execute retries a lost connection).
+void SendLocalisedNames()
+{
+    if (g_locQueries == null || g_locQueries.Length == 0) return;
+    ArrayList queries = g_locQueries;
+    g_locQueries = null;
+    Execute(queries, 0);
+}
+
+// Reads one file, keeping the text of wanted tokens in g_locText. The number kept, or -1 if it
+// could not be opened.
+int ReadLocalisationFile(const char[] path)
+{
+    g_locFile = OpenFile(path, "rb", true);
+    if (g_locFile == null) return -1;
+    g_locBufLen = 0;
+    g_locBufPos = 0;
+    g_locUnitBack = -1;
+    g_locCharBack = -1;
+
+    // Byte order mark: FF FE is UTF-16 LE, EF BB BF (or none) UTF-8.
+    int b0 = LocByte(), b1 = LocByte();
+    g_locUtf16 = b0 == 0xFF && b1 == 0xFE;
+    if (!g_locUtf16 && !(b0 == 0xEF && b1 == 0xBB && LocByte() == 0xBF))
+        g_locBufPos = 0;    // no mark: still the first buffer, so start again
+
+    int depth = 0, found = 0, type;
+    bool inTokens, haveKey, havePending;
+    char key[128], pendingKey[128], pendingText[LOC_ESC_MAX];
+    while ((type = LocToken()) != 0)
+    {
+        if (type == 4)
+        {
+            // A condition after a pair applies to that pair.
+            if (havePending && !LocConditionHolds()) havePending = false;
+            continue;
+        }
+        if (havePending)
+        {
+            g_locText.SetString(pendingKey, pendingText);
+            found++;
+            havePending = false;
+        }
+        if (type == 2)
+        {
+            depth++;
+            inTokens = depth == 2 && haveKey && StrEqual(key, "tokens");
+            haveKey = false;
+        }
+        else if (type == 3)
+        {
+            if (depth == 2) inTokens = false;
+            if (depth > 0) depth--;
+            haveKey = false;
+        }
+        else if (!haveKey)
+        {
+            TokenAsKey(key, sizeof(key));
+            haveKey = true;
+        }
+        else
+        {
+            haveKey = false;
+            int unused;
+            if (inTokens && depth == 2 && key[0] != '\0' && g_locWanted.GetValue(key, unused))
+            {
+                TokenAsLiteral(pendingText, sizeof(pendingText));
+                if (pendingText[0] != '\0')
+                {
+                    strcopy(pendingKey, sizeof(pendingKey), key);
+                    havePending = true;
+                }
+            }
+        }
+    }
+    if (havePending)
+    {
+        g_locText.SetString(pendingKey, pendingText);
+        found++;
+    }
+    delete g_locFile;
+    return found;
+}
+
+int LocByte()
+{
+    if (g_locBufPos >= g_locBufLen)
+    {
+        g_locBufLen = g_locFile.Read(g_locBuf, sizeof(g_locBuf), 1);
+        g_locBufPos = 0;
+        if (g_locBufLen <= 0)
+        {
+            g_locBufLen = 0;
+            return -1;
+        }
+    }
+    return g_locBuf[g_locBufPos++] & 0xFF;
+}
+
+// The next UTF-16 code unit, or byte for UTF-8; -1 at the end.
+int LocUnit()
+{
+    if (g_locUnitBack >= 0)
+    {
+        int u = g_locUnitBack;
+        g_locUnitBack = -1;
+        return u;
+    }
+    int lo = LocByte();
+    if (lo < 0 || !g_locUtf16) return lo;
+    int hi = LocByte();
+    if (hi < 0) return -1;
+    return lo | (hi << 8);
+}
+
+// The next code point, or -1 at the end. Malformed input gives U+FFFD, never a surrogate.
+int LocChar()
+{
+    if (g_locCharBack >= 0)
+    {
+        int c = g_locCharBack;
+        g_locCharBack = -1;
+        return c;
+    }
+    int u = LocUnit();
+    if (u < 0) return -1;
+    if (g_locUtf16)
+    {
+        if (u >= 0xD800 && u <= 0xDBFF)
+        {
+            int v = LocUnit();
+            if (v >= 0xDC00 && v <= 0xDFFF)
+                return 0x10000 + ((u - 0xD800) << 10) + (v - 0xDC00);
+            if (v >= 0) g_locUnitBack = v;
+            return 0xFFFD;
+        }
+        if (u >= 0xDC00 && u <= 0xDFFF) return 0xFFFD;
+        return u;
+    }
+    if (u < 0x80) return u;
+    int more, cp, min;
+    if (u >= 0xC2 && u <= 0xDF)      { more = 1; cp = u & 0x1F; min = 0x80; }
+    else if (u >= 0xE0 && u <= 0xEF) { more = 2; cp = u & 0x0F; min = 0x800; }
+    else if (u >= 0xF0 && u <= 0xF4) { more = 3; cp = u & 0x07; min = 0x10000; }
+    else return 0xFFFD;
+    for (int i = 0; i < more; i++)
+    {
+        int b = LocUnit();
+        if (b < 0x80 || b > 0xBF)
+        {
+            if (b >= 0) g_locUnitBack = b;
+            return 0xFFFD;
+        }
+        cp = (cp << 6) | (b & 0x3F);
+    }
+    if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return 0xFFFD;
+    return cp;
+}
+
+void TokenPush(int c)
+{
+    if (g_tokLen < LOC_TOKEN_MAX) g_tok[g_tokLen++] = c;
+}
+
+bool LocSpace(int c)
+{
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == 0xFEFF;
+}
+
+// The next token into g_tok: 0 end, 1 quoted string, 2 '{', 3 '}', 4 condition ([...], without
+// the brackets), 5 bare word.
+int LocToken()
+{
+    int c;
+    g_tokLen = 0;
+    for (;;)
+    {
+        c = LocChar();
+        if (c < 0) return 0;
+        if (LocSpace(c)) continue;
+        if (c == '/')
+        {
+            int d = LocChar();
+            if (d == '/')
+            {
+                while ((c = LocChar()) >= 0 && c != '\n') {}
+                continue;
+            }
+            if (d >= 0) g_locCharBack = d;
+        }
+        break;
+    }
+    if (c == '{') return 2;
+    if (c == '}') return 3;
+    if (c == '"')
+    {
+        while ((c = LocChar()) >= 0 && c != '"')
+        {
+            if (c == '\\')
+            {
+                int e = LocChar();
+                if (e < 0) break;
+                if (e == 'n') c = '\n';
+                else if (e == 't') c = '\t';
+                else if (e == '"' || e == '\\') c = e;
+                else
+                {
+                    TokenPush('\\');
+                    c = e;
+                }
+            }
+            TokenPush(c);
+        }
+        return 1;
+    }
+    if (c == '[')
+    {
+        while ((c = LocChar()) >= 0 && c != ']' && c != '\n') TokenPush(c);
+        return 4;
+    }
+    TokenPush(c);
+    while ((c = LocChar()) >= 0)
+    {
+        if (LocSpace(c) || c == '"' || c == '{' || c == '}')
+        {
+            g_locCharBack = c;
+            break;
+        }
+        TokenPush(c);
+    }
+    return 5;
+}
+
+// The token as a lower-case key; "" if it is not plain ASCII or too long.
+void TokenAsKey(char[] out, int maxlen)
+{
+    out[0] = '\0';
+    if (g_tokLen >= maxlen) return;
+    for (int i = 0; i < g_tokLen; i++)
+    {
+        int c = g_tok[i];
+        if (c <= 0 || c >= 0x80)
+        {
+            out[0] = '\0';
+            return;
+        }
+        out[i] = CharToLower(c);
+    }
+    out[g_tokLen] = '\0';
+}
+
+// The token, trimmed and cut to LOC_TEXT_MAX code points, as the body of a U&'' literal: printable
+// ASCII as is (' and \ doubled), everything else \XXXX or \+XXXXXX.
+void TokenAsLiteral(char[] out, int maxlen)
+{
+    int first = 0, last = g_tokLen - 1;
+    while (first <= last && g_tok[first] <= ' ') first++;
+    while (last >= first && g_tok[last] <= ' ') last--;
+    if (last - first + 1 > LOC_TEXT_MAX) last = first + LOC_TEXT_MAX - 1;
+    int j = 0;
+    for (int i = first; i <= last && j < maxlen - 10; i++)
+    {
+        int c = g_tok[i];
+        if (c == 0) continue;
+        if (c == '\'' || c == '\\')
+        {
+            out[j++] = c;
+            out[j++] = c;
+        }
+        else if (c >= 0x20 && c < 0x7F)
+        {
+            out[j++] = c;
+        }
+        else if (c < 0x10000)
+        {
+            Format(out[j], maxlen - j, "\\%04X", c);
+            j += 5;
+        }
+        else
+        {
+            Format(out[j], maxlen - j, "\\+%06X", c);
+            j += 8;
+        }
+    }
+    out[j] = '\0';
+}
+
+// Whether the condition in g_tok holds on a Windows PC client: terms joined by || and &&, each
+// optionally negated with !. $WIN32 and $WINDOWS hold; every other ($X360, $PS3, $OSX, ...) not.
+bool LocConditionHolds()
+{
+    char cond[128];
+    int j = 0;
+    for (int i = 0; i < g_tokLen && j < sizeof(cond) - 1; i++)
+    {
+        int c = g_tok[i];
+        if (c > ' ' && c < 0x80) cond[j++] = CharToUpper(c);
+    }
+    cond[j] = '\0';
+
+    char alts[8][128], terms[8][64];
+    int nAlts = ExplodeString(cond, "||", alts, sizeof(alts), sizeof(alts[]));
+    for (int a = 0; a < nAlts; a++)
+    {
+        int nTerms = ExplodeString(alts[a], "&&", terms, sizeof(terms), sizeof(terms[]));
+        bool all = nTerms > 0;
+        for (int t = 0; t < nTerms && all; t++)
+        {
+            bool neg = terms[t][0] == '!';
+            char name[64];
+            strcopy(name, sizeof(name), terms[t][neg ? 1 : 0]);
+            bool holds = StrEqual(name, "$WIN32") || StrEqual(name, "$WINDOWS");
+            all = holds != neg;
+        }
+        if (all) return true;
+    }
+    return false;
+}
+
+// ===================================================================================================
+// Traces (issue #113): gg2_trace says which trace file belongs to this round; the trace-uploader sets
+// json_key, json_bytes and uploaded_at once the file is in the bucket.
+// ===================================================================================================
+
+char g_traceRound[33], g_traceSession[33];
+int  g_traceVersion, g_traceRate, g_traceBotRate;
+
+public void Trace_OnRoundStart(const char[] traceRound, const char[] traceSession, int version, int rateHz, int botRateHz)
+{
+    strcopy(g_traceRound, sizeof(g_traceRound), traceRound);
+    strcopy(g_traceSession, sizeof(g_traceSession), traceSession);
+    g_traceVersion = version;
+    g_traceRate    = rateHz;
+    g_traceBotRate = botRateHz;
+}
+
+// Raised at round end, before gg2_stats2 flushes the round (at the next round_start or map end), so
+// the row goes out with the round's other rows under the same key.
+public void Trace_OnRoundEnd(const char[] traceRound, int humans, int bots)
+{
+    if (!HaveRound() || !StrEqual(traceRound, g_traceRound)) return;
+    char stmt[600];
+    Format(stmt, sizeof(stmt),
+           " INSERT INTO trace_rounds (round_id, trace_round, trace_session, format_version, rate_hz, bot_rate_hz, humans, bots) SELECT id, '%s', '%s', %d, %d, %d, %d, %d FROM r ON CONFLICT DO NOTHING",
+           g_traceRound, g_traceSession, g_traceVersion, g_traceRate, g_traceBotRate, humans, bots);
+    AddStmt(stmt);
+    g_traceRound[0] = '\0';
+}
+
+// ===================================================================================================
+// Objective zones, captures, bots, votes, frame time, feedback (issue #113, stats_14)
+//
+// Everything here is written only for rounds with a person on a team (g_roundHumans), like the round
+// row itself: stats_round_id would otherwise create rows for the rounds an empty server plays.
+// ===================================================================================================
+
+void StartTracking()
+{
+    g_cvStuckDistance = CreateConVar("gg2_stats2_stuck_distance", "32", "bot_stuck_spells: a bot that moves less than this (world units)...", _, true, 1.0);
+    g_cvStuckSeconds  = CreateConVar("gg2_stats2_stuck_seconds", "15", "...for at least this many seconds of live play is stuck", _, true, 1.0);
+    g_voteOptions = new ArrayList(ByteCountToCells(160));
+
+    HookEvent("controlpoint_starttouch", Track_ZoneTouch);
+    HookEvent("controlpoint_endtouch", Track_ZoneTouch);
+    HookEvent("player_spawn", Track_Spawn);
+    HookEvent("player_death", Track_Death);
+    HookEvent("player_disconnect", Track_Disconnect, EventHookMode_Pre);
+    HookEvent("weapon_fire", Track_Fire);
+    HookEvent("player_hurt", Track_Hurt);
+    CreateTimer(0.25, Timer_Track, _, TIMER_REPEAT);
+    CreateTimer(1.0, Timer_TrackSecond, _, TIMER_REPEAT);
+    RegConsoleCmd("sm_fb", Cmd_Feedback, "Send feedback about this map or round: !fb <text>");
+
+    UserMsg um = GetUserMessageId("MapVoteStart");
+    if (um != INVALID_MESSAGE_ID) HookUserMessage(um, UM_MapVoteStart);
+    else LogError("[STATS2] No MapVoteStart user message: map votes are recorded without their options");
+
+    GameData conf = new GameData("tug2.games");
+    if (conf == null) return;
+    DynamicDetour d;
+    if ((d = VoteDetour(conf, "CMapVoting::StartVote")) != null)
+    {
+        d.AddParam(HookParamType_Bool);
+        d.Enable(Hook_Pre, Detour_VoteStartPre);
+        d.Enable(Hook_Post, Detour_VoteStartPost);
+    }
+    if ((d = VoteDetour(conf, "CMapVoting::RegisterVote")) != null)
+    {
+        d.AddParam(HookParamType_CBaseEntity);
+        d.AddParam(HookParamType_Int);
+        d.Enable(Hook_Pre, Detour_VoteRegister);
+    }
+    if ((d = VoteDetour(conf, "CMapVoting::EndVote")) != null)
+    {
+        d.AddParam(HookParamType_Int);
+        d.Enable(Hook_Pre, Detour_VoteEnd);
+    }
+    delete conf;
+}
+
+DynamicDetour VoteDetour(GameData conf, const char[] name)
+{
+    Address addr = conf.GetMemSig(name);
+    if (addr == Address_Null)
+    {
+        LogError("[STATS2] %s not found in gamedata tug2.games: map votes are not recorded", name);
+        return null;
+    }
+    return new DynamicDetour(addr, CallConv_THISCALL, ReturnType_Void, ThisPointer_Address);
+}
+
+bool Tracking()
+{
+    return HaveRound() && !g_roundOver && !g_disabled;
+}
+
+int AliveOnTeam(int team)
+{
+    int n = 0;
+    for (int c = 1; c <= MaxClients; c++)
+        if (IsClientInGame(c) && IsPlayerAlive(c) && GetClientTeam(c) == team) n++;
+    return n;
+}
+
+int CpSlot(int cp)
+{
+    return (cp >= 0 && cp < MAX_CP) ? cp : 0;
+}
+
+int ActivePoint()
+{
+    int ent = FindEntityByClassname(-1, "ins_objective_resource");
+    if (ent == -1) return -1;
+    return GetEntProp(ent, Prop_Send, "m_nActivePushPointIndex");
+}
+
+// The side's identity for a row: "steam_id, bot_name" values, or false when the client has neither
+// (an unauthenticated person).
+bool Who(int client, char[] out, int maxlen)
+{
+    if (IsHuman(client))
+    {
+        NotePlayer(g_sid[client]);
+        Format(out, maxlen, "%s,NULL", g_sid[client]);
+        return true;
+    }
+    if (client < 1 || client > MaxClients || !IsClientInGame(client) || !IsFakeClient(client)) return false;
+    char name[MAX_NAME_LENGTH], q[140];
+    GetClientName(client, name, sizeof(name));
+    Quote(name, q, sizeof(q));
+    Format(out, maxlen, "NULL,%s", q);
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// hits.inflictor: what dealt the damage when it was not the attacker (a grenade, rocket or cache).
+
+void NoteInflictor(int victim, int attacker, int inflictor)
+{
+    g_hitInflictor[victim][0] = '\0';
+    if (inflictor <= MaxClients || inflictor == attacker || !IsValidEntity(inflictor)) return;
+    char cls[64];
+    GetEntityClassname(inflictor, cls, sizeof(cls));
+    if (StrContains(cls, "weapon_") == 0) return;
+    strcopy(g_hitInflictor[victim], sizeof(g_hitInflictor[]), cls);
+    g_hitInflictorTick[victim] = GetGameTickCount();
+}
+
+void InflictorOf(int victim, char[] out, int maxlen)
+{
+    if (g_hitInflictor[victim][0] != '\0' && g_hitInflictorTick[victim] == GetGameTickCount())
+        Quote(g_hitInflictor[victim], out, maxlen);
+    else
+        strcopy(out, maxlen, "NULL");
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Round close: everything still open ends now, and the round's frame time is written.
+
+void CloseTracking(float now)
+{
+    for (int c = 1; c <= MaxClients; c++)
+    {
+        CloseZone(c, now);
+        CloseStuck(c, now);
+        CloseSpawnExit(c, now);
+        g_stuckSince[c] = 0.0;
+    }
+    if (g_roundHumans && g_perfFrames > 0)
+    {
+        float mean = g_perfSum / float(g_perfFrames) * 1000.0, max = g_perfMax * 1000.0;
+        if (max < mean) max = mean;
+        char stmt[400];
+        Format(stmt, sizeof(stmt),
+               " INSERT INTO round_perf (round_id, frames, frame_ms_mean, frame_ms_max, frames_over_tick, max_living_bots) SELECT id, %d, %.3f, %.3f, %d, %d FROM r ON CONFLICT DO NOTHING",
+               g_perfFrames, mean, max, g_perfOver, g_perfBots);
+        AddStmt(stmt);
+    }
+    g_perfFrames = 0;
+    g_perfSum    = 0.0;
+    g_perfMax    = 0.0;
+    g_perfLast   = 0.0;
+    g_perfOver   = 0;
+    g_perfBots   = 0;
+    g_capTeam    = -1;
+    g_capPoint   = -1;
+    for (int i = 0; i < MAX_CP; i++) g_capDone[i] = false;
+}
+
+public void OnGameFrame()
+{
+    if (!Tracking() || g_roundLive <= 0.0)
+    {
+        g_perfLast = 0.0;
+        return;
+    }
+    float now = GetEngineTime();
+    if (g_perfLast > 0.0)
+    {
+        float dt = now - g_perfLast;
+        g_perfFrames++;
+        g_perfSum += dt;
+        if (dt > g_perfMax) g_perfMax = dt;
+        if (dt > 1.5 * GetTickInterval()) g_perfOver++;
+    }
+    g_perfLast = now;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Zone visits: stays in the active objective's capture zone.
+
+public void Track_ZoneTouch(Event event, const char[] name, bool dontBroadcast)
+{
+    if (!Tracking()) return;
+    int client = GetClientOfUserId(event.GetInt("player"));
+    if (client < 1 || !IsClientInGame(client)) return;
+    float now = GetEngineTime();
+    if (StrEqual(name, "controlpoint_starttouch"))
+    {
+        int area = event.GetInt("area");
+        if (area != ActivePoint() || g_zoneSince[client] > 0.0 || !IsPlayerAlive(client)) return;
+        g_zoneSince[client] = now;
+        g_zonePoint[client] = area;
+    }
+    else if (event.GetInt("area") == g_zonePoint[client])
+    {
+        CloseZone(client, now);
+    }
+}
+
+void CloseZone(int client, float now)
+{
+    if (g_zoneSince[client] <= 0.0) return;
+    float since = g_zoneSince[client];
+    g_zoneSince[client] = 0.0;
+    char who[200], team[24], start[64], end[64], stmt[600];
+    if (!g_roundHumans || !IsClientInGame(client) || !Who(client, who, sizeof(who))) return;
+    TeamName(GetClientTeam(client), team, sizeof(team));
+    if (StrEqual(team, "NULL") || StrEqual(team, "'spectator'")) return;
+    Ts(since, start, sizeof(start));
+    Ts(now, end, sizeof(end));
+    Format(stmt, sizeof(stmt),
+           " INSERT INTO objective_zone_visits (round_id, control_point, steam_id, bot_name, team, entered_at, left_at) SELECT id, %d, %s, %s, %s, %s FROM r",
+           g_zonePoint[client], who, team, start, end);
+    AddStmt(stmt);
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Captures (polled), spawn-zone exits and the most bots alive.
+
+public Action Timer_Track(Handle timer)
+{
+    if (!Tracking()) return Plugin_Continue;
+    float now = GetEngineTime();
+    int ent = FindEntityByClassname(-1, "ins_objective_resource");
+    if (ent != -1)
+    {
+        int active = GetEntProp(ent, Prop_Send, "m_nActivePushPointIndex");
+        if (active != g_capPoint)
+        {
+            for (int c = 1; c <= MaxClients; c++) CloseZone(c, now);
+            g_capPoint = active;
+            g_capTeam  = 0;
+        }
+        if (active >= 0 && active < MAX_CP && active < GetEntPropArraySize(ent, Prop_Send, "m_iCappingTeam"))
+        {
+            int capping = GetEntProp(ent, Prop_Send, "m_iCappingTeam", _, active);
+            if (capping != g_capTeam)
+            {
+                if (capping >= TEAM_SECURITY && g_capTeam == 0)
+                    RecordCaptureProgress(active, "start", AliveOnTeam(capping), now);
+                else if (capping == 0 && g_capTeam >= TEAM_SECURITY && !g_capDone[active])
+                    RecordCaptureProgress(active, "interrupted", AliveOnTeam(g_capTeam), now);
+                g_capTeam = capping;
+            }
+        }
+    }
+
+    int bots = 0;
+    for (int c = 1; c <= MaxClients; c++)
+    {
+        if (!IsClientInGame(c) || !IsFakeClient(c) || !IsPlayerAlive(c)) continue;
+        bots++;
+        if (g_exitSpawned[c] > 0.0 && g_exitLeft[c] <= 0.0 && !(GetEntProp(c, Prop_Send, "m_iPlayerFlags") & PFLAG_SPAWNZONE))
+            g_exitLeft[c] = now;
+    }
+    if (bots > g_perfBots) g_perfBots = bots;
+    return Plugin_Continue;
+}
+
+void RecordCaptureProgress(int cp, const char[] kind, int alive, float now)
+{
+    if (!g_roundHumans) return;
+    char ts[64], stmt[300];
+    Ts(now, ts, sizeof(ts));
+    Format(stmt, sizeof(stmt),
+           " INSERT INTO capture_progress (round_id, control_point, at, kind, attackers_alive) SELECT id, %d, %s, '%s', %d FROM r ON CONFLICT DO NOTHING",
+           cp, ts, kind, alive);
+    AddStmt(stmt);
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Bots: stuck spells and spawn exits.
+
+public Action Timer_TrackSecond(Handle timer)
+{
+    if (!Tracking()) return Plugin_Continue;
+    float now = GetEngineTime();
+    bool live = g_roundLive > 0.0 && IsLive();
+    float distance = g_cvStuckDistance.FloatValue, seconds = g_cvStuckSeconds.FloatValue;
+    for (int c = 1; c <= MaxClients; c++)
+    {
+        if (!IsClientInGame(c) || !IsFakeClient(c) || !IsPlayerAlive(c)) continue;
+        float pos[3];
+        GetClientAbsOrigin(c, pos);
+        if (!live || g_stuckSince[c] <= 0.0)
+        {
+            CloseStuck(c, now);
+            g_stuckAnchor[c] = pos;
+            g_stuckSince[c]  = live ? now : 0.0;
+        }
+        else if (GetVectorDistance(pos, g_stuckAnchor[c]) >= distance)
+        {
+            CloseStuck(c, now);
+            g_stuckAnchor[c] = pos;
+            g_stuckSince[c]  = now;
+        }
+        else if (!g_stuckOpen[c] && now - g_stuckSince[c] >= seconds)
+        {
+            g_stuckOpen[c]  = true;
+            g_stuckPoint[c] = ActivePoint();
+        }
+
+        // An enemy in sight while the bot is still in its spawn zone.
+        if (g_exitSpawned[c] > 0.0 && g_exitLeft[c] <= 0.0 && g_exitSeen[c] <= 0.0 && EnemyInSight(c))
+            g_exitSeen[c] = now;
+    }
+    return Plugin_Continue;
+}
+
+bool EnemyInSight(int bot)
+{
+    float eye[3], target[3];
+    GetClientEyePosition(bot, eye);
+    int team = GetClientTeam(bot);
+    for (int c = 1; c <= MaxClients; c++)
+    {
+        if (c == bot || !IsClientInGame(c) || !IsPlayerAlive(c)) continue;
+        int other = GetClientTeam(c);
+        if (other < TEAM_SECURITY || other == team) continue;
+        GetClientEyePosition(c, target);
+        TR_TraceRayFilter(eye, target, MASK_VISIBLE, RayType_EndPoint, Filter_NotPlayers);
+        if (!TR_DidHit()) return true;
+    }
+    return false;
+}
+
+public bool Filter_NotPlayers(int entity, int mask)
+{
+    return entity > MaxClients;
+}
+
+void CloseStuck(int client, float now)
+{
+    if (!g_stuckOpen[client]) return;
+    g_stuckOpen[client] = false;
+    char who[200], start[64], end[64], cp[16] = "NULL", stmt[600];
+    if (!g_roundHumans || !IsClientInGame(client) || !IsFakeClient(client) || !Who(client, who, sizeof(who))) return;
+    Ts(g_stuckSince[client], start, sizeof(start));
+    Ts(now, end, sizeof(end));
+    if (g_stuckPoint[client] >= 0) IntToString(g_stuckPoint[client], cp, sizeof(cp));
+    // who is "NULL,'name'" for a bot: only the name goes in.
+    Format(stmt, sizeof(stmt),
+           " INSERT INTO bot_stuck_spells (round_id, bot_name, started_at, ended_at, x, y, z, control_point) SELECT id, %s, %s, %s, %.1f, %.1f, %.1f, %s FROM r ON CONFLICT DO NOTHING",
+           who[5], start, end, g_stuckAnchor[client][0], g_stuckAnchor[client][1], g_stuckAnchor[client][2], cp);
+    AddStmt(stmt);
+}
+
+public void Track_Spawn(Event event, const char[] name, bool dontBroadcast)
+{
+    int client = GetClientOfUserId(event.GetInt("userid"));
+    if (client < 1 || !IsClientInGame(client)) return;
+    float now = GetEngineTime();
+    CloseZone(client, now);
+    CloseStuck(client, now);
+    CloseSpawnExit(client, now);
+    g_stuckSince[client] = 0.0;
+    if (!Tracking() || !IsFakeClient(client) || GetClientTeam(client) < TEAM_SECURITY) return;
+    g_exitSpawned[client] = now;
+    g_exitLeft[client]    = 0.0;
+    g_exitEngaged[client] = 0.0;
+    g_exitSeen[client]    = 0.0;
+    char n[MAX_NAME_LENGTH], c[64], q[140];
+    GetClientName(client, n, sizeof(n));
+    Quote(n, g_exitName[client], sizeof(g_exitName[]));
+    strcopy(g_exitClass[client], sizeof(g_exitClass[]), "NULL");
+    if (ClassTemplate_Get(client, c, sizeof(c)) && c[0] != '\0')
+    {
+        Quote(c, q, sizeof(q));
+        Format(g_exitClass[client], sizeof(g_exitClass[]), "(SELECT bot_class_id FROM bot_classes WHERE class_template = %s)", q);
+        g_flushBotClasses.SetValue(c, true);
+    }
+}
+
+void CloseSpawnExit(int client, float now)
+{
+    if (g_exitSpawned[client] <= 0.0) return;
+    float spawned = g_exitSpawned[client];
+    g_exitSpawned[client] = 0.0;
+    if (!g_roundHumans) return;
+    char sp[64], left[64] = "NULL", engaged[64] = "NULL", seen[64] = "NULL", end[64], stmt[900];
+    Ts(spawned, sp, sizeof(sp));
+    if (g_exitLeft[client] > 0.0) Ts(g_exitLeft[client], left, sizeof(left));
+    if (g_exitEngaged[client] > 0.0) Ts(g_exitEngaged[client], engaged, sizeof(engaged));
+    if (g_exitSeen[client] > 0.0) Ts(g_exitSeen[client], seen, sizeof(seen));
+    Ts(now, end, sizeof(end));
+    Format(stmt, sizeof(stmt),
+           " INSERT INTO bot_spawn_exits (round_id, bot_name, bot_class_id, spawned_at, left_spawn_at, first_engaged_at, first_enemy_seen_at, ended_at) SELECT id, %s, %s, %s, %s, %s, %s, %s FROM r ON CONFLICT DO NOTHING",
+           g_exitName[client], g_exitClass[client], sp, left, engaged, seen, end);
+    AddStmt(stmt);
+}
+
+void Engaged(int client)
+{
+    if (client >= 1 && client <= MaxClients && g_exitSpawned[client] > 0.0 && g_exitEngaged[client] <= 0.0)
+        g_exitEngaged[client] = GetEngineTime();
+}
+
+public void Track_Fire(Event event, const char[] name, bool dontBroadcast)
+{
+    Engaged(GetClientOfUserId(event.GetInt("userid")));
+}
+
+public void Track_Hurt(Event event, const char[] name, bool dontBroadcast)
+{
+    int victim = GetClientOfUserId(event.GetInt("userid")), attacker = GetClientOfUserId(event.GetInt("attacker"));
+    if (attacker == victim) return;
+    Engaged(victim);
+    Engaged(attacker);
+}
+
+public void Track_Death(Event event, const char[] name, bool dontBroadcast)
+{
+    int client = GetClientOfUserId(event.GetInt("userid"));
+    if (client < 1) return;
+    float now = GetEngineTime();
+    CloseZone(client, now);
+    CloseStuck(client, now);
+    CloseSpawnExit(client, now);
+    g_stuckSince[client] = 0.0;
+}
+
+public Action Track_Disconnect(Event event, const char[] name, bool dontBroadcast)
+{
+    int client = GetClientOfUserId(event.GetInt("userid"));
+    if (client < 1) return Plugin_Continue;
+    float now = GetEngineTime();
+    CloseZone(client, now);
+    CloseStuck(client, now);
+    CloseSpawnExit(client, now);
+    g_stuckSince[client] = 0.0;
+    g_fbLast[client] = 0.0;
+    return Plugin_Continue;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// The end-of-map vote. StartVote opens it and sends MapVoteStart (a count byte, then "map mode"
+// strings, index 0 first); RegisterVote is each ballot; EndVote(winner) closes it: a map index, -1 this
+// map again, -4 nobody voted (the game then starts another vote). An admin map change leaves it open:
+// it is closed as cut_short at map end.
+
+public Action UM_MapVoteStart(UserMsg msg_id, BfRead msg, const int[] players, int playersNum, bool reliable, bool init)
+{
+    g_voteOptions.Clear();
+    int count = msg.ReadByte();
+    char option[160];
+    for (int i = 0; i < count && msg.BytesLeft > 0; i++)
+    {
+        msg.ReadString(option, sizeof(option));
+        g_voteOptions.PushString(option);
+    }
+    if (g_voteOpen) WriteVoteOptions();
+    return Plugin_Continue;
+}
+
+public MRESReturn Detour_VoteStartPre(Address self, DHookParam p)
+{
+    if (g_voteOpen) CutShortVote();
+    g_voteOptions.Clear();
+    return MRES_Ignored;
+}
+
+public MRESReturn Detour_VoteStartPost(Address self, DHookParam p)
+{
+    if (!HaveRound() || !g_roundHumans || g_disabled) return MRES_Ignored;
+    g_voteStarted = GetEngineTime();
+    char ts[64], stmt[600];
+    Ts(g_voteStarted, ts, sizeof(ts));
+    Format(g_voteKey, sizeof(g_voteKey),
+           "(SELECT vote_id FROM map_votes WHERE map_run_id = (SELECT map_run_id FROM rounds WHERE round_id = (SELECT id FROM r)) AND started_at = %s)", ts);
+    Format(stmt, sizeof(stmt),
+           " INSERT INTO map_votes (map_run_id, started_at) SELECT map_run_id, %s FROM rounds WHERE round_id = (SELECT id FROM r) ON CONFLICT DO NOTHING", ts);
+    AddStmt(stmt);
+    g_voteOpen = true;
+    if (g_voteOptions.Length > 0) WriteVoteOptions();
+    return MRES_Ignored;
+}
+
+void WriteVoteOptions()
+{
+    char option[160], map[160], mode[64], qmap[340], qmode[140], values[STMT_MAX / 2] = "", stmt[STMT_MAX];
+    for (int i = 0; i < g_voteOptions.Length; i++)
+    {
+        g_voteOptions.GetString(i, option, sizeof(option));
+        int space = FindCharInString(option, ' ', true);
+        if (space <= 0) continue;
+        strcopy(map, space + 1 < sizeof(map) ? space + 1 : sizeof(map), option);
+        strcopy(mode, sizeof(mode), option[space + 1]);
+        if (map[0] == '\0' || mode[0] == '\0') continue;
+        Quote(map, qmap, sizeof(qmap));
+        Quote(mode, qmode, sizeof(qmode));
+        Format(stmt, sizeof(stmt), "INSERT INTO maps (map_name) VALUES (%s) ON CONFLICT DO NOTHING", qmap);
+        AddPlain(stmt);
+        Format(stmt, sizeof(stmt), "INSERT INTO game_modes (game_mode) VALUES (%s) ON CONFLICT DO NOTHING", qmode);
+        AddPlain(stmt);
+        if (strlen(values) + strlen(qmap) + strlen(qmode) + 32 >= sizeof(values)) break;
+        Format(values, sizeof(values), "%s%s(%d,%s,%s)", values, values[0] ? "," : "", i, qmap, qmode);
+    }
+    g_voteOptions.Clear();
+    if (values[0] == '\0') return;
+    Format(stmt, sizeof(stmt),
+           ", k AS (SELECT %s AS id) INSERT INTO map_vote_options (vote_id, option_index, map_name, game_mode) SELECT k.id, v.i, v.m, v.g FROM k, (VALUES %s) v(i, m, g) WHERE k.id IS NOT NULL ON CONFLICT DO NOTHING",
+           g_voteKey, values);
+    AddStmt(stmt);
+}
+
+public MRESReturn Detour_VoteRegister(Address self, DHookParam p)
+{
+    if (!g_voteOpen || p.IsNull(1)) return MRES_Ignored;
+    int client = p.Get(1), option = p.Get(2);
+    if (!IsHuman(client)) return MRES_Ignored;
+    NotePlayer(g_sid[client]);
+    char ts[64], stmt[1400];
+    Ts(GetEngineTime(), ts, sizeof(ts));
+    if (option < 0)
+    {
+        // A special option (this map again, random, ...): a row with no map, so the ballot can name it.
+        Format(stmt, sizeof(stmt),
+               ", k AS (SELECT %s AS id) INSERT INTO map_vote_options (vote_id, option_index) SELECT id, %d FROM k WHERE id IS NOT NULL ON CONFLICT DO NOTHING",
+               g_voteKey, option);
+        AddStmt(stmt);
+    }
+    // Only for an option that was recorded: a ballot never fails the flush.
+    Format(stmt, sizeof(stmt),
+           ", k AS (SELECT %s AS id) INSERT INTO map_vote_ballots (vote_id, option_index, steam_id, voted_at) SELECT k.id, %d, %s, %s FROM k WHERE EXISTS (SELECT 1 FROM map_vote_options o WHERE o.vote_id = k.id AND o.option_index = %d) ON CONFLICT DO NOTHING",
+           g_voteKey, option, g_sid[client], ts, option);
+    AddStmt(stmt);
+    return MRES_Ignored;
+}
+
+public MRESReturn Detour_VoteEnd(Address self, DHookParam p)
+{
+    if (!g_voteOpen) return MRES_Ignored;
+    int winner = p.Get(1);
+    char result[16], option[16] = "NULL", ts[64], stmt[900];
+    if (winner >= 0)
+    {
+        strcopy(result, sizeof(result), "map");
+        IntToString(winner, option, sizeof(option));
+    }
+    else if (winner == -1) strcopy(result, sizeof(result), "same_map");
+    else if (winner == -4) strcopy(result, sizeof(result), "no_votes");
+    else
+    {
+        // Not seen on the test server: left open, closed as cut_short at map end.
+        LogMessage("[STATS2] Map vote ended with unknown result %d", winner);
+        return MRES_Ignored;
+    }
+    g_voteOpen = false;
+    Ts(GetEngineTime(), ts, sizeof(ts));
+    Format(stmt, sizeof(stmt),
+           " UPDATE map_votes SET ended_at = %s, result = '%s', winner_option = %s WHERE vote_id = %s AND result IS NULL",
+           ts, result, option, g_voteKey);
+    AddStmt(stmt);
+    return MRES_Ignored;
+}
+
+void CutShortVote()
+{
+    if (!g_voteOpen) return;
+    g_voteOpen = false;
+    if (!HaveRound()) return;
+    char stmt[600];
+    Format(stmt, sizeof(stmt), " UPDATE map_votes SET result = 'cut_short' WHERE vote_id = %s AND result IS NULL", g_voteKey);
+    AddStmt(stmt);
+}
+
+// ---------------------------------------------------------------------------------------------------
+// !fb: free-text feedback with where the player stood and looked.
+
+public Action Cmd_Feedback(int client, int args)
+{
+    if (client < 1) return Plugin_Handled;
+    if (!IsHuman(client) || g_disabled)
+    {
+        ReplyToCommand(client, "[SM] Feedback can't be recorded right now.");
+        return Plugin_Handled;
+    }
+    char body[512];
+    GetCmdArgString(body, sizeof(body));
+    StripQuotes(body);
+    TrimString(body);
+    if (body[0] == '\0')
+    {
+        ReplyToCommand(client, "[SM] Usage: !fb <your feedback about this map or round>");
+        return Plugin_Handled;
+    }
+    float now = GetEngineTime();
+    if (g_fbLast[client] > 0.0 && now - g_fbLast[client] < 30.0)
+    {
+        ReplyToCommand(client, "[SM] Please wait a little before sending more feedback.");
+        return Plugin_Handled;
+    }
+    g_fbLast[client] = now;
+    // At most 256 bytes (so at most 256 characters), cut on a UTF-8 character boundary.
+    if (strlen(body) > 256)
+    {
+        int cut = 256;
+        while (cut > 0 && (body[cut] & 0xc0) == 0x80) cut--;
+        body[cut] = '\0';
+    }
+    char qbody[1100], ts[64], pos[160] = "NULL, NULL, NULL, NULL, NULL", stmt[1500];
+    Quote(body, qbody, sizeof(qbody));
+    Ts(now, ts, sizeof(ts));
+    if (IsPlayerAlive(client) && GetClientTeam(client) >= TEAM_SECURITY)
+    {
+        float o[3], a[3];
+        GetClientAbsOrigin(client, o);
+        GetClientEyeAngles(client, a);
+        float pitch = a[0] > 180.0 ? a[0] - 360.0 : a[0];
+        Format(pos, sizeof(pos), "%.1f, %.1f, %.1f, %.1f, %.1f", o[0], o[1], o[2], a[1], pitch);
+    }
+    NotePlayer(g_sid[client]);
+    if (HaveRound() && g_roundHumans)
+    {
+        Format(stmt, sizeof(stmt),
+               " INSERT INTO player_feedback (steam_id, at, round_id, x, y, z, yaw, pitch, body) SELECT %s, %s, id, %s, %s FROM r ON CONFLICT DO NOTHING",
+               g_sid[client], ts, pos, qbody);
+        AddStmt(stmt);
+    }
+    else
+    {
+        Format(stmt, sizeof(stmt),
+               "INSERT INTO player_feedback (steam_id, at, round_id, x, y, z, yaw, pitch, body) VALUES (%s, %s, NULL, %s, %s) ON CONFLICT DO NOTHING",
+               g_sid[client], ts, pos, qbody);
+        AddPlain(stmt);
+    }
+    ReplyToCommand(client, "[SM] Thanks, your feedback was recorded.");
+    return Plugin_Handled;
 }

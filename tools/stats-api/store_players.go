@@ -79,11 +79,23 @@ func playerQuery(w *Window, args *[]any, filter string, onlyActive bool) string 
 		FROM (
 			SELECT p.steam_id::text AS steam_id, p.name, ` + strings.Join(cols, ", ") + `,
 			       COALESCE(t.rounds_played, 0) AS rounds_played, ` + streak + ` AS best_killstreak,
-			       p.first_seen, p.last_seen
+			       p.first_seen, p.last_seen, COALESCE(o.objective_seconds, 0) AS objective_seconds
 			FROM v_players p
 			` + join + ` (` + playerTotals(w, args, filter) + `) t ON t.steam_id = p.steam_id
+			LEFT JOIN (` + objectiveTotals(w, args) + `) o ON o.steam_id = p.steam_id
 			` + where + `
 		) x`
+}
+
+// objectiveTotals is a query with one row per player: steam_id and objective_seconds, their time in
+// the active objective's zone (v_player_round_objective_time), in the window by round start.
+func objectiveTotals(w *Window, args *[]any) string {
+	q := `SELECT o.steam_id, sum(o.objective_seconds)::bigint AS objective_seconds
+		FROM v_player_round_objective_time o`
+	if w != nil {
+		q += ` JOIN rounds r USING (round_id) WHERE ` + w.bind(args)("r.started_at")
+	}
+	return q + ` GROUP BY o.steam_id`
 }
 
 // minAccuracyShots is how many shots a player needs before sort=accuracy
@@ -107,6 +119,7 @@ var playerSorts = map[string]string{
 	"headshot_kills": "headshot_kills DESC NULLS LAST",
 	"killstreak":     "best_killstreak DESC NULLS LAST",
 	"last_seen":      "last_seen DESC NULLS LAST",
+	"objective_time": "objective_seconds DESC",
 }
 
 // ListPlayers returns a page of players ordered by sort (descending) and the

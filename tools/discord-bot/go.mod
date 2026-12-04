@@ -10,6 +10,7 @@ require (
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/prometheus/client_golang v1.25.0
 	github.com/rumblefrog/go-a2s v1.0.3
+	golang.org/x/image v0.48.0
 )
 
 require (

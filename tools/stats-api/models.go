@@ -51,6 +51,8 @@ type PlayerStats struct {
 	Accuracy    *float64 `json:"accuracy" db:"accuracy" doc:"100 * shots_hit_enemy / shots (1 decimal); null with no shots."`
 	DamageEnemy *int64   `json:"damage_enemy" db:"damage_enemy" doc:"Damage dealt to enemies. v2 only."`
 	DamageTaken *int64   `json:"damage_taken" db:"damage_taken" doc:"v2 only."`
+	// ObjectiveSeconds is time spent in the active objective's capture zone (recorded since issue #113).
+	ObjectiveSeconds int64 `json:"objective_seconds" db:"objective_seconds" doc:"Seconds spent in the active objective's capture zone (recorded since issue #113)."`
 	// BestKillstreak is lifetime only: null with a window.
 	BestKillstreak *int64     `json:"best_killstreak" db:"best_killstreak" doc:"Most enemy kills between two deaths, lifetime. Null with a window."`
 	FirstSeen      *time.Time `json:"first_seen" db:"first_seen"`
@@ -178,6 +180,43 @@ type MapStats struct {
 	WinRate      *float64   `json:"win_rate" db:"win_rate" doc:"100 * wins / (wins + losses), 2 decimals; null with none."`
 	PlaySeconds  int64      `json:"play_seconds" db:"play_seconds"`
 	LastPlayedAt *time.Time `json:"last_played_at" db:"last_played_at"`
+	MapPopularity
+}
+
+// MapPopularity is how a map does in end-of-map votes and how many players stay after it (recorded
+// since issue #113).
+type MapPopularity struct {
+	TimesOffered int64    `json:"times_offered" db:"times_offered" doc:"End-of-map votes that offered it (votes nobody voted in are left out)."`
+	TimesChosen  int64    `json:"times_chosen" db:"times_chosen" doc:"Of those, votes it won."`
+	VoteShare    *float64 `json:"vote_share" db:"vote_share" doc:"100 * votes for it / votes cast in the votes that offered it, 2 decimals; null if never offered."`
+	Retention    *float64 `json:"retention" db:"retention" doc:"100 * players connected when it ended who were still there 3 minutes into the next map / players connected when it ended, 2 decimals; null with no map change after it."`
+}
+
+// MapPreference is MapPopularity for the votes and map changes with a given number of people present.
+type MapPreference struct {
+	Players string `json:"players" db:"players" enum:"all,1-8,9-16,17-24,25+" doc:"People present at the vote (votes) or connected when the map ended (retention)."`
+	MapPopularity
+}
+
+// ObjectiveTime is how long one objective of a map takes, per mode.
+type ObjectiveTime struct {
+	GameMode             string   `json:"game_mode" db:"game_mode"`
+	ControlPoint         int64    `json:"control_point" db:"control_point" doc:"Objective index, from 0."`
+	Completed            int64    `json:"completed" db:"completed" doc:"Times it was captured or destroyed."`
+	MedianCaptureSeconds *float64 `json:"median_capture_seconds" db:"median_capture_seconds" doc:"Median seconds from the first capture start to the capture (captures only; interruptions included)."`
+	MeanInterruptions    *float64 `json:"mean_interruptions" db:"mean_interruptions" doc:"Mean capture interruptions before it fell, 2 decimals."`
+	MeanAttackersAlive   *float64 `json:"mean_attackers_alive" db:"mean_attackers_alive" doc:"Mean attackers alive when it fell, 2 decimals."`
+}
+
+// StuckPosition is where a bot stood still for a while (15 s or more by default).
+type StuckPosition struct {
+	StartedAt    time.Time `json:"started_at" db:"started_at"`
+	Seconds      float64   `json:"seconds" db:"seconds" doc:"How long it stayed there."`
+	X            float64   `json:"x" db:"x"`
+	Y            float64   `json:"y" db:"y"`
+	Z            float64   `json:"z" db:"z"`
+	ControlPoint *int64    `json:"control_point" db:"control_point" doc:"The active objective then."`
+	NavAreaID    *int64    `json:"nav_area_id" db:"nav_area_id" doc:"The map's navigation area there, when the map's nav file is known."`
 }
 
 // MapDetail is one map with its recent runs and kill positions.
@@ -185,6 +224,11 @@ type MapDetail struct {
 	MapStats
 	RecentRuns    []MapRunBrief  `json:"recent_runs" db:"-" doc:"The last 20 map runs (v2), newest first."`
 	KillPositions []KillPosition `json:"kill_positions" db:"-" doc:"Recent v2 kills on the map with a recorded position, newest first."`
+	// Recorded since issue #113.
+	Preference                 []MapPreference `json:"preference" db:"-" doc:"Vote share and retention, overall and by people present."`
+	ObjectiveTimes             []ObjectiveTime `json:"objective_times" db:"-" doc:"Per mode and objective: how long captures take."`
+	StuckPositions             []StuckPosition `json:"stuck_positions" db:"-" doc:"Recent places bots stood still for 15 s or more, newest first. For map authors."`
+	MedianDefenderSpawnSeconds *float64        `json:"median_defender_spawn_seconds" db:"-" doc:"Median seconds a bot stays in its spawn zone before leaving it (lives that left)."`
 }
 
 // MapRunBrief is a map run in a map's history.
@@ -233,6 +277,37 @@ type MapRunDetail struct {
 	Run        MapRun            `json:"run"`
 	Rounds     []Round           `json:"rounds" doc:"The run's rounds in order."`
 	Scoreboard []ScoreboardEntry `json:"scoreboard" doc:"Per player, summed over the run's rounds (v_player_round_stats); by score."`
+	Votes      []MapVote         `json:"votes" doc:"The end-of-map votes at its end, in order (a vote nobody voted in is followed by another)."`
+	Retention  *MapRunRetention  `json:"retention" doc:"Who stayed into the next map (3 minutes in); null until the next map has run that long."`
+}
+
+// MapVote is one end-of-map vote with its tallies. No individual ballots.
+type MapVote struct {
+	VoteID        int64           `json:"vote_id" db:"vote_id"`
+	StartedAt     time.Time       `json:"started_at" db:"started_at"`
+	EndedAt       *time.Time      `json:"ended_at" db:"ended_at"`
+	Result        *string         `json:"result" db:"result" doc:"map, same_map, no_votes or cut_short (an admin changed the map); null while open."`
+	WinnerMap     *string         `json:"winner_map" db:"winner_map"`
+	WinnerMode    *string         `json:"winner_mode" db:"winner_mode"`
+	HumansPresent int64           `json:"humans_present" db:"humans_present"`
+	Voters        int64           `json:"voters" db:"voters"`
+	Options       []MapVoteOption `json:"options" db:"options"`
+}
+
+// MapVoteOption is one option of a vote and its votes (each voter's last choice).
+type MapVoteOption struct {
+	Index    int64   `json:"index" doc:"The game's index; negative for a special option such as this map again."`
+	MapName  *string `json:"map_name"`
+	GameMode *string `json:"game_mode"`
+	Votes    int64   `json:"votes"`
+}
+
+// MapRunRetention counts who stayed across the map change after a run.
+type MapRunRetention struct {
+	NextMapRunID *int64 `json:"next_map_run_id" db:"next_map_run_id"`
+	Stayed       int64  `json:"stayed" db:"stayed" doc:"Connected when it ended and still there 3 minutes into the next map."`
+	Left         int64  `json:"left" db:"left" doc:"Connected when it ended and gone by then."`
+	Joined       int64  `json:"joined" db:"joined" doc:"Not there when it ended, there 3 minutes into the next map."`
 }
 
 // Round is one v2 round.
@@ -282,7 +357,7 @@ type ScoreboardEntry struct {
 //	survival_level       level
 type TimelineEvent struct {
 	At   time.Time `json:"at" db:"at"`
-	Type string    `json:"type" db:"type" enum:"kill,objective,counterattack_start,counterattack_end,revive,survival_level"`
+	Type string    `json:"type" db:"type" enum:"kill,objective,counterattack_start,counterattack_end,revive,survival_level,capture_start,capture_interrupted"`
 	// Kind is the kill kind (enemy, team_kill, suicide, world) or the
 	// objective kind (captured, neutralized, cache_destroyed).
 	Kind            *string `json:"kind,omitempty" db:"kind"`
@@ -300,6 +375,8 @@ type TimelineEvent struct {
 	Team         *string                `json:"team,omitempty" db:"team"`
 	Participants []ObjectiveParticipant `json:"participants,omitempty" db:"participants"`
 	Finale       *bool                  `json:"finale,omitempty" db:"finale"`
+	// AttackersAlive is set on objectives and capture starts/interruptions recorded since issue #113.
+	AttackersAlive *int64 `json:"attackers_alive,omitempty" db:"attackers_alive" doc:"Attackers alive then (objective, capture_start, capture_interrupted)."`
 
 	ReviverSteamID *string `json:"reviver_steam_id,omitempty" db:"reviver_steam_id"`
 	ReviverName    *string `json:"reviver_name,omitempty" db:"reviver_name"`
@@ -350,6 +427,15 @@ type TeamKillStats struct {
 	TeamKills  *int64  `json:"team_kills" db:"team_kills"`
 	TeamKilled *int64  `json:"team_killed" db:"team_killed"`
 	Forgiven   int64   `json:"forgiven" db:"forgiven" doc:"Of the logged team kills (v_team_kills; logged since 2025-12), how many the victim forgave."`
+	FriendlyDamage
+}
+
+// FriendlyDamage is damage dealt to teammates by cause, from hits that did not kill (recorded by cause
+// since issue #113; earlier hits count as gunfire).
+type FriendlyDamage struct {
+	FriendlyDamageGunfire    int64 `json:"friendly_damage_gunfire" db:"friendly_damage_gunfire" doc:"Damage to teammates from gunfire and melee."`
+	FriendlyDamageExplosives int64 `json:"friendly_damage_explosives" db:"friendly_damage_explosives" doc:"Damage to teammates from grenades, rockets and other explosives."`
+	FriendlyDamageCache      int64 `json:"friendly_damage_cache" db:"friendly_damage_cache" doc:"Damage to teammates from a cache the player blew up."`
 }
 
 // TeamKillWeaponStats is team kills with one weapon (v_team_kills).
@@ -357,6 +443,7 @@ type TeamKillWeaponStats struct {
 	WeaponName *string `json:"weapon_name" db:"weapon_name"`
 	TeamKills  int64   `json:"team_kills" db:"team_kills"`
 	Forgiven   int64   `json:"forgiven" db:"forgiven"`
+	FriendlyDamage
 }
 
 // FireSupportStats is one player's fire-support record.

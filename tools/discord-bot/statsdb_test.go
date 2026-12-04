@@ -78,13 +78,42 @@ func jsonEqual(a, b any) bool {
 type fakeStatsDB struct {
 	schema, sql string
 	// tables is what Schema returns per schema; schemaErr fails it.
-	tables    map[string][]schemaTable
+	tables map[string][]schemaTable
+	// rules and stats are what LoadoutRules and LoadoutStats return per schema.
+	rules map[string]*loadoutRules
+	stats map[string]*loadoutStats
+	// heat is what HeatmapData returns per schema.
+	heat      map[string]*heatData
 	schemaErr error
 }
 
 func (f *fakeStatsDB) Query(_ context.Context, schema, sql string) (*QueryResult, error) {
 	f.schema, f.sql = schema, sql
 	return &QueryResult{Columns: []string{"x"}, Rows: [][]any{{1}}}, nil
+}
+
+// LoadoutRules returns rules[schema], or no modes.
+func (f *fakeStatsDB) LoadoutRules(_ context.Context, schema string) (*loadoutRules, error) {
+	if r := f.rules[schema]; r != nil {
+		return r, nil
+	}
+	return &loadoutRules{}, nil
+}
+
+// LoadoutStats returns stats[schema], or none.
+func (f *fakeStatsDB) LoadoutStats(_ context.Context, schema string, w loadoutWindow) (*loadoutStats, error) {
+	if st := f.stats[schema]; st != nil {
+		return st, nil
+	}
+	return newLoadoutStats(w.From, w.To), nil
+}
+
+func (f *fakeStatsDB) HeatmapData(_ context.Context, schema string, q heatQuery) (*heatData, error) {
+	if d := f.heat[schema]; d != nil {
+		c := *d
+		return &c, nil
+	}
+	return nil, errNoFloorPlans
 }
 
 func (f *fakeStatsDB) FindPlayers(context.Context, string, string) ([]PlayerMatch, int, error) {

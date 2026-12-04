@@ -224,6 +224,46 @@ INSERT INTO objective_participants VALUES
 INSERT INTO counterattacks VALUES (1, 0, '2026-11-25 17:10:30Z', '2026-11-25 17:12Z', false);
 INSERT INTO survival_levels VALUES (1, 1, '2026-11-25 17:08Z');
 
+-- Issue #113 (stats_14). Ministry's run ends with a vote nobody voted in, then one won by sinjar;
+-- alpha switches its vote.
+INSERT INTO map_votes (vote_id, map_run_id, started_at, ended_at, result, winner_option) VALUES
+    (1, 1, '2026-11-25 17:27Z', '2026-11-25 17:27:30Z', 'no_votes', NULL),
+    (2, 1, '2026-11-25 17:28Z', '2026-11-25 17:28:30Z', 'map', 0);
+INSERT INTO map_vote_options (vote_id, option_index, map_name, game_mode) VALUES
+    (1, -1, NULL, NULL), (1, 0, 'ministry', 'checkpoint'), (1, 1, 'sinjar', 'push'),
+    (2, -1, NULL, NULL), (2, 0, 'sinjar', 'push'), (2, 1, 'ministry', 'checkpoint');
+INSERT INTO map_vote_ballots (vote_id, option_index, steam_id, voted_at) VALUES
+    (2, 1, 76561198000000001, '2026-11-25 17:28:05Z'),
+    (2, 0, 76561198000000001, '2026-11-25 17:28:10Z'),
+    (2, 0, 76561198000000002, '2026-11-25 17:28:08Z');
+-- Across the map change to sinjar (00:00): bravo stays, delta leaves before it.
+INSERT INTO sessions (steam_id, connected_at, disconnected_at, disconnect_reason) VALUES
+    (76561198000000002, '2026-11-25 17:36Z', '2026-11-26 00:30Z', 'Disconnect by user.'),
+    (76561198000000004, '2026-11-25 17:37Z', '2026-11-25 23:59Z', 'Disconnect by user.');
+-- Point A of round 1: started, interrupted, started again, captured 2 minutes after the first start.
+INSERT INTO capture_progress (round_id, control_point, at, kind, attackers_alive) VALUES
+    (1, 0, '2026-11-25 17:08Z', 'start', 4),
+    (1, 0, '2026-11-25 17:08:30Z', 'interrupted', 3),
+    (1, 0, '2026-11-25 17:09Z', 'start', 3);
+UPDATE objective_events SET attackers_alive = 4 WHERE objective_event_id IN (1, 2);
+INSERT INTO objective_zone_visits (round_id, control_point, steam_id, bot_name, team, entered_at, left_at) VALUES
+    (1, 0, 76561198000000001, NULL, 'security', '2026-11-25 17:08Z', '2026-11-25 17:09:30Z'),
+    (1, 0, 76561198000000001, NULL, 'security', '2026-11-25 17:09:40Z', '2026-11-25 17:10Z'),
+    (2, 0, 76561198000000002, NULL, 'security', '2026-11-25 17:20Z', '2026-11-25 17:20:15Z'),
+    (1, 0, NULL, 'Rifleman Jones', 'insurgents', '2026-11-25 17:08Z', '2026-11-25 17:08:20Z');
+INSERT INTO bot_stuck_spells (round_id, bot_name, started_at, ended_at, x, y, z, control_point) VALUES
+    (1, 'Rifleman Jones', '2026-11-25 17:05Z', '2026-11-25 17:05:20Z', 100, 200, 10, 0);
+INSERT INTO bot_spawn_exits (round_id, bot_name, bot_class_id, spawned_at, left_spawn_at, first_engaged_at,
+                             first_enemy_seen_at, ended_at) VALUES
+    (1, 'Rifleman Jones', 1, '2026-11-25 17:00:30Z', '2026-11-25 17:00:40Z', NULL, NULL, '2026-11-25 17:05:30Z'),
+    (1, 'Gunner Smith', NULL, '2026-11-25 17:00:30Z', '2026-11-25 17:00:50Z', '2026-11-25 17:01Z', NULL, '2026-11-25 17:06Z'),
+    (1, 'Sniper Brown', NULL, '2026-11-25 17:00:30Z', NULL, '2026-11-25 17:01Z', '2026-11-25 17:00:45Z', '2026-11-25 17:15Z');
+-- Friendly damage by cause: alpha's grenade and the cache alpha blew up (the gunfire hits are above).
+INSERT INTO hits (round_id, hit_at, victim_steam_id, victim_team, attacker_steam_id, attacker_team, inflictor, hitgroup,
+                  damage, health_after, damagebits) VALUES
+    (1, '2026-11-25 17:11Z', 76561198000000002, 'security', 76561198000000001, 'security', 'grenade_m67', 'generic', 30, 30, 64),
+    (1, '2026-11-25 17:12Z', 76561198000000004, 'security', 76561198000000001, 'security', 'obj_weapon_cache', 'generic', 50, 50, 64);
+
 -- Explicit ids above: move the sequences past them.
 SELECT setval(pg_get_serial_sequence(t, c), 1000)
 FROM (VALUES ('map_runs', 'map_run_id'), ('rounds', 'round_id'), ('kills', 'kill_id'), ('revives', 'revive_id'),

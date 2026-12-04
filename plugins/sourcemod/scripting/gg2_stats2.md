@@ -3,7 +3,7 @@
 Records raw game facts into the stats v2 tables, in each server's own schema (`public` on main,
 `insurgency-test` on test). It replaced the old stats plugins (gg2_mstats2, gg2_medic_tracker,
 map_logger, gg2_connection_tracker); their tables stay as read-only history that the views read
-(`stats_12_retire_old.sql`). Every total (lifetime kills, K/D, wins, accuracy, killstreaks, play
+(`stats_15_retire_old.sql`). Every total (lifetime kills, K/D, wins, accuracy, killstreaks, play
 and medic time, ...) is a view in
 `configs/sql-init-scripts/pgsql/stats_05..07_views.sql`. The design and its reasoning are in
 issue #44.
@@ -34,8 +34,20 @@ change. Any row can be rebuilt from the raw tables, and the schema test checks i
 | `map_run_cvars` | the cvars listed in `configs/gg2_stats2_cvars.txt`, at map start |
 | `theater_versions`, `theater_*`, `map_runs.theater_version_id` | the theater file the engine loaded, read again at map start (see Theaters) |
 | `punitive-persistence.player_connections` | the client's IP at each new session |
+| `hits.inflictor` | the damage's inflictor class (`SDKHook_OnTakeDamage`) when it was not the attacker: a grenade, rocket or cache (issue #113) |
+| `objective_events.attackers_alive` | the attacking team's living players when the objective fell. For a cache that is the team that doesn't own it, even when a defender's own grenade, rocket or fire set it off. `team` is then the defender's team: the game credits whichever player it scores the kill to |
+| `capture_progress` | the active objective's `m_iCappingTeam`, polled 4 times a second: capture starts and interruptions |
+| `objective_zone_visits` | `controlpoint_starttouch` / `_endtouch` on the active objective; closed by death, disconnect, the objective changing or the round ending |
+| `bot_stuck_spells` | each living bot's position once a second during live play: under `gg2_stats2_stuck_distance` (32) units for `gg2_stats2_stuck_seconds` (15) |
+| `bot_spawn_exits` | each bot life: the spawn-zone player flag (0x800) polled 4 times a second, its first shot or hit, and an enemy in line of sight while in spawn (once a second) |
+| `map_votes`, `map_vote_options`, `map_vote_ballots` | the end-of-map vote: `CMapVoting::StartVote` / `RegisterVote` / `EndVote` detours and the `MapVoteStart` user message; a vote still open at map end is `cut_short` |
+| `round_perf` | the time between server frames during live play, and the most bots alive |
+| `player_feedback` | `!fb <text>` (once per 30 s per player), with where they stood and looked |
+| `trace_rounds` | gg2_trace's `Trace_OnRoundStart` / `Trace_OnRoundEnd`; the trace-uploader fills in the object key (see `gg2_trace.md`) |
 
-The forwards it listens to are declared in `include/gg2_stats.inc`.
+The forwards it listens to are declared in `include/gg2_stats.inc`. Everything added for issue #113
+is written only for rounds with a person on a team, like the round row itself. insurgency-mapgen reads
+it through the `mapgen_*` views (`mapgen-views.md`).
 
 ### Damage
 

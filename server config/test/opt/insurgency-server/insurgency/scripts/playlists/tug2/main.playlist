@@ -19,7 +19,7 @@
 	// or custom weapons.
 	"allowed_maps"
 	{
-		// ---- checkpoint (70) ----
+		// ---- checkpoint (73) ----
 		"pl_minecraft_redstone_f15_ins_b"	"checkpoint"
 		// Checkpoint-only, kept as a deliberate exemption.
 		"buhriz_heavyrain_v1"		"checkpoint"
@@ -27,6 +27,15 @@
 		"de_train_csgo_pb2"		"checkpoint"
 		// Stock base-game map, kept as a smoke test even though it is checkpoint-only.
 		"embassy_coop"			"checkpoint"
+		// insurgency-mapgen greybox playtest maps (not Workshop items). Checkpoint-only, kept as
+		// deliberate exemptions while they are being playtested.
+		"mg_gen0001b_coop"		"checkpoint"
+		"mg_gen0007b_coop"		"checkpoint"
+		"mg_gen0010_coop"		"checkpoint"
+		"mg_gen0012_coop"		"checkpoint"
+		"mg_gen0017_coop"		"checkpoint"
+		"mg_gen0007c_coop"		"checkpoint"
+		"mg_gen0017c_coop"		"checkpoint"
 		"convoy_pve"				"checkpoint"
 		"crete"					"checkpoint"
 		"crossbow"				"checkpoint"

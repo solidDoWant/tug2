@@ -40,14 +40,24 @@ DECLARE
         'maps', 'game_modes', 'theaters', 'weapon_types', 'weapons', 'bot_classes', 'items', 'players', 'sessions',
         'name_changes', 'server_builds', 'server_boots', 'map_runs', 'rounds', 'survival_levels',
         'counterattacks', 'player_rounds', 'player_round_weapons', 'player_spans', 'spawns',
-        'spawn_items', 'kills', 'hits', 'team_kill_forgives', 'revives', 'revive_helpers', 'heals',
+        'spawn_items', 'spawn_upgrades', 'kills', 'hits', 'team_kill_forgives', 'revives', 'revive_helpers', 'heals',
         'heal_holds', 'fire_support_calls', 'objective_events', 'objective_participants',
         -- Theater versions and map run cvars (stats_11_theaters.sql, issue #87).
         'map_run_cvars', 'theater_versions', 'theater_explosives', 'theater_weapons', 'theater_upgrades',
         'theater_gear', 'theater_upgrade_weapons', 'theater_upgrade_exclusions', 'theater_gear_weapon_slots',
         'theater_classes', 'theater_class_weapons', 'theater_class_upgrades', 'theater_class_gear',
         'theater_squad_slots', 'theater_unresolved_references', 'weapon_abilities',
-        'theater_weapon_abilities', 'theater_upgrade_abilities'
+        'theater_weapon_abilities', 'theater_upgrade_abilities',
+        -- English text of theater print_name tokens (stats_12_names.sql).
+        'localised_names',
+        -- Explosions (stats_02_events.sql), map floor plans and objective layouts (stats_13_maps.sql),
+        -- for the heatmaps. Not map_nav_upload, which is staging.
+        'explosions', 'map_versions', 'map_nav_files', 'map_nav_areas', 'objective_layouts',
+        'layout_objectives', 'layout_spawn_zones',
+        -- Issue #113 (stats_14_traces.sql). Not player_feedback (free text players wrote) and not the
+        -- mapgen_* views, which are insurgency-mapgen's contract, not the bot's.
+        'trace_rounds', 'capture_progress', 'objective_zone_visits', 'bot_stuck_spells', 'bot_spawn_exits',
+        'map_votes', 'map_vote_options', 'map_vote_ballots', 'round_perf'
     ];
     r record;
 BEGIN

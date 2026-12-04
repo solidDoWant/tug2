@@ -11,15 +11,20 @@
 -- files (which use the final names). A no-op once done, and on a new database.
 -- =====================================================
 
+-- Every name is qualified with this server's own schema: test's search_path also reaches main's
+-- public schema, which keeps its v2_* tables until main runs this file. Unqualified, test's next boot
+-- would find public.v2_maps and rename test's own (already final) maps to legacy_maps.
 DO $$
-DECLARE t text;
+DECLARE
+    s text := current_schema();
+    t text;
 BEGIN
     FOREACH t IN ARRAY ARRAY['maps', 'player_rounds', 'player_round_weapons', 'fire_support_calls'] LOOP
-        IF to_regclass(quote_ident('v2_' || t)) IS NOT NULL THEN
-            IF to_regclass(quote_ident(t)) IS NOT NULL THEN
-                EXECUTE format('ALTER TABLE %I RENAME TO %I', t, 'legacy_' || t);
+        IF to_regclass(format('%I.%I', s, 'v2_' || t)) IS NOT NULL THEN
+            IF to_regclass(format('%I.%I', s, t)) IS NOT NULL THEN
+                EXECUTE format('ALTER TABLE %I.%I RENAME TO %I', s, t, 'legacy_' || t);
             END IF;
-            EXECUTE format('ALTER TABLE %I RENAME TO %I', 'v2_' || t, t);
+            EXECUTE format('ALTER TABLE %I.%I RENAME TO %I', s, 'v2_' || t, t);
         END IF;
     END LOOP;
 END $$;
