@@ -82,6 +82,9 @@ Every column carries a `COMMENT ON` copied from its source table. `\d+ public.ma
   - `first_enemy_seen_at` is checked once a second, and only while the bot is still in its spawn zone.
 - **`round_perf.frames_over_tick`** counts frames that came more than 1.5 tick intervals after the one
   before.
+- **Caches destroyed by a defender:** `mapgen_objective_events.team` is the team of the player the
+  game credits, so a defender whose own grenade, rocket or fire set the cache off shows as
+  `insurgents`. `attackers_alive` is still the attacking side's count.
 - **Only played rounds** (a person on a team) have rows in these tables.
 
 ## Traces

@@ -89,6 +89,13 @@ values in the output:
 - **`throw.cooked`** counts from the moment the spoon flies. A grenade dropped live by its dying holder
   is a throw with `dropped` and no direction.
 - **Doors and breakables** carry `hammer`, the map's own id, which stays the same across map runs.
+- **Caches:** `cache_destroyed.by` is whoever the game credits, so it can be a defender whose own
+  grenade, rocket or fire set the cache off. Each hit that lowers a cache's health writes a
+  `cache_damage` event: `stage`, `attacker` (null if no player), `weapon` (the inflictor's class for a
+  grenade, rocket or fire, else the weapon's item name), `amount` and `health` (left after the hit).
+  The game ignores club, crush and slash damage on caches, and bullets unless the cache allows them,
+  so those write nothing. `cache_damage` is not in mapgen's spec yet: mapgen's ingest keeps such rounds
+  pending until its reader knows the event.
 
 ## Testing on the test server
 

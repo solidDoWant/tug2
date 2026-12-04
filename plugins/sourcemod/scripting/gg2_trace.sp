@@ -353,6 +353,11 @@ public void OnEntityCreated(int entity, const char[] classname)
     g_doorUserTick[entity] = 0;
     if (StrEqual(classname, "prop_door_rotating") || StrEqual(classname, "func_door") || StrEqual(classname, "func_door_rotating"))
         SDKHook(entity, SDKHook_Use, Hook_DoorUse);
+    else if (StrEqual(classname, "obj_weapon_cache"))
+    {
+        SDKHook(entity, SDKHook_OnTakeDamage, Hook_CacheDamage);
+        SDKHook(entity, SDKHook_OnTakeDamagePost, Hook_CacheDamagePost);
+    }
 }
 
 public void OnEntityDestroyed(int entity)
@@ -1049,6 +1054,47 @@ public Action Hook_TakeDamage(int victim, int &attacker, int &inflictor, float &
         }
     }
     return Plugin_Continue;
+}
+
+// A hit on a weapons cache, from either team: a defender's own grenade, rocket or fire damages it
+// too. The game ignores some damage (club, crush and slash always; bullets unless the cache allows
+// them; a team the objective is locked for), so the event is written only when its health dropped.
+int g_cacheHealthBefore[MAX_ENTS + 1];
+
+public Action Hook_CacheDamage(int cache, int &attacker, int &inflictor, float &damage, int &damagetype, int &weapon, float damageForce[3], float damagePosition[3])
+{
+    g_cacheHealthBefore[cache] = GetEntProp(cache, Prop_Data, "m_iHealth");
+    return Plugin_Continue;
+}
+
+public void Hook_CacheDamagePost(int cache, int attacker, int inflictor, float damage, int damagetype, int weapon, const float damageForce[3], const float damagePosition[3])
+{
+    if (!g_active) return;
+    int health = GetEntProp(cache, Prop_Data, "m_iHealth");
+    int lost = g_cacheHealthBefore[cache] - (health > 0 ? health : 0);
+    if (lost <= 0) return;
+    char a[40], cls[64], name[64], qw[140], line[400];
+    RefOrNull(attacker, a, sizeof(a));
+    name[0] = '\0';
+    if (inflictor > MaxClients && inflictor != attacker && IsValidEntity(inflictor))
+    {
+        GetEntityClassname(inflictor, cls, sizeof(cls));
+        if (StrContains(cls, "weapon_") != 0) strcopy(name, sizeof(name), cls);
+    }
+    if (name[0] == '\0' && weapon > MaxClients && IsValidEntity(weapon))
+    {
+        GetEntityClassname(weapon, cls, sizeof(cls));
+        ItemName(cls, name, sizeof(name));
+    }
+    if (name[0] == '\0' && attacker >= 1 && attacker <= MaxClients && IsClientInGame(attacker))
+    {
+        GetClientWeapon(attacker, cls, sizeof(cls));
+        ItemName(cls, name, sizeof(name));
+    }
+    JsonString(name, qw, sizeof(qw));
+    Format(line, sizeof(line), "\"type\":\"cache_damage\",\"stage\":%d,\"attacker\":%s,\"weapon\":%s,\"amount\":%d,\"health\":%d",
+           g_activeStage, a, qw, lost, health > 0 ? health : 0);
+    WriteEvent(line);
 }
 
 // What dealt the damage: the inflictor's class when it was not the attacker (a grenade, a rocket, a

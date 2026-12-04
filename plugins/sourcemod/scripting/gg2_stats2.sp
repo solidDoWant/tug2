@@ -2465,11 +2465,14 @@ public void Event_ObjectDestroyed(Event event, const char[] name, bool dontBroad
         NoteWeapon(stripped);
         Quote(stripped, qweapon, sizeof(qweapon));
     }
+    // team is the destroyer's: a defender whose own grenade, rocket or fire set the cache off is
+    // credited too (the game names whichever player it scores the kill to). attackers_alive is always
+    // the attacking side, the team that does not own the cache, whoever destroyed it.
     TeamName(event.GetInt("attackerteam"), team, sizeof(team));
     if (StrEqual(team, "NULL")) strcopy(team, sizeof(team), "'security'");
-    int attTeam = event.GetInt("attackerteam");
-    RecordObjective("cache_destroyed", event.GetInt("cp"), "NULL", team, qweapon, participants,
-                    attTeam >= TEAM_SECURITY ? AliveOnTeam(attTeam) : -1);
+    int owner = event.GetInt("team");
+    int attackers = owner == TEAM_INSURGENT ? TEAM_SECURITY : owner == TEAM_SECURITY ? TEAM_INSURGENT : TEAM_SECURITY;
+    RecordObjective("cache_destroyed", event.GetInt("cp"), "NULL", team, qweapon, participants, AliveOnTeam(attackers));
     g_capDone[CpSlot(event.GetInt("cp"))] = true;
 }
 

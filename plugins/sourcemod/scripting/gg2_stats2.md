@@ -33,7 +33,7 @@ change. Any row can be rebuilt from the raw tables, and the schema test checks i
 | `theater_versions`, `theater_*`, `map_runs.theater_version_id` | the theater file the engine loaded, read again at map start (see Theaters) |
 | `punitive-persistence.player_connections` | the client's IP at each new session |
 | `hits.inflictor` | the damage's inflictor class (`SDKHook_OnTakeDamage`) when it was not the attacker: a grenade, rocket or cache (issue #113) |
-| `objective_events.attackers_alive` | the capturing or destroying team's living players when the objective fell |
+| `objective_events.attackers_alive` | the attacking team's living players when the objective fell. For a cache that is the team that doesn't own it, even when a defender's own grenade, rocket or fire set it off. `team` is then the defender's team: the game credits whichever player it scores the kill to |
 | `capture_progress` | the active objective's `m_iCappingTeam`, polled 4 times a second: capture starts and interruptions |
 | `objective_zone_visits` | `controlpoint_starttouch` / `_endtouch` on the active objective; closed by death, disconnect, the objective changing or the round ending |
 | `bot_stuck_spells` | each living bot's position once a second during live play: under `gg2_stats2_stuck_distance` (32) units for `gg2_stats2_stuck_seconds` (15) |
