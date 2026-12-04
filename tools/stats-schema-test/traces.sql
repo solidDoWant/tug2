@@ -32,7 +32,7 @@ INSERT INTO sessions (steam_id, connected_at) VALUES (76561198100000004, pg_temp
 
 -- alpha's game-over vote: nobody voted (revote), then a vote bravo wins 3-1, with player 3 changing vote.
 INSERT INTO game_modes VALUES ('checkpoint') ON CONFLICT DO NOTHING;
-INSERT INTO v2_maps VALUES ('alpha_ws'), ('bravo_ws'), ('charlie_ws'), ('delta_ws') ON CONFLICT DO NOTHING;
+INSERT INTO maps VALUES ('alpha_ws'), ('bravo_ws'), ('charlie_ws'), ('delta_ws') ON CONFLICT DO NOTHING;
 INSERT INTO map_votes (map_run_id, started_at, ended_at, result)
 SELECT m1, pg_temp.ts(3500), pg_temp.ts(3530), 'no_votes' FROM t_m;
 INSERT INTO map_votes (map_run_id, started_at, ended_at, result, winner_option)

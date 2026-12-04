@@ -94,7 +94,7 @@ SELECT pg_temp.check((SELECT (zone_min_z, zone_max_z) = (-10::real, 90::real) FR
                       WHERE objective_layout_id = (SELECT l1 FROM t_l) AND control_point = 0), 'capture zone stored');
 SELECT pg_temp.check((SELECT zone_min_x IS NULL FROM layout_objectives
                       WHERE objective_layout_id = (SELECT l1 FROM t_l) AND control_point = 1), 'a cache has no zone');
-SELECT pg_temp.check((SELECT l6 IS NOT NULL FROM t_l) AND EXISTS (SELECT 1 FROM v2_maps WHERE map_name = 'newmap_coop')
+SELECT pg_temp.check((SELECT l6 IS NOT NULL FROM t_l) AND EXISTS (SELECT 1 FROM maps WHERE map_name = 'newmap_coop')
                      AND EXISTS (SELECT 1 FROM game_modes WHERE game_mode = 'survival'), 'a map and mode never played yet are recorded');
 SELECT pg_temp.check(NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'rounds'::regclass AND attname = 'objective_layout_id' AND NOT attisdropped),
                      'rounds no longer carry a layout');

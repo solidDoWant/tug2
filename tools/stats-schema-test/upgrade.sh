@@ -36,19 +36,32 @@ apply() {
 }
 PLUGINS=(firesupport d_dy_pull_rag gg2_bot_smoke_suppress gg2_connection_tracker gg2_forceretry gg2_fuckyeah
          gg2_medic_tracker gg2_messages gg2_mstats2 gg2_mstats2_shots gg2_mstats2_history gg2_teamkill map_logger)
+# One boot, in database-migrations.cfg's order: stats_00 (phase 4's renames, if the tree has it), the
+# old plugins' schema files the tree still ships, the stats_* files (stats_15_retire_old last), grants.
+boot() {   # <conn> <dir> <label>
+    local f
+    [ -f "$2/stats_00_legacy_rename.sql" ] && apply "$1" "$2/stats_00_legacy_rename.sql" "$3"
+    for f in "${PLUGINS[@]}"; do [ -f "$2/$f.sql" ] && apply "$1" "$2/$f.sql" "$3"; done
+    for f in "$2"/stats_*.sql; do [ "$(basename "$f")" = stats_00_legacy_rename.sql ] || apply "$1" "$f" "$3"; done
+    apply "$1" "$2/discord_bot_grants.sql" "$3"
+}
 for server in main test; do
     conn=$MAIN; [ "$server" = test ] && conn=$TEST
-    for f in "${PLUGINS[@]}"; do apply "$conn" "$OLD/$f.sql" "$server (old)"; done
-    for f in "$OLD"/stats_*.sql; do apply "$conn" "$f" "$server ($REF)"; done
-    apply "$conn" "$OLD/discord_bot_grants.sql" "$server ($REF)"
+    boot "$conn" "$OLD" "$server ($REF)"
 done
 echo "both schemas at $REF"
-for pass in 1 2; do
-    for f in "$NEW"/stats_*.sql; do apply "$TEST" "$f" "test pass $pass"; done
-    apply "$TEST" "$NEW/discord_bot_grants.sql" "test pass $pass"
-done
-for f in "$NEW"/stats_*.sql; do apply "$MAIN" "$f" "main"; done
-apply "$MAIN" "$NEW/discord_bot_grants.sql" "main"
+# Test first (twice, as every boot re-runs the files) while main is still on $REF: test's search_path
+# reaches main's public schema, so this is where an unqualified name finds the other server's copy.
+for pass in 1 2; do boot "$TEST" "$NEW" "test pass $pass"; done
+if [ -f "$NEW/stats_00_legacy_rename.sql" ]; then
+    # Phase 4 renamed test's own tables only: its maps is the v2 one (no play_time), main's untouched.
+    renamed=$(psql "$MAIN" -Atc "SELECT (SELECT count(*) FROM information_schema.columns WHERE table_schema = 'insurgency-test'
+                                        AND table_name = 'maps' AND column_name = 'play_time')
+                                     || ',' || (to_regclass('public.v2_maps') IS NOT NULL)")
+    [ "$renamed" = "0,true" ] || { echo "FAIL: test's phase 4 renames reached the wrong tables ($renamed)"; exit 1; }
+fi
+boot "$MAIN" "$NEW" "main"
+boot "$TEST" "$NEW" "test after main"
 for schema in public insurgency-test; do
     if [ "$(psql "$MAIN" -Atc "SELECT count(*) FROM pg_views WHERE schemaname = '$schema' AND viewname LIKE 'v\_%'")" = 0 ]; then
         echo "FAIL: $schema has no stats views after the upgrade"; exit 1

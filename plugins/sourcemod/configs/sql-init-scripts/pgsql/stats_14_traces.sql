@@ -104,7 +104,7 @@ CREATE TABLE IF NOT EXISTS map_votes (
 CREATE TABLE IF NOT EXISTS map_vote_options (
     vote_id      BIGINT NOT NULL REFERENCES map_votes,
     option_index SMALLINT NOT NULL,
-    map_name     TEXT REFERENCES v2_maps,
+    map_name     TEXT REFERENCES maps,
     game_mode    TEXT REFERENCES game_modes,
     CHECK (num_nulls(map_name, game_mode) IN (0, 2)),
     CHECK ((option_index >= 0) = (map_name IS NOT NULL)),
@@ -394,7 +394,7 @@ COMMENT ON COLUMN map_votes.winner_option IS 'map_vote_options.option_index of t
 COMMENT ON TABLE map_vote_options IS 'What a vote offered, by the index the game uses. Indexes from 0 are maps; a negative index is a special option a ballot chose (such as this map again), with no map.';
 COMMENT ON COLUMN map_vote_options.vote_id IS 'map_votes: the vote.';
 COMMENT ON COLUMN map_vote_options.option_index IS 'The game''s index of the option.';
-COMMENT ON COLUMN map_vote_options.map_name IS 'v2_maps: the map offered. NULL for a special option.';
+COMMENT ON COLUMN map_vote_options.map_name IS 'maps: the map offered. NULL for a special option.';
 COMMENT ON COLUMN map_vote_options.game_mode IS 'game_modes: the mode it would be played in. NULL for a special option.';
 
 COMMENT ON TABLE map_vote_ballots IS 'Each vote a person cast. Changing a vote adds a row; the last one counts (v_map_vote_tallies).';
