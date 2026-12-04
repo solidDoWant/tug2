@@ -126,6 +126,7 @@ int   g_inflictorTick[MAXPLAYERS + 1];
 
 // Per weapon entity.
 int   g_ammoType[MAX_ENTS + 1] = { -1, ... };
+int   g_createdTick[MAX_ENTS + 1];   // a weapon created this tick was handed out, not picked up
 bool  g_rackPending[MAX_ENTS + 1];
 bool  g_cycled[MAX_ENTS + 1];
 int   g_preClip[MAX_ENTS + 1];
@@ -348,6 +349,7 @@ public void OnEntityCreated(int entity, const char[] classname)
 {
     if (entity < 0 || entity > MAX_ENTS) return;
     g_ammoType[entity] = -1;
+    g_createdTick[entity] = GetGameTickCount();
     g_rackPending[entity] = false;
     g_cycled[entity] = false;
     g_doorUserTick[entity] = 0;
@@ -1542,10 +1544,14 @@ public MRESReturn Detour_ResupplyPost(int client, DHookParam p)
     return MRES_Ignored;
 }
 
+// A weapon leaves a player's hands. Only a drop into the world counts: the game and plugins also take
+// weapons away (at a round start, or a bot loadout swapped at the freeze's end) and delete them. So the
+// event is written a frame later, at the drop's time, only if the player was alive and the weapon is
+// still there.
 public void Hook_WeaponDrop(int client, int weapon)
 {
     char ref[40], cls[64], qw[140], p[96], line[400];
-    if (weapon <= 0 || !IsValidEntity(weapon) || g_inResupply[client] || !Ref(client, ref, sizeof(ref))) return;
+    if (weapon <= 0 || !IsValidEntity(weapon) || g_inResupply[client] || !g_life[client] || !Ref(client, ref, sizeof(ref))) return;
     Classname(weapon, cls, sizeof(cls));
     if (cls[0] == '\0') return;
     g_dropTick[client] = GetGameTickCount();
@@ -1557,15 +1563,37 @@ public void Hook_WeaponDrop(int client, int weapon)
     Format(line, sizeof(line), "\"type\":\"drop\",\"player\":%s,\"item\":%s,\"pos\":%s", ref, qw, p);
     int clip = RoundsIn(weapon);
     if (clip >= 0) Format(line, sizeof(line), "%s,\"clip\":%d", line, clip);
-    WriteEvent(line);
+    DataPack pack = new DataPack();
+    pack.WriteCell(EntIndexToEntRef(weapon));
+    pack.WriteFloat(Now());
+    pack.WriteString(g_round);
+    pack.WriteString(line);
+    RequestFrame(Frame_Drop, pack);
+}
+
+public void Frame_Drop(DataPack pack)
+{
+    pack.Reset();
+    int weapon = EntRefToEntIndex(pack.ReadCell());
+    float t = pack.ReadFloat();
+    char round[40], line[400];
+    pack.ReadString(round, sizeof(round));
+    pack.ReadString(line, sizeof(line));
+    delete pack;
+    if (weapon == INVALID_ENT_REFERENCE || !IsValidEntity(weapon)) return;    // deleted, not dropped
+    if (!StrEqual(round, g_round)) return;                                    // that round's file is closed
+    WriteEventAt(t, line);
 }
 
 public void Hook_WeaponEquip(int client, int weapon)
 {
     // The loadout handed out at a spawn or resupply is not a pickup.
+    // Nor is a weapon created to be given (a bot loadout swapped at the freeze's end): a pickup takes one
+    // that was already in the world.
     if (!g_life[client] || g_inResupply[client] || GetGameTickCount() - g_spawnTick[client] < 2 * g_tickrate) return;
     char ref[40], cls[64], qw[140], qr[140], line[400];
-    if (weapon <= 0 || !IsValidEntity(weapon) || !Ref(client, ref, sizeof(ref))) return;
+    if (weapon <= 0 || weapon > MAX_ENTS || !IsValidEntity(weapon) || GetGameTickCount() - g_createdTick[weapon] <= 1
+        || !Ref(client, ref, sizeof(ref))) return;
     Classname(weapon, cls, sizeof(cls));
     if (cls[0] == '\0') return;
     JsonString(cls, qw, sizeof(qw));
