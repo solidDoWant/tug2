@@ -90,9 +90,15 @@ values in the output:
   is a throw with `dropped` and no direction.
 - **Doors and breakables** carry `hammer`, the map's own id, which stays the same across map runs.
 - **Caches:** `cache_destroyed.by` is whoever the game credits, so it can be a defender whose own
-  grenade, rocket or fire set the cache off. Each hit that lowers a cache's health writes a
-  `cache_damage` event: `stage`, `attacker` (null if no player), `weapon` (the inflictor's class for a
-  grenade, rocket or fire, else the weapon's item name), `amount` and `health` (left after the hit).
+  grenade, rocket or fire set the cache off. The game credits nobody, and fires no event, when what
+  destroyed the cache has no player behind it in the game's eyes. A suicide bomber's IED (gg2_bomber)
+  is one: an IED has no thrower. The plugin writes those from the cache's own damage hook instead,
+  with `by` the owner of what hit it (the bomber), or null.
+  Each hit that lowers a cache's health writes a `cache_damage` event: `stage` (the objective nearest
+  the cache), `attacker` (the player, else the owner of what hit it, else null), `weapon` (the
+  inflictor's class for a grenade, rocket, fire or explosion, else the weapon's item name), `amount`
+  and `health` (left after the hit). A cache's health is CBaseObject's own float (200 when full), read
+  at its offset; its `m_iHealth` is always 0.
   The game ignores club, crush and slash damage on caches, and bullets unless the cache allows them,
   so those write nothing. `cache_damage` is not in mapgen's spec yet: mapgen's ingest keeps such rounds
   pending until its reader knows the event.
