@@ -94,6 +94,10 @@ int   g_objRes = INVALID_ENT_REFERENCE;
 int   g_activeStage = -1;
 int   g_capping;               // capping team of the active point at the last poll
 bool  g_captured[64];          // the stage's capture_end was written (so its capping drop is no interruption)
+#define CACHE_HEALTH_OFFSET 3120     // a weapons cache's health: see Hook_CacheDamage
+float g_cacheHealthBefore[MAX_ENTS + 1];
+bool  g_cacheGone[MAX_ENTS + 1];
+int   g_cacheEventTick = -1;      // the tick the game's object_destroyed last fired
 int   g_counterStage = -1;
 bool  g_counter;
 float g_deadline = -1.0;
@@ -357,6 +361,7 @@ public void OnEntityCreated(int entity, const char[] classname)
         SDKHook(entity, SDKHook_Use, Hook_DoorUse);
     else if (StrEqual(classname, "obj_weapon_cache"))
     {
+        g_cacheGone[entity] = false;
         SDKHook(entity, SDKHook_OnTakeDamage, Hook_CacheDamage);
         SDKHook(entity, SDKHook_OnTakeDamagePost, Hook_CacheDamagePost);
     }
@@ -1085,24 +1090,71 @@ public Action Hook_TakeDamage(int victim, int &attacker, int &inflictor, float &
 // A hit on a weapons cache, from either team: a defender's own grenade, rocket or fire damages it
 // too. The game ignores some damage (club, crush and slash always; bullets unless the cache allows
 // them; a team the objective is locked for), so the event is written only when its health dropped.
-int g_cacheHealthBefore[MAX_ENTS + 1];
+//
+// A cache keeps its health in CBaseObject's own float (200 when full), not m_iHealth, which stays 0.
+// It is neither networked nor in the data map, so it is read at its offset (found by RE of
+// CBaseObject::OnTakeDamage, confirmed live on test: 200 -> 180 for a 20-point blast).
+// (CACHE_HEALTH_OFFSET and the cache arrays are declared with the other globals.)
+
+float CacheHealth(int cache)
+{
+    return GetEntDataFloat(cache, CACHE_HEALTH_OFFSET);
+}
 
 public Action Hook_CacheDamage(int cache, int &attacker, int &inflictor, float &damage, int &damagetype, int &weapon, float damageForce[3], float damagePosition[3])
 {
-    g_cacheHealthBefore[cache] = GetEntProp(cache, Prop_Data, "m_iHealth");
+    g_cacheHealthBefore[cache] = CacheHealth(cache);
     return Plugin_Continue;
+}
+
+// The objective a cache belongs to: the control point nearest it (a cache has no property naming its
+// objective, and in checkpoint a cache that is not the active one can still be hit).
+int CacheObjective(int cache)
+{
+    int res = FindEntityByClassname(-1, "ins_objective_resource");
+    if (res == -1 || !HasEntProp(res, Prop_Send, "m_vCPPositions")) return -1;
+    int n = GetEntProp(res, Prop_Send, "m_iNumControlPoints");
+    int size = GetEntPropArraySize(res, Prop_Send, "m_vCPPositions");
+    if (n > size) n = size;
+    float at[3], pos[3];
+    GetEntPropVector(cache, Prop_Send, "m_vecOrigin", at);
+    int best = -1;
+    float bestDist = 0.0;
+    for (int cp = 0; cp < n; cp++)
+    {
+        GetEntPropVector(res, Prop_Send, "m_vCPPositions", pos, cp);
+        float d = GetVectorDistance(at, pos, true);
+        if (best == -1 || d < bestDist) { best = cp; bestDist = d; }
+    }
+    return best;
+}
+
+// Who to credit with a hit on a cache: the attacker when it is a player, else the owner of what hit
+// it. A suicide bomber's IED (gg2_bomber) has no thrower, so the game credits nobody, but its owner is
+// the bomber.
+int CacheBlame(int attacker, int inflictor)
+{
+    if (attacker >= 1 && attacker <= MaxClients && IsClientInGame(attacker)) return attacker;
+    if (inflictor > MaxClients && IsValidEntity(inflictor) && HasEntProp(inflictor, Prop_Data, "m_hOwnerEntity"))
+    {
+        int owner = GetEntPropEnt(inflictor, Prop_Data, "m_hOwnerEntity");
+        if (owner >= 1 && owner <= MaxClients && IsClientInGame(owner)) return owner;
+    }
+    return 0;
 }
 
 public void Hook_CacheDamagePost(int cache, int attacker, int inflictor, float damage, int damagetype, int weapon, const float damageForce[3], const float damagePosition[3])
 {
-    if (!g_active) return;
-    int health = GetEntProp(cache, Prop_Data, "m_iHealth");
-    int lost = g_cacheHealthBefore[cache] - (health > 0 ? health : 0);
+    if (!g_active || g_cacheGone[cache]) return;
+    float health = CacheHealth(cache);
+    int left = health > 0.0 ? RoundToCeil(health) : 0;
+    int lost = RoundToNearest(g_cacheHealthBefore[cache] - (health > 0.0 ? health : 0.0));
     if (lost <= 0) return;
     char a[40], cls[64], name[64], qw[140], line[400];
-    RefOrNull(attacker, a, sizeof(a));
+    int blame = CacheBlame(attacker, inflictor);
+    RefOrNull(blame, a, sizeof(a));
     name[0] = '\0';
-    if (inflictor > MaxClients && inflictor != attacker && IsValidEntity(inflictor))
+    if (inflictor > MaxClients && IsValidEntity(inflictor))
     {
         GetEntityClassname(inflictor, cls, sizeof(cls));
         if (StrContains(cls, "weapon_") != 0) strcopy(name, sizeof(name), cls);
@@ -1119,7 +1171,19 @@ public void Hook_CacheDamagePost(int cache, int attacker, int inflictor, float d
     }
     JsonString(name, qw, sizeof(qw));
     Format(line, sizeof(line), "\"type\":\"cache_damage\",\"stage\":%d,\"attacker\":%s,\"weapon\":%s,\"amount\":%d,\"health\":%d",
-           g_activeStage, a, qw, lost, health > 0 ? health : 0);
+           CacheObjective(cache), a, qw, lost, left);
+    WriteEvent(line);
+    if (health > 0.0) return;
+
+    // Destroyed. The game fires object_destroyed (inside this damage, so before this hook) only when it
+    // credits a player; a cache blown by something nobody is credited with (a suicide bomber's IED)
+    // gets no event, so it is written here, credited as above.
+    g_cacheGone[cache] = true;
+    int cp = CacheObjective(cache);
+    if (g_cacheEventTick == GetGameTickCount() || cp < 0 || cp >= g_stages) return;
+    g_captured[cp] = true;
+    g_lastCaptured = cp;
+    Format(line, sizeof(line), "\"type\":\"cache_destroyed\",\"stage\":%d,\"by\":%s,\"weapon\":%s", cp, a, qw);
     WriteEvent(line);
 }
 
@@ -1757,6 +1821,7 @@ public void Event_Captured(Event event, const char[] name, bool dontBroadcast)
 
 public void Event_ObjectDestroyed(Event event, const char[] name, bool dontBroadcast)
 {
+    g_cacheEventTick = GetGameTickCount();
     int cp = event.GetInt("cp");
     if (!g_active || cp < 0 || cp >= g_stages) return;
     g_captured[cp] = true;

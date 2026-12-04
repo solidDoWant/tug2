@@ -85,6 +85,9 @@ Every column carries a `COMMENT ON` copied from its source table. `\d+ public.ma
 - **Caches destroyed by a defender:** `mapgen_objective_events.team` is the team of the player the
   game credits, so a defender whose own grenade, rocket or fire set the cache off shows as
   `insurgents`. `attackers_alive` is still the attacking side's count.
+- **Caches the game credits to nobody** (a suicide bomber's IED has no thrower, so the game fires no
+  event) are recorded too, from the cache's damage. `team` is the team of whoever owned what hit it
+  (the bomber's), or `security` when nobody did, and `weapon_name` is the inflictor's class.
 - **Only played rounds** (a person on a team) have rows in these tables.
 
 ## Traces

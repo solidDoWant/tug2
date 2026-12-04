@@ -161,6 +161,9 @@ char  g_roundKey[1024];       // stats_round_id(...) for the current round
 
 // Issue #113 tracking (see "Objective zones, captures, bots, votes, frame time" below)
 #define MAX_CP 64
+#define CACHE_HEALTH_OFFSET 3120   // a weapons cache's health: see Cache_DamagePost
+int  g_cacheEventTick = -1;    // the tick the game's object_destroyed last fired
+bool g_cacheGone[2049];
 #define PFLAG_SPAWNZONE 0x800
 char  g_hitInflictor[MAXPLAYERS + 1][64];
 int   g_hitInflictorTick[MAXPLAYERS + 1];
@@ -2463,6 +2466,7 @@ void RecordPointEvent(Event event, const char[] kind)
 
 public void Event_ObjectDestroyed(Event event, const char[] name, bool dontBroadcast)
 {
+    g_cacheEventTick = GetGameTickCount();
     if (!HaveRound()) return;
     // attacker and assister here are client indices, not userids.
     char participants[512];
@@ -2488,6 +2492,76 @@ public void Event_ObjectDestroyed(Event event, const char[] name, bool dontBroad
     int attackers = owner == TEAM_INSURGENT ? TEAM_SECURITY : owner == TEAM_SECURITY ? TEAM_INSURGENT : TEAM_SECURITY;
     RecordObjective("cache_destroyed", event.GetInt("cp"), "NULL", team, qweapon, participants, AliveOnTeam(attackers));
     g_capDone[CpSlot(event.GetInt("cp"))] = true;
+}
+
+// A weapons cache destroyed by something nobody is credited with (a suicide bomber's IED, which has no
+// thrower) gets no object_destroyed event, so it would go unrecorded. The cache's own damage hook
+// catches it: when a hit takes it to 0 and the event did not fire inside that hit, the destruction is
+// recorded here, credited to the attacker if a player, else to the owner of what hit it (the bomber).
+//
+// A cache keeps its health in CBaseObject's own float at this offset (200 when full); its m_iHealth
+// stays 0. Found by RE of CBaseObject::OnTakeDamage and confirmed live on test.
+
+public void OnEntityCreated(int entity, const char[] classname)
+{
+    if (entity < 0 || entity > 2048 || !StrEqual(classname, "obj_weapon_cache")) return;
+    g_cacheGone[entity] = false;
+    SDKHook(entity, SDKHook_OnTakeDamagePost, Cache_DamagePost);
+}
+
+// The objective a cache belongs to: the control point nearest it (a cache has no property naming its
+// objective, and in checkpoint a cache that is not the active one can still be hit).
+int CacheObjective(int cache)
+{
+    int res = FindEntityByClassname(-1, "ins_objective_resource");
+    if (res == -1 || !HasEntProp(res, Prop_Send, "m_vCPPositions")) return -1;
+    int n = GetEntProp(res, Prop_Send, "m_iNumControlPoints");
+    int size = GetEntPropArraySize(res, Prop_Send, "m_vCPPositions");
+    if (n > size) n = size;
+    float at[3], pos[3];
+    GetEntPropVector(cache, Prop_Send, "m_vecOrigin", at);
+    int best = -1;
+    float bestDist = 0.0;
+    for (int cp = 0; cp < n; cp++)
+    {
+        GetEntPropVector(res, Prop_Send, "m_vCPPositions", pos, cp);
+        float d = GetVectorDistance(at, pos, true);
+        if (best == -1 || d < bestDist) { best = cp; bestDist = d; }
+    }
+    return best;
+}
+
+public void Cache_DamagePost(int cache, int attacker, int inflictor, float damage, int damagetype, int weapon, const float damageForce[3], const float damagePosition[3])
+{
+    if (g_cacheGone[cache] || GetEntDataFloat(cache, CACHE_HEALTH_OFFSET) > 0.0) return;
+    g_cacheGone[cache] = true;
+    if (g_cacheEventTick == GetGameTickCount() || !HaveRound()) return;    // the event recorded it
+
+    int blame = 0;
+    if (attacker >= 1 && attacker <= MaxClients && IsClientInGame(attacker)) blame = attacker;
+    else if (inflictor > MaxClients && IsValidEntity(inflictor) && HasEntProp(inflictor, Prop_Data, "m_hOwnerEntity"))
+    {
+        int owner = GetEntPropEnt(inflictor, Prop_Data, "m_hOwnerEntity");
+        if (owner >= 1 && owner <= MaxClients && IsClientInGame(owner)) blame = owner;
+    }
+    char participants[512], cls[64], stripped[64], qweapon[140] = "NULL", team[24] = "'security'";
+    participants[0] = '\0';
+    cls[0] = '\0';
+    if (IsHuman(blame)) AppendParticipant(participants, sizeof(participants), blame, "attacker");
+    if (blame > 0) TeamName(GetClientTeam(blame), team, sizeof(team));
+    if (StrEqual(team, "NULL")) strcopy(team, sizeof(team), "'security'");
+    if (inflictor > MaxClients && IsValidEntity(inflictor) && GetEntityClassname(inflictor, cls, sizeof(cls)))
+    {
+        StripWeaponPrefix(cls, stripped, sizeof(stripped));
+        NoteWeapon(stripped);
+        Quote(stripped, qweapon, sizeof(qweapon));
+    }
+    int cp = CacheObjective(cache);
+    int owner = GetEntProp(cache, Prop_Send, "m_iTeamNum");
+    int attackers = owner == TEAM_INSURGENT ? TEAM_SECURITY : owner == TEAM_SECURITY ? TEAM_INSURGENT : TEAM_SECURITY;
+    LogMessage("[STATS2] Cache at objective %d destroyed with nobody credited by the game (by %N, %s): recorded", cp, blame, cls);
+    RecordObjective("cache_destroyed", cp, "NULL", team, qweapon, participants, AliveOnTeam(attackers));
+    if (cp >= 0) g_capDone[CpSlot(cp)] = true;
 }
 
 void AppendParticipant(char[] list, int maxlen, int client, const char[] role)
