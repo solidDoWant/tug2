@@ -61,7 +61,7 @@ mapgen's build workers (read/write) have access. Objects are kept forever, with 
 | `sm_trace_rate` | 32 | Samples per second for people. Must divide the tickrate (64). |
 | `sm_trace_bot_rate` | 4 | Samples per second for bots, 0 for none. Must divide the tickrate. |
 
-Test sets `sm_trace_dir "/traces"` in `cfg/sourcemod/gg2_trace.cfg`. Main leaves it empty until its
+Test sets `sm_trace_dir "/traces"` in `cfg/sourcemod/gg2_trace.cfg`. SourceMod's file functions put the game directory in front of any path not starting with `file://`, so the plugin passes an absolute directory as `file:///traces`. Main leaves it empty until its
 uploader runs. The image creates `/traces` owned by the server's user, so a named volume mounted
 there starts out writable. The uploader runs as the same user (1000) because it renames and deletes
 the server's files.
