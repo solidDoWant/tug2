@@ -165,6 +165,19 @@ BEGIN
     END IF;
 END $$;
 
+-- What dealt each hit when it was not the attacker (issue #113): a grenade, a rocket, a cache. Added
+-- the same way as victim_yaw, because v_hits selects h.*.
+DO $$
+DECLARE v text;
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'hits'::regclass AND attname = 'inflictor' AND NOT attisdropped) THEN
+        FOR v IN SELECT viewname FROM pg_views WHERE schemaname = current_schema() AND (viewname LIKE 'v\_%' OR viewname LIKE '%\_current' OR viewname LIKE 'mapgen\_%') LOOP
+            EXECUTE format('DROP VIEW IF EXISTS %I.%I CASCADE', current_schema(), v);
+        END LOOP;
+        ALTER TABLE hits ADD COLUMN IF NOT EXISTS inflictor TEXT;
+    END IF;
+END $$;
+
 CREATE TABLE IF NOT EXISTS team_kill_forgives (
     kill_id     BIGINT PRIMARY KEY REFERENCES kills,
     forgiven_at TIMESTAMPTZ NOT NULL

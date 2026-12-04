@@ -92,3 +92,56 @@ BEGIN
            AND c.damage_enemy = 100 AND c.damage_taken = 32 AND c.headshot_hits = 1,
            format('round stats %s', c);    -- span ended before the round end: not present at the end
 END $$;
+
+-- Issue #113 (stats_14): the statements gg2_stats2's tracking section and its Trace_OnRoundEnd handler
+-- build, in one more flush. The vote key is the one the plugin builds from the vote's start time.
+\set vkey '(SELECT vote_id FROM map_votes WHERE map_run_id = (SELECT map_run_id FROM rounds WHERE round_id = (SELECT id FROM r)) AND started_at = to_timestamp(1764086400+3900.000))'
+BEGIN;
+INSERT INTO players (steam_id) VALUES (76561198000000011),(76561198000000012) ON CONFLICT DO NOTHING;
+INSERT INTO v2_maps (map_name) VALUES ('ministry') ON CONFLICT DO NOTHING;
+INSERT INTO game_modes (game_mode) VALUES ('checkpoint') ON CONFLICT DO NOTHING;
+INSERT INTO v2_maps (map_name) VALUES ('O''Malley''s yard') ON CONFLICT DO NOTHING;
+INSERT INTO game_modes (game_mode) VALUES ('push') ON CONFLICT DO NOTHING;
+INSERT INTO player_feedback (steam_id, at, round_id, x, y, z, yaw, pitch, body) VALUES (76561198000000012, to_timestamp(1764086400+3500.500), NULL, NULL, NULL, NULL, NULL, NULL, 'between rounds') ON CONFLICT DO NOTHING;
+WITH r AS (SELECT :key AS id) INSERT INTO hits (round_id, hit_at, victim_steam_id, victim_bot_name, victim_team, victim_bot_class_id, victim_x, victim_y, victim_z, attacker_steam_id, attacker_bot_name, attacker_team, attacker_bot_class_id, attacker_x, attacker_y, attacker_z, weapon_name, hitgroup, damage, health_after, damagebits, attacker_stance, attacker_aim, victim_yaw, inflictor) VALUES ((SELECT id FROM r),to_timestamp(1764086400+3700.000),76561198000000012,NULL,'security',NULL,1.0,2.0,3.0,76561198000000011,NULL,'security',NULL,4.0,5.0,6.0,NULL,NULL,40,60,64,'standing',NULL,10.0,'obj_weapon_cache');
+WITH r AS (SELECT :key AS id) , e AS (INSERT INTO objective_events (round_id, at, kind, control_point, cp_name, team, weapon_name, attackers_alive) SELECT id, to_timestamp(1764086400+3710.000), 'captured', 2, 'Charlie', 'security', NULL, 3 FROM r RETURNING objective_event_id) SELECT 1 FROM e;
+WITH r AS (SELECT :key AS id)  INSERT INTO capture_progress (round_id, control_point, at, kind, attackers_alive) SELECT id, 2, to_timestamp(1764086400+3701.000), 'start', 4 FROM r ON CONFLICT DO NOTHING;
+WITH r AS (SELECT :key AS id)  INSERT INTO capture_progress (round_id, control_point, at, kind, attackers_alive) SELECT id, 2, to_timestamp(1764086400+3703.250), 'interrupted', 2 FROM r ON CONFLICT DO NOTHING;
+WITH r AS (SELECT :key AS id)  INSERT INTO objective_zone_visits (round_id, control_point, steam_id, bot_name, team, entered_at, left_at) SELECT id, 2, 76561198000000011,NULL, 'security', to_timestamp(1764086400+3700.500), to_timestamp(1764086400+3709.000) FROM r;
+WITH r AS (SELECT :key AS id)  INSERT INTO objective_zone_visits (round_id, control_point, steam_id, bot_name, team, entered_at, left_at) SELECT id, 2, NULL,'Rifleman O''Neil', 'insurgents', to_timestamp(1764086400+3700.000), to_timestamp(1764086400+3702.000) FROM r;
+WITH r AS (SELECT :key AS id)  INSERT INTO bot_stuck_spells (round_id, bot_name, started_at, ended_at, x, y, z, control_point) SELECT id, 'Rifleman O''Neil', to_timestamp(1764086400+3640.000), to_timestamp(1764086400+3680.000), 100.5, -20.0, 8.0, 2 FROM r ON CONFLICT DO NOTHING;
+WITH r AS (SELECT :key AS id)  INSERT INTO bot_spawn_exits (round_id, bot_name, bot_class_id, spawned_at, left_spawn_at, first_engaged_at, first_enemy_seen_at, ended_at) SELECT id, 'Rifleman O''Neil', (SELECT bot_class_id FROM bot_classes WHERE class_template = 'template_rifleman_insurgent_coop'), to_timestamp(1764086400+3611.000), NULL, to_timestamp(1764086400+3650.000), to_timestamp(1764086400+3640.000), to_timestamp(1764086400+3690.000) FROM r ON CONFLICT DO NOTHING;
+WITH r AS (SELECT :key AS id)  INSERT INTO round_perf (round_id, frames, frame_ms_mean, frame_ms_max, frames_over_tick, max_living_bots) SELECT id, 9600, 15.625, 48.200, 12, 18 FROM r ON CONFLICT DO NOTHING;
+WITH r AS (SELECT :key AS id)  INSERT INTO trace_rounds (round_id, trace_round, trace_session, format_version, rate_hz, bot_rate_hz, humans, bots) SELECT id, '0123456789abcdef0123456789abcdef', 'fedcba9876543210fedcba9876543210', 2, 32, 4, 2, 18 FROM r ON CONFLICT DO NOTHING;
+WITH r AS (SELECT :key AS id)  INSERT INTO player_feedback (steam_id, at, round_id, x, y, z, yaw, pitch, body) SELECT 76561198000000011, to_timestamp(1764086400+3705.000), id, 1.0, 2.0, 3.0, 90.0, -10.0, 'Bots get stuck on the O''Malley stairs' FROM r ON CONFLICT DO NOTHING;
+WITH r AS (SELECT :key AS id)  INSERT INTO map_votes (map_run_id, started_at) SELECT map_run_id, to_timestamp(1764086400+3900.000) FROM rounds WHERE round_id = (SELECT id FROM r) ON CONFLICT DO NOTHING;
+WITH r AS (SELECT :key AS id) , k AS (SELECT :vkey AS id) INSERT INTO map_vote_options (vote_id, option_index, map_name, game_mode) SELECT k.id, v.i, v.m, v.g FROM k, (VALUES (0,'ministry','checkpoint'),(1,'O''Malley''s yard','push')) v(i, m, g) WHERE k.id IS NOT NULL ON CONFLICT DO NOTHING;
+WITH r AS (SELECT :key AS id) , k AS (SELECT :vkey AS id) INSERT INTO map_vote_options (vote_id, option_index) SELECT id, -1 FROM k WHERE id IS NOT NULL ON CONFLICT DO NOTHING;
+WITH r AS (SELECT :key AS id) , k AS (SELECT :vkey AS id) INSERT INTO map_vote_ballots (vote_id, option_index, steam_id, voted_at) SELECT k.id, -1, 76561198000000012, to_timestamp(1764086400+3901.000) FROM k WHERE EXISTS (SELECT 1 FROM map_vote_options o WHERE o.vote_id = k.id AND o.option_index = -1) ON CONFLICT DO NOTHING;
+WITH r AS (SELECT :key AS id) , k AS (SELECT :vkey AS id) INSERT INTO map_vote_ballots (vote_id, option_index, steam_id, voted_at) SELECT k.id, 1, 76561198000000011, to_timestamp(1764086400+3902.000) FROM k WHERE EXISTS (SELECT 1 FROM map_vote_options o WHERE o.vote_id = k.id AND o.option_index = 1) ON CONFLICT DO NOTHING;
+-- A ballot for an option that was never recorded is skipped, not an error.
+WITH r AS (SELECT :key AS id) , k AS (SELECT :vkey AS id) INSERT INTO map_vote_ballots (vote_id, option_index, steam_id, voted_at) SELECT k.id, 5, 76561198000000011, to_timestamp(1764086400+3903.000) FROM k WHERE EXISTS (SELECT 1 FROM map_vote_options o WHERE o.vote_id = k.id AND o.option_index = 5) ON CONFLICT DO NOTHING;
+WITH r AS (SELECT :key AS id)  UPDATE map_votes SET ended_at = to_timestamp(1764086400+3925.000), result = 'map', winner_option = 1 WHERE vote_id = :vkey AND result IS NULL;
+-- At map end: a vote already closed stays as it is.
+WITH r AS (SELECT :key AS id)  UPDATE map_votes SET result = 'cut_short' WHERE vote_id = :vkey AND result IS NULL;
+-- The round is over, so the flush ends by recomputing its cached results, as the plugin's does.
+WITH r AS (SELECT :key AS id) SELECT stats_refresh_round((SELECT id FROM r));
+COMMIT;
+
+DO $$
+DECLARE
+    rid BIGINT := (SELECT round_id FROM trace_rounds WHERE trace_round = '0123456789abcdef0123456789abcdef');
+BEGIN
+    ASSERT rid IS NOT NULL, 'trace_rounds row on the round';
+    ASSERT (SELECT inflictor FROM hits WHERE round_id = rid AND hit_at = to_timestamp(1764086400+3700.000)) = 'obj_weapon_cache', 'hit inflictor';
+    ASSERT (SELECT attackers_alive FROM objective_events WHERE round_id = rid AND control_point = 2) = 3, 'attackers_alive';
+    ASSERT (SELECT count(*) FROM capture_progress WHERE round_id = rid) = 2, 'capture progress';
+    ASSERT (SELECT count(*) FROM objective_zone_visits WHERE round_id = rid) = 2, 'zone visits';
+    ASSERT (SELECT bot_class_id IS NOT NULL FROM bot_spawn_exits WHERE round_id = rid), 'spawn exit bot class';
+    ASSERT (SELECT count(*) FROM bot_stuck_spells WHERE round_id = rid) = 1, 'stuck spell';
+    ASSERT (SELECT frames FROM round_perf WHERE round_id = rid) = 9600, 'round_perf';
+    ASSERT (SELECT count(*) FROM player_feedback) = 2, 'feedback in and between rounds';
+    ASSERT (SELECT result::text || ':' || winner_option FROM map_votes) = 'map:1', 'vote result kept';
+    ASSERT (SELECT string_agg(option_index || '=' || votes, ',' ORDER BY option_index) FROM v_map_vote_tallies) = '-1=1,0=0,1=1',
+           (SELECT string_agg(option_index || '=' || votes, ',' ORDER BY option_index) FROM v_map_vote_tallies);
+END $$;

@@ -2,17 +2,26 @@ package main
 
 import (
 	"context"
+	"errors"
 	"sort"
 
 	"github.com/jackc/pgx/v5"
 )
 
-// mapQuery selects MapStats rows from v_maps.
+// popularityColumns are MapPopularity's columns from a v_map_preference row p (or none).
+const popularityColumns = `
+	       COALESCE(p.times_offered, 0)::bigint AS times_offered, COALESCE(p.times_chosen, 0)::bigint AS times_chosen,
+	       CASE WHEN p.votes_cast > 0 THEN round(100.0 * p.votes / p.votes_cast, 2)::float8 END AS vote_share,
+	       CASE WHEN p.at_end > 0 THEN round(100.0 * p.stayed / p.at_end, 2)::float8 END AS retention`
+
+// mapQuery selects MapStats rows from v_maps, with vote share and retention from v_map_preference.
 const mapQuery = `
-	SELECT map_name, rounds::bigint AS rounds, wins::bigint AS wins, losses::bigint AS losses,
-	       CASE WHEN wins + losses > 0 THEN round(100.0 * wins / (wins + losses), 2)::float8 END AS win_rate,
-	       play_seconds::bigint AS play_seconds, last_played_at
-	FROM v_maps`
+	SELECT * FROM (
+	SELECT m.map_name, m.rounds::bigint AS rounds, m.wins::bigint AS wins, m.losses::bigint AS losses,
+	       CASE WHEN m.wins + m.losses > 0 THEN round(100.0 * m.wins / (m.wins + m.losses), 2)::float8 END AS win_rate,
+	       m.play_seconds::bigint AS play_seconds, m.last_played_at,` + popularityColumns + `
+	FROM v_maps m LEFT JOIN v_map_preference p ON p.map_name = m.map_name AND p.players = 'all'
+	) maps`
 
 // mapSorts maps the /maps sort values to ORDER BY clauses.
 var mapSorts = map[string]string{
@@ -20,6 +29,8 @@ var mapSorts = map[string]string{
 	"play_time":   "play_seconds DESC",
 	"last_played": "last_played_at DESC NULLS LAST",
 	"win_rate":    "win_rate DESC NULLS LAST, rounds DESC",
+	"vote_share":  "vote_share DESC NULLS LAST, times_offered DESC",
+	"retention":   "retention DESC NULLS LAST, rounds DESC",
 }
 
 // ListMaps returns a page of maps from v_maps, ordered by sort (descending).
@@ -62,7 +73,45 @@ func (s *Store) GetMap(ctx context.Context, mapName string, positions int) (*Map
 	if err != nil {
 		return nil, err
 	}
-	return &MapDetail{MapStats: *stats, RecentRuns: runs, KillPositions: kills}, nil
+	d := &MapDetail{MapStats: *stats, RecentRuns: runs, KillPositions: kills}
+	if err := s.mapExtras(ctx, mapName, positions, d); err != nil {
+		return nil, err
+	}
+	return d, nil
+}
+
+// mapExtras adds what issue #113 records: vote share and retention by people present, objective
+// capture times, stuck-bot positions and how long defenders stay in spawn.
+func (s *Store) mapExtras(ctx context.Context, mapName string, positions int, d *MapDetail) error {
+	var err error
+	if d.Preference, err = all[MapPreference](ctx, s, `
+		SELECT p.players,`+popularityColumns+`
+		FROM v_map_preference p WHERE p.map_name = $1
+		ORDER BY array_position(ARRAY['all', '1-8', '9-16', '17-24', '25+'], p.players)`, mapName); err != nil {
+		return err
+	}
+	if d.ObjectiveTimes, err = all[ObjectiveTime](ctx, s, `
+		SELECT game_mode, control_point::bigint AS control_point, count(*) AS completed,
+		       (percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM completed_at - first_capture_start))
+		            FILTER (WHERE kind = 'captured' AND first_capture_start IS NOT NULL))::float8 AS median_capture_seconds,
+		       round(avg(interruptions), 2)::float8 AS mean_interruptions,
+		       round(avg(attackers_alive), 2)::float8 AS mean_attackers_alive
+		FROM v_objective_times WHERE map_name = $1
+		GROUP BY game_mode, control_point ORDER BY game_mode, control_point`, mapName); err != nil {
+		return err
+	}
+	if d.StuckPositions, err = all[StuckPosition](ctx, s, `
+		SELECT started_at, extract(epoch FROM ended_at - started_at)::float8 AS seconds,
+		       x::float8 AS x, y::float8 AS y, z::float8 AS z, control_point::bigint AS control_point,
+		       nav_area_id::bigint AS nav_area_id
+		FROM v_bot_stuck_spells WHERE map_name = $1
+		ORDER BY started_at DESC LIMIT $2`, mapName, positions); err != nil {
+		return err
+	}
+	return s.pool.QueryRow(ctx, `
+		SELECT (percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM e.left_spawn_at - e.spawned_at)))::float8
+		FROM bot_spawn_exits e JOIN rounds r USING (round_id) JOIN map_runs m USING (map_run_id)
+		WHERE m.map_name = $1 AND e.left_spawn_at IS NOT NULL`, mapName).Scan(&d.MedianDefenderSpawnSeconds)
 }
 
 // mapRunQuery selects MapRun rows: each map run with its build and its
@@ -123,7 +172,30 @@ func (s *Store) GetMapRun(ctx context.Context, id int64) (*MapRunDetail, error) 
 	if err != nil {
 		return nil, err
 	}
-	return &MapRunDetail{Run: *run, Rounds: rounds, Scoreboard: board}, nil
+	votes, err := all[MapVote](ctx, s, `
+		SELECT v.vote_id, v.started_at, v.ended_at, v.result::text AS result, v.winner_map, v.winner_mode,
+		       v.humans_present, v.voters,
+		       COALESCE((SELECT json_agg(json_build_object('index', t.option_index, 'map_name', t.map_name,
+		                                                   'game_mode', t.game_mode, 'votes', t.votes) ORDER BY t.option_index)
+		                 FROM v_map_vote_tallies t WHERE t.vote_id = v.vote_id), '[]') AS options
+		FROM v_map_votes v WHERE v.map_run_id = $1 ORDER BY v.started_at`, id)
+	if err != nil {
+		return nil, err
+	}
+	retention, err := one[MapRunRetention](ctx, s, `
+		SELECT max(next_map_run_id) AS next_map_run_id,
+		       count(*) FILTER (WHERE status = 'stayed') AS stayed,
+		       count(*) FILTER (WHERE status = 'left') AS left,
+		       count(*) FILTER (WHERE status = 'joined') AS joined
+		FROM stats_map_change_retention(3) WHERE map_run_id = $1
+		HAVING count(*) > 0`, id)
+	if errors.Is(err, ErrNotFound) {
+		retention, err = nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &MapRunDetail{Run: *run, Rounds: rounds, Scoreboard: board, Votes: votes, Retention: retention}, nil
 }
 
 // GetRound returns one v2 round and its timeline: kills, objectives,
@@ -147,7 +219,7 @@ func (s *Store) GetRound(ctx context.Context, id int64) (*RoundDetail, error) {
 		 LEFT JOIN v_players pv ON pv.steam_id = k.victim_steam_id
 		 WHERE k.round_id = $1 ORDER BY k.killed_at, k.kill_id`,
 		`SELECT e.at, 'objective' AS type, e.kind::text AS kind, e.control_point::bigint AS control_point,
-		        e.cp_name, e.team::text AS team, e.weapon_name,
+		        e.cp_name, e.team::text AS team, e.weapon_name, e.attackers_alive::bigint AS attackers_alive,
 		        (SELECT json_agg(json_build_object('steam_id', op.steam_id::text, 'name', p.name, 'role', op.role)
 		                         ORDER BY op.role, op.steam_id)
 		         FROM objective_participants op LEFT JOIN v_players p ON p.steam_id = op.steam_id
@@ -168,6 +240,9 @@ func (s *Store) GetRound(ctx context.Context, id int64) (*RoundDetail, error) {
 		 WHERE r.round_id = $1 ORDER BY r.revived_at, r.revive_id`,
 		`SELECT reached_at AS at, 'survival_level' AS type, level::bigint AS level
 		 FROM survival_levels WHERE round_id = $1 ORDER BY reached_at`,
+		`SELECT at, 'capture_' || kind::text AS type, control_point::bigint AS control_point,
+		        attackers_alive::bigint AS attackers_alive
+		 FROM capture_progress WHERE round_id = $1 ORDER BY at`,
 	}
 	timeline := []TimelineEvent{}
 	for _, q := range queries {

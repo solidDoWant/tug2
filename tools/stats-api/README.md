@@ -191,13 +191,13 @@ All sorts are descending, `null`s last; an invalid value is a `422`.
 
 | Endpoint                     | `sort` (default first)                                                                                                                  |
 | ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `/players`                   | `score`, `kills`, `deaths`, `kd`, `assists`, `wins`, `play_time`, `accuracy`, `revives`, `heals`, `caps`, `headshot_kills`, `killstreak`, `last_seen` |
+| `/players`                   | `score`, `kills`, `deaths`, `kd`, `assists`, `wins`, `play_time`, `accuracy`, `revives`, `heals`, `caps`, `headshot_kills`, `killstreak`, `last_seen`, `objective_time` |
 | `/weapons`                   | `kills`, `shots`, `accuracy`                                                                                                            |
 | `/weapons/{weapon_name}`     | `accuracy` (players with at least `min_shots`, default 100), `kills` (players with a kill)                                              |
-| `/maps`                      | `rounds`, `play_time`, `last_played`, `win_rate`                                                                                        |
+| `/maps`                      | `rounds`, `play_time`, `last_played`, `win_rate`, `vote_share`, `retention`                                                             |
 | `/bots`                      | `kills`                                                                                                                                 |
 | `/medics`                    | `medic_time`, `revives`, `heals`, `hp_healed`                                                                                           |
-| `/teamkills`                 | `team_kills`, `team_killed`, `forgiven`                                                                                                 |
+| `/teamkills`                 | `team_kills`, `team_killed`, `forgiven`, `friendly_damage`                                                                              |
 | `/fire-support`              | `calls`, `failed`, `last_called`                                                                                                        |
 
 `accuracy` on `/players` ranks players with at least 500 shots first, everyone
@@ -253,22 +253,44 @@ and a bot's weapons are plain arrays.
   rows have `source: "old"`, `round_id: null`, and `null` for what the old plugins
   did not record; old medic, team-kill and fire-support history are rows of their own.
 - **`/weapons/{weapon_name}`**: `404` for a weapon neither v2 nor the old stats know.
+- **`/maps`**: each map also has `times_offered` and `times_chosen` in end-of-map
+  votes, `vote_share` (its share of the votes cast in the votes that offered it) and
+  `retention` (of the players connected when it ended, the share still there 3 minutes
+  into the next map). Votes nobody voted in are left out. Recorded since issue #113.
 - **`/maps/{map_name}`**: the `/maps` row, `recent_runs` (last 20 map runs) and
   `kill_positions` (the most recent `limit_positions`, default 2000, max 10000, v2
-  kills on the map with a recorded position). `404` for an unknown map.
-- **`/map-runs/{id}`**: `{run, rounds, scoreboard}`; `run` is the `/map-runs` item
-  (its `rounds` is a count of ended rounds), `rounds` the run's rounds, `scoreboard`
-  each player's sums over them, by score.
+  kills on the map with a recorded position). Since issue #113 also:
+  `preference` (the vote and retention numbers again, overall and by people present:
+  `all`, `1-8`, `9-16`, `17-24`, `25+`), `objective_times` (per mode and objective:
+  times completed, median seconds from the first capture start to the capture, mean
+  interruptions and mean attackers alive), `stuck_positions` (up to `limit_positions`
+  recent places a bot stood still for 15 s or more, newest first) and
+  `median_defender_spawn_seconds`. `404` for an unknown map.
+- **`/map-runs/{id}`**: `{run, rounds, scoreboard, votes, retention}`; `run` is the
+  `/map-runs` item (its `rounds` is a count of ended rounds), `rounds` the run's
+  rounds, `scoreboard` each player's sums over them, by score. `votes` are the
+  end-of-map votes in order, each with its result (`map`, `same_map`, `no_votes` or
+  `cut_short`), winner, people present, voters and `options` with their votes (each
+  voter's last choice; negative indexes are special options with no map); who voted
+  for what is not published. `retention` counts who `stayed`, `left` and `joined`
+  across the change to the next map, or is `null` until that map has run 3 minutes.
 - **`/rounds/{id}`**: the round plus `timeline`, every event in time order as
   `{at, type, ...}`: `kill` (kind, attacker/victim SteamID or bot name and name,
   weapon, headshot), `objective` (kind, control point, name, team, participants),
-  `counterattack_start`/`counterattack_end`, `revive` (reviver, revived, method) and
-  `survival_level`. Fields that don't apply are omitted.
+  `counterattack_start`/`counterattack_end`, `revive` (reviver, revived, method),
+  `survival_level` and, since issue #113, `capture_start`/`capture_interrupted`
+  (control point, `attackers_alive`, also on objectives). Fields that don't apply are
+  omitted.
 - **`/medics`**: players with medic time, revives or heals; `avg_revive_seconds` is
   their mean revive duration as the reviver (v2 only).
 - **`/teamkills`**: players with team kills given or taken; `kills` (enemy kills)
   is for context, `forgiven` counts their logged team kills (`v_team_kills`) that
-  the victim forgave.
+  the victim forgave. `friendly_damage_gunfire`, `_explosives` and `_cache` split
+  the damage they dealt teammates in hits that did not kill, by what dealt it
+  (recorded by cause since issue #113; earlier hits count as gunfire). The same three
+  fields are on `/teamkills/weapons`.
+- **`/players`**: `objective_seconds` is time spent in the active objective's capture
+  zone (since issue #113), in a window by round start.
 - **`/fire-support`**: `calls` are successful calls; `failed` and `refunded` are v2
   only; `last_called_at` is the last successful call in the v2 or old call log.
 

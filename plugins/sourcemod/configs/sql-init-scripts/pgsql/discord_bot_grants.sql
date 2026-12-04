@@ -72,7 +72,11 @@ DECLARE
         -- Explosions (stats_02_events.sql), map floor plans and objective layouts (stats_13_maps.sql),
         -- for the heatmaps. Not map_nav_upload, which is staging.
         'explosions', 'map_versions', 'map_nav_files', 'map_nav_areas', 'objective_layouts',
-        'layout_objectives', 'layout_spawn_zones'
+        'layout_objectives', 'layout_spawn_zones',
+        -- Issue #113 (stats_14_traces.sql). Not player_feedback (free text players wrote) and not the
+        -- mapgen_* views, which are insurgency-mapgen's contract, not the bot's.
+        'trace_rounds', 'capture_progress', 'objective_zone_visits', 'bot_stuck_spells', 'bot_spawn_exits',
+        'map_votes', 'map_vote_options', 'map_vote_ballots', 'round_perf'
     ];
     have_v2 boolean := to_regproc('stats_round_id') IS NOT NULL;
     r record;

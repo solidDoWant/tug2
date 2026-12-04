@@ -268,6 +268,129 @@
 				"library"	"server"
 				"linux"		"@_ZN10CINSWeapon10FindMuzzleER6VectorS1_b"
 			}
+
+			// Per-round traces (gg2_trace, issue #113) and map votes (gg2_stats2). Each is detoured from
+			// code with the signature below, which says how its arguments are passed. Verified live on
+			// test (server_srv.so md5 6efe1c14f30ba8241fd173e36201e493).
+			//
+			// thiscall(this = player): src Vector*, dir Vector* (the muzzle direction after free aim,
+			// sway and recoil), spread QAngle* (x is the cone in degrees), float, weapon def id, ammo
+			// type (the EFFECTIVE type, after ammo upgrades), clip count, seed. Once per shot.
+			"CINSPlayer::FireBullet"
+			{
+				"library"	"server"
+				"linux"		"@_ZN10CINSPlayer10FireBulletERK6VectorS2_RK6QAnglefiiii"
+			}
+			// A file-local clone the compiler made with REGISTER arguments: eax = BulletGroupTraceInfo_t*,
+			// edx = the pellet's final direction (Vector*), then two stack arguments. Called once per
+			// pellet between FireBullet's start and end.
+			"TraceBullet"
+			{
+				"library"	"server"
+				"linux"		"@_ZL11TraceBulletRK22BulletGroupTraceInfo_tRK6VectorR22CTraceFilterSimpleListR10CUtlVectorI18BulletDamageInfo_t10CUtlMemoryIS8_iEE.constprop.102"
+			}
+			// thiscall(this = weapon), no arguments. FinishReload's clip before and after are the
+			// magazine taken out and put in; it also ends a shell-by-shell reload the player fires out of.
+			"CINSWeapon::FinishReload"
+			{
+				"library"	"server"
+				"linux"		"@_ZN10CINSWeapon12FinishReloadEv"
+			}
+			"CINSWeapon::AbortReload"
+			{
+				"library"	"server"
+				"linux"		"@_ZN10CINSWeapon11AbortReloadEv"
+			}
+			// Once per shell loaded.
+			"CINSWeapon::ReloadCycle"
+			{
+				"library"	"server"
+				"linux"		"@_ZN10CINSWeapon11ReloadCycleEv"
+			}
+			// A draw starts (m_bFirstDeploy is set on the first draw after a spawn or resupply: the rack)
+			// and completes (the round is chambered).
+			"CINSWeapon::OnDeploy"
+			{
+				"library"	"server"
+				"linux"		"@_ZN10CINSWeapon8OnDeployEv"
+			}
+			"CINSWeapon::OnDeployComplete"
+			{
+				"library"	"server"
+				"linux"		"@_ZN10CINSWeapon16OnDeployCompleteEv"
+			}
+			// thiscall(this = grenade weapon): origin, angles, velocity, angular velocity (each a 12-byte
+			// Vector/QAngle passed by value), thrower. The release of every grenade, thrown or dropped.
+			"CINSGrenadeBase::EmitGrenade"
+			{
+				"library"	"server"
+				"linux"		"@_ZN15CINSGrenadeBase11EmitGrenadeE6Vector6QAngleS0_S0_P11CBasePlayer"
+			}
+			// thiscall(this = grenade weapon, player): an armed grenade falling from a dying player. It
+			// calls EmitGrenade inside it.
+			"CINSGrenadeBase::DropGrenade"
+			{
+				"library"	"server"
+				"linux"		"@_ZN15CINSGrenadeBase11DropGrenadeEP10CINSPlayer"
+			}
+			// Pin pulled (or molotov lit), and the spoon released (the fuse starts).
+			"CINSGrenadeBase::StartGrenadePrime"
+			{
+				"library"	"server"
+				"linux"		"@_ZN15CINSGrenadeBase17StartGrenadePrimeEv"
+			}
+			"CINSGrenadeBase::PullSpoon"
+			{
+				"library"	"server"
+				"linux"		"@_ZN15CINSGrenadeBase9PullSpoonEv"
+			}
+			// thiscall(this = player, bool). Both a resupply (inventory_resupply) and an applied kit change
+			// (inventory_confirm) go through it; player_receive_supply never fires.
+			"CINSPlayer::Resupply"
+			{
+				"library"	"server"
+				"linux"		"@_ZN10CINSPlayer8ResupplyEb"
+			}
+			// thiscall(this = player), no arguments. player_jump is declared but never fires.
+			"CINSPlayer::Jumped"
+			{
+				"library"	"server"
+				"linux"		"@_ZN10CINSPlayer6JumpedEv"
+			}
+			// thiscall(this = player): hold seconds, fade seconds, alpha (0-255), all floats.
+			"CINSPlayer::Blind"
+			{
+				"library"	"server"
+				"linux"		"@_ZN10CINSPlayer5BlindEfff"
+			}
+			// thiscall(this = the goggles, owner in m_hOwnerEntity): night vision on and off.
+			"CINSGearNVG::OnBeginUse"
+			{
+				"library"	"server"
+				"linux"		"@_ZN11CINSGearNVG10OnBeginUseEv"
+			}
+			"CINSGearNVG::OnEndUse"
+			{
+				"library"	"server"
+				"linux"		"@_ZN11CINSGearNVG8OnEndUseEv"
+			}
+			// The end-of-map vote: StartVote(bool), RegisterVote(player, option), EndVote(winner):
+			// winner is an option index, -1 "this map again", -4 nobody voted (the game starts another).
+			"CMapVoting::StartVote"
+			{
+				"library"	"server"
+				"linux"		"@_ZN10CMapVoting9StartVoteEb"
+			}
+			"CMapVoting::RegisterVote"
+			{
+				"library"	"server"
+				"linux"		"@_ZN10CMapVoting12RegisterVoteEP10CINSPlayeri"
+			}
+			"CMapVoting::EndVote"
+			{
+				"library"	"server"
+				"linux"		"@_ZN10CMapVoting7EndVoteEi"
+			}
 		}
 
 		// Both of these are VIRTUAL, and must be called as such. Calling the concrete

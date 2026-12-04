@@ -7,7 +7,8 @@
 # views' arithmetic, and plugin_sql.sql replays two of gg2_stats2's flushes statement for statement, and
 # theaters.sql records test's theaters as gg2_stats2 sends them (theater_doc.py builds the same JSON),
 # and names.sql upserts localised names as gg2_stats2 does and checks the discord-bot role can read them,
-# and maps.sql records nav floor plans and objective layouts as gg2_stats2 does.
+# and maps.sql records nav floor plans and objective layouts as gg2_stats2 does, and traces.sql checks
+# issue #113's votes, retention, map preference, stuck bots, trace index and mapgen_* views.
 #
 #   tools/stats-schema-test/run.sh            # needs docker and psql
 #
@@ -75,6 +76,9 @@ rm -rf "$TMP"
 # Map floor plans and objective layouts (stats_13_maps.sql), as gg2_stats2 writes them.
 psql "$USER_DB" -q -v ON_ERROR_STOP=1 -f maps.sql > /dev/null
 echo "maps: ok"
+# Issue #113 (stats_14_traces.sql): votes, retention, map preference, stuck bots, the trace index, mapgen views.
+psql "$USER_DB" -q -v ON_ERROR_STOP=1 -f traces.sql > /dev/null
+echo "traces: ok"
 # Localised names (stats_12_names.sql), then the bot's grants as DatabaseMigrator applies them last.
 psql "$USER_DB" -q -v ON_ERROR_STOP=1 -f names.sql > /dev/null
 apply discord_bot_grants.sql
@@ -82,6 +86,16 @@ if [ "$(psql "$ADMIN dbname=sourcemod-insurgency-stats" -Atc "SELECT has_table_p
     echo "FAIL: discord-bot cannot read localised_names"; exit 1
 fi
 echo "names: ok"
+# The bot reads the issue #113 tables, but not player feedback or the mapgen_* views.
+for t in map_votes bot_stuck_spells v_map_preference; do
+    [ "$(psql "$ADMIN dbname=sourcemod-insurgency-stats" -Atc "SELECT has_table_privilege('discord-bot', '\"insurgency-test\".$t', 'SELECT')")" = t ] \
+        || { echo "FAIL: discord-bot cannot read $t"; exit 1; }
+done
+for t in player_feedback mapgen_hits mapgen_sessions; do
+    [ "$(psql "$ADMIN dbname=sourcemod-insurgency-stats" -Atc "SELECT has_table_privilege('discord-bot', '\"insurgency-test\".$t', 'SELECT')")" = f ] \
+        || { echo "FAIL: discord-bot can read $t"; exit 1; }
+done
+echo "bot grants: ok"
 # A boot recomputes rounds cached by an older definition (results.sql marked two).
 apply stats_03_results.sql
 if [ "$(psql "$USER_DB" -Atc "SELECT count(*) FROM round_results_done WHERE def_hash <> stats_results_hash()")" != 0 ]; then

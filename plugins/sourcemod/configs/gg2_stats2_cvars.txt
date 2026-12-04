@@ -26,3 +26,25 @@ mp_coop_lobbysize
 mp_player_resupply_coop_delay_base
 mp_player_resupply_coop_delay_max
 mp_player_resupply_coop_delay_penalty
+
+// Round clock and capture timing (issue #113): checkpoint resets the clock per objective, the other
+// modes add time per capture.
+mp_roundtime
+mp_timer_pregame
+mp_timer_preround
+mp_timer_postround
+mp_timer_postgame
+mp_timer_preround_first
+mp_timer_voting
+mp_checkpoint_counterattack_duration
+mp_checkpoint_counterattack_delay
+mp_cp_capture_time
+mp_cp_deteriorate_time
+mp_push_capture_time_extension
+mp_invasion_capture_time_extension
+mp_strike_capture_time_extension
+mp_searchdestroy_capture_time_extension
+
+// gg2_stats2's own stuck-bot thresholds (bot_stuck_spells)
+gg2_stats2_stuck_distance
+gg2_stats2_stuck_seconds
