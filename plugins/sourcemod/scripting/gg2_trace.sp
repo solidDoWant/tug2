@@ -561,6 +561,9 @@ void OpenRound()
 
     char dir[PLATFORM_MAX_PATH];
     g_cvDir.GetString(dir, sizeof(dir));
+    // SourceMod's file functions put the game directory in front of every path unless it starts
+    // with file://, so an absolute spool directory (/traces) has to be passed that way.
+    if (dir[0] == '/') Format(dir, sizeof(dir), "file://%s", dir);
     if (dir[0] == '\0') return;    // this server does not record traces
     if (!DirExists(dir))
     {
