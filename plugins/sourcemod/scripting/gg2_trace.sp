@@ -445,9 +445,18 @@ void DirFromVector(const float v[3], float out[2])
     out[1] = ClampPitch(ang[0]);
 }
 
+// File.WriteLine formats into a 2048-byte buffer and cuts longer lines (the head's settings and a
+// second of samples are longer), so every line is written with WriteString, which has no limit.
+void Put(const char[] text)
+{
+    g_out.WriteString(text, false);
+}
+
 void WriteLine(const char[] line)
 {
-    if (g_out != null) g_out.WriteLine("%s", line);
+    if (g_out == null) return;
+    Put(line);
+    Put("\n");
 }
 
 // Writes {"k":"e","t":<now>,<fields>}: fields is the rest of the object, starting with "type".
@@ -459,7 +468,11 @@ void WriteEvent(const char[] fields)
 void WriteEventAt(float t, const char[] fields)
 {
     if (!g_active || g_out == null) return;
-    g_out.WriteLine("{\"k\":\"e\",\"t\":%.6f,%s}", t < 0.0 ? 0.0 : t, fields);
+    char head[48];
+    Format(head, sizeof(head), "{\"k\":\"e\",\"t\":%.6f,", t < 0.0 ? 0.0 : t);
+    Put(head);
+    Put(fields);
+    Put("}\n");
 }
 
 // The client's player id, declaring the player in this round's file first. False when the client is
@@ -607,8 +620,12 @@ void OpenRound()
     JsonString(map, qmap, sizeof(qmap));
     JsonString(mode, qmode, sizeof(qmode));
     UtcIso(GetTime(), started, sizeof(started));
-    g_out.WriteLine("{\"k\":\"head\",\"schema\":\"human-trace\",\"version\":%d,\"round\":\"%s\",\"session\":\"%s\",\"map\":%s,\"mode\":%s,\"started_at\":\"%s\",\"rate_hz\":%d,\"bot_rate_hz\":%d,\"settings\":%s}",
-                    TRACE_VERSION, g_round, g_session, qmap, qmode, started, g_rate, g_botRate, g_settings);
+    char head[1024];
+    Format(head, sizeof(head), "{\"k\":\"head\",\"schema\":\"human-trace\",\"version\":%d,\"round\":\"%s\",\"session\":\"%s\",\"map\":%s,\"mode\":%s,\"started_at\":\"%s\",\"rate_hz\":%d,\"bot_rate_hz\":%d,\"settings\":",
+           TRACE_VERSION, g_round, g_session, qmap, qmode, started, g_rate, g_botRate);
+    Put(head);
+    Put(g_settings);
+    Put("}\n");
 
     for (int c = 1; c <= MaxClients; c++)
     {
@@ -784,7 +801,11 @@ void EndLife(int client, bool died)
 void FlushSamples(int client)
 {
     if (g_buf[client][0] == '\0') return;
-    g_out.WriteLine("{\"k\":\"s\",\"id\":\"%s\",\"d\":[%s]}", g_id[client], g_buf[client]);
+    char head[80];
+    Format(head, sizeof(head), "{\"k\":\"s\",\"id\":\"%s\",\"d\":[", g_id[client]);
+    Put(head);
+    Put(g_buf[client]);
+    Put("]}\n");
     g_buf[client][0] = '\0';
 }
 
