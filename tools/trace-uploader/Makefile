@@ -81,9 +81,9 @@ clean:	## Clean up all build artifacts.
 
 ##@ Checks
 
-# insurgency-mapgen's trace validator, pinned (insurgency-mapgen#1043). It needs Python 3.12, so it runs
+# insurgency-mapgen's trace validator, pinned to a commit on its master. It needs Python 3.12, so it runs
 # in a container over the rounds the Go tests assemble.
-MAPGEN_TRACE_COMMIT = 95ea801962a1029d91ffd97e9d51bf7bf1269fe7
+MAPGEN_TRACE_COMMIT = c04226a2bef8491454dfb5deee5aadae29c8223b
 MAPGEN_TRACE_PIP = git+https://github.com/solidDoWant/insurgency-mapgen@$(MAPGEN_TRACE_COMMIT)\#subdirectory=packages/mapgen-trace
 
 .PHONY: check

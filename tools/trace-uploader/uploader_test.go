@@ -93,6 +93,8 @@ func syntheticSpool(cutOff bool) string {
 		`"type":"counterattack_start","stage":0`,
 		`"type":"counterattack_end","stage":0`,
 		`"type":"objective_active","stage":1,"kind":"cache"`,
+		`"type":"cache_damaged","stage":1,"weapon":"grenade_m67","amount":20.0,"by":"H"`,
+		`"type":"cache_damaged","stage":1,"weapon":"env_explosion","amount":180.0`,
 		`"type":"cache_destroyed","stage":1,"by":"H","weapon":"weapon_c4_clicker"`,
 		`"type":"blinded","player":"H","hold":5.540,"fade":11.540,"alpha":255`,
 		`"type":"light","player":"H","weapon":"weapon_m4a1","kind":"flashlight","on":true`,

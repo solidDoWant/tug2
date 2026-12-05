@@ -531,9 +531,11 @@ void Classname(int entity, char[] out, int maxlen)
 }
 
 // An item name from a game event's weapon string: "xm8" -> "weapon_xm8"; "" -> "world".
+// gg2_burn renames a fire death's "entityflame" to "Burnt Up" for the kill feed: undo that.
 void ItemName(const char[] raw, char[] out, int maxlen)
 {
     if (raw[0] == '\0') strcopy(out, maxlen, "world");
+    else if (StrEqual(raw, "Burnt Up")) strcopy(out, maxlen, "entityflame");
     else if (StrContains(raw, "_") == -1) Format(out, maxlen, "weapon_%s", raw);
     else strcopy(out, maxlen, raw);
 }
@@ -1147,9 +1149,8 @@ public void Hook_CacheDamagePost(int cache, int attacker, int inflictor, float d
 {
     if (!g_active || g_cacheGone[cache]) return;
     float health = CacheHealth(cache);
-    int left = health > 0.0 ? RoundToCeil(health) : 0;
-    int lost = RoundToNearest(g_cacheHealthBefore[cache] - (health > 0.0 ? health : 0.0));
-    if (lost <= 0) return;
+    float lost = g_cacheHealthBefore[cache] - (health > 0.0 ? health : 0.0);
+    if (lost <= 0.0) return;
     char a[40], cls[64], name[64], qw[140], line[400];
     int blame = CacheBlame(attacker, inflictor);
     RefOrNull(blame, a, sizeof(a));
@@ -1170,8 +1171,14 @@ public void Hook_CacheDamagePost(int cache, int attacker, int inflictor, float d
         ItemName(cls, name, sizeof(name));
     }
     JsonString(name, qw, sizeof(qw));
-    Format(line, sizeof(line), "\"type\":\"cache_damage\",\"stage\":%d,\"attacker\":%s,\"weapon\":%s,\"amount\":%d,\"health\":%d",
-           CacheObjective(cache), a, qw, lost, left);
+    // "by" is optional in the spec: left out when nobody is behind the hit.
+    Format(line, sizeof(line), "\"type\":\"cache_damaged\",\"stage\":%d,\"weapon\":%s,\"amount\":%.1f",
+           CacheObjective(cache), qw, lost);
+    if (blame > 0)
+    {
+        StrCat(line, sizeof(line), ",\"by\":");
+        StrCat(line, sizeof(line), a);
+    }
     WriteEvent(line);
     if (health > 0.0) return;
 
