@@ -94,14 +94,15 @@ values in the output:
   destroyed the cache has no player behind it in the game's eyes. A suicide bomber's IED (gg2_bomber)
   is one: an IED has no thrower. The plugin writes those from the cache's own damage hook instead,
   with `by` the owner of what hit it (the bomber), or null.
-  Each hit that lowers a cache's health writes a `cache_damage` event: `stage` (the objective nearest
-  the cache), `attacker` (the player, else the owner of what hit it, else null), `weapon` (the
-  inflictor's class for a grenade, rocket, fire or explosion, else the weapon's item name), `amount`
-  and `health` (left after the hit). A cache's health is CBaseObject's own float (200 when full), read
-  at its offset; its `m_iHealth` is always 0.
+  Each hit that lowers a cache's health writes a `cache_damaged` event: `stage` (the objective nearest
+  the cache), `weapon` (the inflictor's class for a grenade, rocket, fire or explosion, else the
+  weapon's item name), `amount` (health lost) and `by` (the player, else the owner of what hit it; left
+  out when nobody). A cache's health is CBaseObject's own float (200 when full), read at its offset;
+  its `m_iHealth` is always 0.
   The game ignores club, crush and slash damage on caches, and bullets unless the cache allows them,
-  so those write nothing. `cache_damage` is not in mapgen's spec yet: mapgen's ingest keeps such rounds
-  pending until its reader knows the event.
+  so those write nothing.
+- **Fire deaths:** gg2_burn renames the kill feed's `entityflame` to `Burnt Up`; the trace writes
+  `entityflame`.
 
 ## Testing on the test server
 
@@ -112,6 +113,5 @@ values in the output:
 - Validate an uploaded round yourself with `mapgen-trace check <file>` (see the Makefile for the pinned
   version).
 
-Still to measure on test before main (mapgen asked for these): the gzipped trace size per round, and
-the server's frame time with gg2_trace loaded and unloaded (`round_perf`). Also still to check: that
-rocket detonation positions come through.
+Measured on test before main (mapgen asked for these): see issue #113 for the gzipped trace size per
+round and the server's frame time with gg2_trace loaded and unloaded (`round_perf`).
