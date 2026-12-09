@@ -5,6 +5,11 @@ shares its spool directory. It assembles each finished round into one human-trac
 it, uploads it to the private trace bucket and fills in the round's `trace_rounds` row. See
 `plugins/sourcemod/scripting/gg2_trace.md` for the whole pipeline.
 
+A round can be hundreds of MB. Neither the spool nor the document is held in memory: assembly keeps
+only where each sample and mags line is in the spool, and the document is written from the spool,
+gzipped, into a temporary `.upload-*.tmp` file in the spool directory, which the upload streams. A
+470 MB round needs about 30 MB of heap.
+
 ## Configuration
 
 | Variable | Default | |
@@ -27,7 +32,10 @@ spool files.
 ## Building and testing
 
 - `make test` runs the Go tests. These cover assembly of a full round and of a cut-off one, the
-  spool states, and the request signing (checked against AWS's published SigV4 example).
+  spool states, and the request signing (checked against AWS's published SigV4 example). The
+  documents must match `testdata/` byte for byte (written by the in-memory assembly the streaming one
+  replaced), and a 150 MB round must upload with under 64 MB of heap (`TRACE_LARGE_MB` sets the size;
+  `go test -short` skips it).
 - `make check` also runs insurgency-mapgen's own validator, `mapgen-trace check`, pinned to a commit,
   in a Python 3.12 container, over the synthetic rounds the tests assemble.
 - `make push VERSION=... CONTAINER_REGISTRY=<registry>/tug2` builds and pushes the image.

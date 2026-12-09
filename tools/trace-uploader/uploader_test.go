@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -272,11 +274,21 @@ func TestPassUploadsIndexesAndRetries(t *testing.T) {
 	puts := map[string][]byte{}
 	idx := &fakeIndex{set: map[string]string{}}
 	u := &uploader{cfg: config{spool: dir, stalePart: time.Hour, indexMaxAge: time.Hour}, index: idx,
-		put: func(_ context.Context, key string, body []byte, ct, ce string) error {
+		put: func(_ context.Context, key string, body io.Reader, size int64, sum, ct, ce string) error {
 			if ct != "application/json" || ce != "gzip" {
 				t.Errorf("content type %q encoding %q", ct, ce)
 			}
-			puts[key] = body
+			data, err := io.ReadAll(body)
+			if err != nil {
+				return err
+			}
+			if int64(len(data)) != size {
+				t.Errorf("size %d, body %d bytes", size, len(data))
+			}
+			if got := sha256.Sum256(data); hex.EncodeToString(got[:]) != sum {
+				t.Errorf("payload hash %s does not match the body", sum)
+			}
+			puts[key] = data
 			return nil
 		}}
 
