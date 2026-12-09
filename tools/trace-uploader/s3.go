@@ -4,7 +4,6 @@ package main
 // type does not justify an SDK.
 
 import (
-	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -28,24 +27,25 @@ type S3 struct {
 	now       func() time.Time
 }
 
-// Put uploads body to key with the given content type and encoding.
-func (s *S3) Put(ctx context.Context, key string, body []byte, contentType, contentEncoding string) error {
+// Put uploads size bytes from body to key with the given content type and encoding. payloadSHA256 is
+// the body's hex SHA-256, which the signature covers; the caller computes it while writing the body,
+// so the body is read once, as a stream.
+func (s *S3) Put(ctx context.Context, key string, body io.Reader, size int64, payloadSHA256, contentType, contentEncoding string) error {
 	u, err := url.Parse(strings.TrimRight(s.Endpoint, "/"))
 	if err != nil {
 		return err
 	}
 	u.Path = "/" + s.Bucket + "/" + key
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, u.String(), bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, u.String(), io.NopCloser(body))
 	if err != nil {
 		return err
 	}
-	req.ContentLength = int64(len(body))
+	req.ContentLength = size
 	req.Header.Set("Content-Type", contentType)
 	if contentEncoding != "" {
 		req.Header.Set("Content-Encoding", contentEncoding)
 	}
-	sum := sha256.Sum256(body)
-	s.sign(req, hex.EncodeToString(sum[:]))
+	s.sign(req, payloadSHA256)
 	client := s.Client
 	if client == nil {
 		client = http.DefaultClient

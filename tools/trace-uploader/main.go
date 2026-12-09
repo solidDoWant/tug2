@@ -6,6 +6,7 @@
 //	<round>.indexed.json an upload whose trace_rounds row was not there yet (gg2_stats2 writes it with
 //	                     the round's other rows); the index update is retried until it is
 //	<round>.jsonl.bad    a spool that could not be read; kept for a person to look at
+//	.upload-*.tmp        a round's gzipped document on its way to the bucket (left by a crash: removed)
 //
 // The object is v2/YYYY/MM/DD/<round>.trace.json.gz (the round's UTC start date) in a private bucket;
 // insurgency-mapgen's ingest validates it and writes the Parquet copy beside it. This runs no mapgen
@@ -13,12 +14,14 @@
 package main
 
 import (
-	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -160,7 +163,7 @@ func (p *pgIndex) SetUploaded(ctx context.Context, round, key string, size int64
 type uploader struct {
 	cfg   config
 	index Index
-	put   func(ctx context.Context, key string, body []byte, contentType, contentEncoding string) error
+	put   func(ctx context.Context, key string, body io.Reader, size int64, payloadSHA256, contentType, contentEncoding string) error
 	now   func() time.Time
 }
 
@@ -186,6 +189,9 @@ func (u *uploader) pass(ctx context.Context) {
 		name := e.Name()
 		path := filepath.Join(u.cfg.spool, name)
 		switch {
+		case strings.HasPrefix(name, ".upload-") && strings.HasSuffix(name, ".tmp"):
+			// Left by an upload that never finished (the process was stopped): this pass redoes it.
+			_ = os.Remove(path)
 		case strings.HasSuffix(name, ".jsonl.part"):
 			info, err := e.Info()
 			if err == nil && u.clock().Sub(info.ModTime()) > u.cfg.stalePart {
@@ -222,6 +228,9 @@ func objectKey(round, startedAt string) (string, error) {
 	return fmt.Sprintf("v2/%04d/%02d/%02d/%s.trace.json.gz", t.Year(), t.Month(), t.Day(), round), nil
 }
 
+// upload assembles a finished round, uploads it and indexes it. The document is never held in
+// memory: it is written from the spool, gzipped, to a temporary file beside the spool (hashing it on
+// the way for the request signature), and the upload streams that file.
 func (u *uploader) upload(ctx context.Context, path string) {
 	name := filepath.Base(path)
 	f, err := os.Open(path)
@@ -229,10 +238,11 @@ func (u *uploader) upload(ctx context.Context, path string) {
 		slog.Error("opening a round", "file", name, "err", err)
 		return
 	}
+	defer f.Close()
 	tr, err := Assemble(f)
-	f.Close()
 	if errors.Is(err, ErrNoHumans) {
 		slog.Info("discarding a round with no person in it", "file", name)
+		f.Close()
 		_ = os.Remove(path)
 		return
 	}
@@ -242,12 +252,20 @@ func (u *uploader) upload(ctx context.Context, path string) {
 	}
 	if err != nil {
 		slog.Error("unreadable round, kept as .bad", "file", name, "err", err)
+		f.Close()
 		_ = os.Rename(path, path+".bad")
 		return
 	}
 
-	var buf bytes.Buffer
-	gz, _ := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+	tmp, err := os.CreateTemp(u.cfg.spool, ".upload-*.tmp")
+	if err != nil {
+		slog.Error("creating the upload file", "file", name, "err", err)
+		return
+	}
+	defer os.Remove(tmp.Name())
+	defer tmp.Close()
+	hash := sha256.New()
+	gz, _ := gzip.NewWriterLevel(io.MultiWriter(tmp, hash), gzip.BestCompression)
 	if err := tr.JSON(gz); err != nil {
 		slog.Error("writing a round", "file", name, "err", err)
 		return
@@ -256,11 +274,19 @@ func (u *uploader) upload(ctx context.Context, path string) {
 		slog.Error("compressing a round", "file", name, "err", err)
 		return
 	}
-	if err := u.put(ctx, key, buf.Bytes(), "application/json", "gzip"); err != nil {
+	size, err := tmp.Seek(0, io.SeekCurrent)
+	if err == nil {
+		_, err = tmp.Seek(0, io.SeekStart)
+	}
+	if err != nil {
+		slog.Error("rewinding the upload file", "file", name, "err", err)
+		return
+	}
+	if err := u.put(ctx, key, tmp, size, hex.EncodeToString(hash.Sum(nil)), "application/json", "gzip"); err != nil {
 		slog.Error("upload failed, will retry", "file", name, "err", err)
 		return
 	}
-	size := int64(buf.Len())
+	f.Close()
 	slog.Info("uploaded", "round", tr.Round, "key", key, "bytes", size, "humans", tr.Humans, "bots", tr.Bots, "cut_off", tr.CutOff)
 
 	ok, err := u.index.SetUploaded(ctx, tr.Round, key, size)
