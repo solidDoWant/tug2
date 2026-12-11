@@ -11,8 +11,8 @@ ARG SERVER_RUNNER_IMAGE_NAME=ghcr.io/soliddowant/server-runner:latest
 # Linux tarball. Renovate updates it with the version, from the digest GitHub publishes for the
 # release asset (the custom.alliedmodders datasource in .github/renovate.json5).
 # renovate: datasource=custom.alliedmodders depName=alliedmodders/metamod-source versioning=loose
-ARG METAMOD_VERSION=1.12.0.1230
-ARG METAMOD_DIGEST=22dab1bbd312025e700dd526f136e2f6e3efcda6fcf6c1b66c0319488f513882
+ARG METAMOD_VERSION=1.12.0.1231
+ARG METAMOD_DIGEST=12605ab107b2dbf0c3820b48c37b0e5fc0dde92acbb8d7282e6a92d06aa36a74
 # Keep in sync with .devcontainer/Dockerfile (Renovate updates both in one PR).
 # renovate: datasource=custom.alliedmodders depName=alliedmodders/sourcemod versioning=loose
 ARG SOURCEMOD_VERSION=1.12.0.7263
