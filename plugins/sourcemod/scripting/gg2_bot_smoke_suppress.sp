@@ -823,14 +823,15 @@ Action Cmd_Why(int args)
 
         bool nativeOk = (cls == 9 || cls == 10 || cls == 12);
         bool classOk  = nativeOk || IsClassInCvarList(cls);
-        PrintToServer("[SMOKE SUPPRESS]   ^ inv: %s| hasFirearm=%s", inv, hasFirearm ? "Y" : "**NO**");
+        // The bot's line, then its inventory under it ("^" points up at it).
         PrintToServer("[SMOKE SUPPRESS] %N: arousal=%.1f %s | wep=%s cls=%d classOk=%s%s | ammo=%.2f %s | threat=%s age=%.1f %s | seedFresh=%s",
-                      arousal, arousal < AROUSAL_GATE ? "OK" : "**PINNED**",
+                      bot, arousal, arousal < AROUSAL_GATE ? "OK" : "**PINNED**",
                       wname, cls, classOk ? "Y" : "n", nativeOk ? "" : "(promo)",
                       ratio, ratio >= AMMO_GATE ? "OK" : "**FAIL**",
                       threatIsHuman ? "human" : "other/none", age,
                       age >= AGE_THRESHOLD ? "OK" : "**FAIL**",
                       (human > 0 && g_fSeededUntil[human] > GetGameTime()) ? "Y" : "n");
+        PrintToServer("[SMOKE SUPPRESS]   ^ inv: %s| hasFirearm=%s", inv, hasFirearm ? "Y" : "**NO**");
     }
     return Plugin_Handled;
 }
