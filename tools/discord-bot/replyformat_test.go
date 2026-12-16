@@ -53,7 +53,7 @@ func TestPolishReplyModelLinks(t *testing.T) {
 	names := map[string]string{
 		"PlayerOne":       playerNameMarkdown("PlayerOne", "76561198000000001"),
 		"[TAG]PlayerNine": playerNameMarkdown("[TAG]PlayerNine", "76561198000000009"),
-		"PlayerNine]":     playerNameMarkdown("PlayerNine]", "76561198000000009"), // unpaired: bold, unlinked
+		"PlayerNine]":     playerNameMarkdown("PlayerNine]", "76561198000000009"), // unpaired: linked with a look-alike ]
 		"[TAG PlayerTen":  playerNameMarkdown("[TAG PlayerTen", "76561198000000010"),
 	}
 	md9 := names["[TAG]PlayerNine"]
@@ -66,7 +66,7 @@ func TestPolishReplyModelLinks(t *testing.T) {
 			"9. [[TAG]PlayerNine](" + u1 + ") - 92 kills", "9. " + md9 + " - 92 kills"},
 		{"an escaped bold name",
 			`9. [**\[TAG\]PlayerNine**](<` + u1 + ">) - 92 kills", "9. " + md9 + " - 92 kills"},
-		{"a name with an unpaired ] can't be linked, so the model's link goes",
+		{"a name with an unpaired ]",
 			"9. [**PlayerNine]**](<" + u9 + ">) - 92 kills", "9. " + names["PlayerNine]"] + " - 92 kills"},
 		{"a name with an unpaired [",
 			"10. [**[TAG PlayerTen**](<" + u1 + ">)", "10. " + names["[TAG PlayerTen"]},
@@ -101,7 +101,8 @@ func TestPolishReplyLinksEachRowToItsOwnPlayer(t *testing.T) {
 		"bold wrong link": func(n, md string) string { return "**[**" + n + "**](<" + wrongURL + ">)**" },
 	}
 	for _, first := range []string{"PlayerA", "TAG", "[TAG]PlayerA"} {
-		for _, row9 := range []string{"[TAG]%s", "%s[TAG]", "[TAG] %s", "%s [x]", "[%s]", "[[%s]]", "%s]", "[%s", "[TAG]%s[2]", "(%s)", "%s|[TAG]"} {
+		for _, row9 := range []string{"[TAG]%s", "%s[TAG]", "[TAG] %s", "%s [x]", "[%s]", "[[%s]]", "%s]", "[%s", "[TAG]%s[2]", "(%s)", "%s|[TAG]",
+			"*(%s)*", "_%s_", "%s||x", "~~%s~~", "<%s>", `%s\`} {
 			for formName, form := range forms {
 				names := map[string]string{}
 				var in, want []string
@@ -135,7 +136,7 @@ func TestPolishReplyDoubleBold(t *testing.T) {
 	names := map[string]string{
 		"TestPlayerAlpha": playerNameMarkdown("TestPlayerAlpha", "76561198000000003"),
 		"[TAG]PlayerBeta": playerNameMarkdown("[TAG]PlayerBeta", "76561198000000004"),
-		"Gamma*":          playerNameMarkdown("Gamma*", "76561198000000005"), // can't be linked: bold only
+		"Gamma*":          playerNameMarkdown("Gamma*", ""), // no SteamID: bold only
 	}
 	alpha, beta, gamma := names["TestPlayerAlpha"], names["[TAG]PlayerBeta"], names["Gamma*"]
 	for _, c := range []struct{ name, in, want string }{
@@ -155,6 +156,27 @@ func TestPolishReplyDoubleBold(t *testing.T) {
 	} {
 		if got := polishReply(c.in, names); got != c.want {
 			t.Errorf("%s:\n got %q\nwant %q", c.name, got, c.want)
+		}
+	}
+}
+
+// Issue #120: a name with markdown characters, here "*(Name)*", is linked like
+// any other, with look-alikes for the characters that would break the link,
+// however the model wrote it.
+func TestPolishReplySpecialCharacterNames(t *testing.T) {
+	names := map[string]string{"*(PlayerTwo)*": playerNameMarkdown("*(PlayerTwo)*", "76561198000000002")}
+	md := names["*(PlayerTwo)*"]
+	if md != "[**∗(PlayerTwo)∗**](<https://steamcommunity.com/profiles/76561198000000002>)" {
+		t.Fatalf("name_md = %q", md)
+	}
+	for _, in := range []string{
+		"2. " + md + " - HK417, 41.2%",
+		"2. *(PlayerTwo)* - HK417, 41.2%",
+		`2. **\*\(PlayerTwo\)\*** - HK417, 41.2%`,
+		"2. **" + md + "** - HK417, 41.2%",
+	} {
+		if got, want := polishReply(in, names), "2. "+md+" - HK417, 41.2%"; got != want {
+			t.Errorf("%q:\n got %q\nwant %q", in, got, want)
 		}
 	}
 }

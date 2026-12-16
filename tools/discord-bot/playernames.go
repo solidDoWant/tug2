@@ -49,9 +49,11 @@ func steamProfileURL(steamID string) string {
 // adding a preview embed for every linked name. It returns "" for a blank name.
 //
 // Discord doesn't process backslash escapes inside a masked link's text (it
-// shows "\[TAG\]" there), so a linked name is written as it is. Only a name
-// that is safe there (see linkSafeName) is linked; any other is bold and
-// escaped, which Discord does honour in plain text, without a link.
+// shows "\[TAG\]" there), so a linked name is written as it is when that is
+// safe (see linkSafeName). In any other name, the characters that would break
+// the link are swapped for look-alikes (see linkLabel), so every name with a
+// SteamID is linked (issue #120). Without a SteamID a name is bold and
+// escaped, which Discord does honour in plain text.
 func playerNameMarkdown(name, steamID string) string {
 	name = strings.TrimSpace(strings.Map(func(r rune) rune {
 		if r == '\n' || r == '\r' || r == '\t' {
@@ -62,8 +64,10 @@ func playerNameMarkdown(name, steamID string) string {
 	if name == "" {
 		return ""
 	}
-	if isSteamID64(steamID) && linkSafeName(name) {
-		return "[**" + name + "**](<" + steamProfileURL(steamID) + ">)"
+	if isSteamID64(steamID) {
+		if label := linkLabel(name); label != "" {
+			return "[**" + label + "**](<" + steamProfileURL(steamID) + ">)"
+		}
 	}
 	return "**" + escapeMarkdown(name) + "**"
 }
@@ -95,6 +99,83 @@ func linkSafeName(name string) bool {
 		}
 	}
 	return depth == 0
+}
+
+// Look-alikes for the characters that would break a linked name: they show
+// almost the same, but aren't markdown.
+const (
+	lookalikeAsterisk   = '∗' // U+2217 ASTERISK OPERATOR
+	lookalikeBackslash  = '∖' // U+2216 SET MINUS
+	lookalikeLess       = '‹' // U+2039 SINGLE LEFT-POINTING ANGLE QUOTATION MARK
+	lookalikeTilde      = '∼' // U+223C TILDE OPERATOR
+	lookalikePipe       = 'ǀ' // U+01C0 LATIN LETTER DENTAL CLICK
+	lookalikeBacktick   = 'ˋ' // U+02CB MODIFIER LETTER GRAVE ACCENT
+	lookalikeUnderscore = '＿' // U+FF3F FULLWIDTH LOW LINE
+	lookalikeOpen       = '［' // U+FF3B FULLWIDTH LEFT SQUARE BRACKET
+	lookalikeClose      = '］' // U+FF3D FULLWIDTH RIGHT SQUARE BRACKET
+)
+
+// linkLabel is name as it can be shown unescaped inside "[**...**](...)": the
+// name itself when linkSafeName allows it, else with only the characters that
+// would break the link swapped for look-alikes: every *, \ and <, ~ and | in
+// runs of two or more, backticks when there are two or more, a _ that isn't
+// between two letters or digits, and unpaired square brackets. It returns ""
+// if the result still isn't safe.
+func linkLabel(name string) string {
+	if linkSafeName(name) {
+		return name
+	}
+	runes := []rune(name)
+	// Unpaired brackets, found by matching each ] with the latest open [.
+	unpaired := map[int]bool{}
+	var open []int
+	for i, r := range runes {
+		switch r {
+		case '[':
+			open = append(open, i)
+		case ']':
+			if len(open) == 0 {
+				unpaired[i] = true
+			} else {
+				open = open[:len(open)-1]
+			}
+		}
+	}
+	for _, i := range open {
+		unpaired[i] = true
+	}
+	inRun := func(i int) bool {
+		return (i > 0 && runes[i-1] == runes[i]) || (i+1 < len(runes) && runes[i+1] == runes[i])
+	}
+	backticks := strings.Count(name, "`") > 1
+	out := make([]rune, len(runes))
+	for i, r := range runes {
+		out[i] = r
+		switch {
+		case r == '*':
+			out[i] = lookalikeAsterisk
+		case r == '\\':
+			out[i] = lookalikeBackslash
+		case r == '<':
+			out[i] = lookalikeLess
+		case r == '~' && inRun(i):
+			out[i] = lookalikeTilde
+		case r == '|' && inRun(i):
+			out[i] = lookalikePipe
+		case r == '`' && backticks:
+			out[i] = lookalikeBacktick
+		case r == '_' && (i == 0 || i == len(runes)-1 || !isWordRune(runes[i-1]) || !isWordRune(runes[i+1])):
+			out[i] = lookalikeUnderscore
+		case r == '[' && unpaired[i]:
+			out[i] = lookalikeOpen
+		case r == ']' && unpaired[i]:
+			out[i] = lookalikeClose
+		}
+	}
+	if label := string(out); linkSafeName(label) {
+		return label
+	}
+	return ""
 }
 
 func isWordRune(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }
