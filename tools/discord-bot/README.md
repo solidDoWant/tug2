@@ -45,9 +45,12 @@ Filing an issue or posting a comment always needs the reporter to press **Confir
   left plain or only bold, and replaces any profile link the model made itself
   with the player's `name_md`, so a name can only ever link to that player's
   own profile, even when it contains square brackets. Extra bold markers the
-  model puts around a name that is bold already are removed. A name Discord can't
-  show inside a link (an unpaired bracket, `*`, `\`, a `<...>` mention, and
-  so on) is bold without a link. Leaderboards are numbered lists rather than code
+  model puts around a name that is bold already are removed. Discord shows
+  backslash escapes literally inside a link's text, so in a name with
+  characters that would break the link (`*`, `\`, `<`, `~~`, `||`, backticks,
+  a `_` outside a word, an unpaired bracket) just those characters are shown
+  as look-alikes (`∗`, `∖`, `‹`, `∼∼`, `ǀǀ`, `ˋ`, `＿`, `［` `］`), so every
+  name with a SteamID is linked. Leaderboards are numbered lists rather than code
   blocks, since markdown doesn't render in code blocks; replies naming more
   than 10 players drop the links to save space and keep the names bold.
   Issue drafts keep names plain.

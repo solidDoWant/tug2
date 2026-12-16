@@ -21,19 +21,24 @@ func TestPlayerNameMarkdown(t *testing.T) {
 		{"`code`", "", "**\\`code\\`**"},
 		{"> quote", "", `**\> quote**`},
 		// Discord shows escapes inside a masked link's text, so linked names are written as they are;
-		// a name that can't be (markdown, unpaired brackets) is bold and escaped, without a link.
+		// in a name that can't be (markdown, unpaired brackets), only the characters that would break
+		// the link are swapped for look-alikes (issue #120).
 		{"[TAG]Beta(1)", id, `[**[TAG]Beta(1)**](<https://steamcommunity.com/profiles/76561198000000001>)`},
 		{"[TAG] jane_doe #1: -x- @home ~a|b", id, "[**[TAG] jane_doe #1: -x- @home ~a|b**](<https://steamcommunity.com/profiles/76561198000000001>)"},
-		{"[TAG]] x", id, `**\[TAG\]\] x**`},
-		{"]x[", id, `**\]x\[**`},
-		{"*x*", id, `**\*x\***`},
-		{"_Beta_", id, `**\_Beta\_**`},
-		{"a__b", id, `**a\_\_b**`},
-		{"~~x~~", id, `**\~\~x\~\~**`},
-		{"a||b", id, `**a\|\|b**`},
-		{"`a`", id, "**\\`a\\`**"},
-		{"<t:1>", id, `**\<t\:1\>**`},
-		{`a\b`, id, `**a\\b**`},
+		{"*(Beta)*", id, "[**∗(Beta)∗**](<https://steamcommunity.com/profiles/76561198000000001>)"},
+		{"[TAG]] x", id, "[**[TAG]］ x**](<https://steamcommunity.com/profiles/76561198000000001>)"},
+		{"]x[", id, "[**］x［**](<https://steamcommunity.com/profiles/76561198000000001>)"},
+		{"[[x]", id, "[**［[x]**](<https://steamcommunity.com/profiles/76561198000000001>)"},
+		{"*x*", id, "[**∗x∗**](<https://steamcommunity.com/profiles/76561198000000001>)"},
+		{"_Beta_ a_b", id, "[**＿Beta＿ a_b**](<https://steamcommunity.com/profiles/76561198000000001>)"},
+		{"a__b", id, "[**a＿＿b**](<https://steamcommunity.com/profiles/76561198000000001>)"},
+		{"~~x~~ ~y", id, "[**∼∼x∼∼ ~y**](<https://steamcommunity.com/profiles/76561198000000001>)"},
+		{"a||b|c", id, "[**aǀǀb|c**](<https://steamcommunity.com/profiles/76561198000000001>)"},
+		{"`a`", id, "[**ˋaˋ**](<https://steamcommunity.com/profiles/76561198000000001>)"},
+		{"<t:1>", id, "[**‹t:1>**](<https://steamcommunity.com/profiles/76561198000000001>)"},
+		{`a\b`, id, "[**a∖b**](<https://steamcommunity.com/profiles/76561198000000001>)"},
+		// Without a SteamID, names are still bold and escaped.
+		{"*x*", "", `**\*x\***`},
 		{`back\slash`, "", `**back\\slash**`},
 		{"<@123> :smile:", "", `**\<\@123\> \:smile\:**`},
 		{"two\nlines", "", "**two lines**"},
@@ -62,7 +67,7 @@ func TestAddNameMarkdown(t *testing.T) {
 	addNameMarkdown(v)
 	obj := v.(map[string]any)
 	items := obj["items"].([]any)
-	if got := items[0].(map[string]any)["name_md"]; got != `**Test\*Alpha**` {
+	if got := items[0].(map[string]any)["name_md"]; got != "[**Test∗Alpha**](<https://steamcommunity.com/profiles/76561198000000001>)" {
 		t.Errorf("first item name_md = %v", got)
 	}
 	for i := 1; i < 3; i++ {
@@ -89,7 +94,7 @@ func TestAddNameMarkdownColumn(t *testing.T) {
 		Columns: []string{"steam_id", "name", "kills", "name_md"},
 		Rows: [][]any{
 			{"76561198000000001", "TestPlayerAlpha", int64(5), "[**TestPlayerAlpha**](<https://steamcommunity.com/profiles/76561198000000001>)"},
-			{int64(76561198000000002), "_Beta_", int64(4), `**\_Beta\_**`},
+			{int64(76561198000000002), "_Beta_", int64(4), "[**＿Beta＿**](<https://steamcommunity.com/profiles/76561198000000002>)"},
 			{"76561198000000003", nil, int64(1), nil},
 		},
 	}
@@ -119,7 +124,7 @@ func TestAddNameMarkdownColumnPrefixes(t *testing.T) {
 	want := &QueryResult{
 		Columns: []string{"attacker_name", "attacker_steam_id", "victim", "victim_steam_id", "team_kills", "map_name", "attacker_name_md", "victim_md"},
 		Rows: [][]any{{"TestPlayerAlpha", int64(76561198000000001), "[TAG] Beta*", "76561198000000002", int64(9), "ministry",
-			"[**TestPlayerAlpha**](<https://steamcommunity.com/profiles/76561198000000001>)", `**\[TAG\] Beta\***`}},
+			"[**TestPlayerAlpha**](<https://steamcommunity.com/profiles/76561198000000001>)", "[**[TAG] Beta∗**](<https://steamcommunity.com/profiles/76561198000000002>)"}},
 	}
 	if !reflect.DeepEqual(res, want) {
 		t.Errorf("got %#v\nwant %#v", res, want)
