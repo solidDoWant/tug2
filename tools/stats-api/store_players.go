@@ -208,10 +208,10 @@ func (s *Store) GetPlayerWeapons(ctx context.Context, w *Window, steamID int64) 
 	for i, c := range playerWeaponColumns {
 		cols[i] = "t." + c
 	}
-	query := `SELECT t.weapon_name, wt.weapon_type, ` + strings.Join(cols, ", ") + `,
+	query := `SELECT t.weapon_name, wt.weapon_class AS weapon_type, ` + strings.Join(cols, ", ") + `,
 			` + rate("t.shots_hit_enemy", "t.shots", 1) + ` AS accuracy
 		FROM (` + weaponTotals(w, &args, "steam_id = $1") + `) t
-		LEFT JOIN weapons wt ON wt.weapon_name = t.weapon_name
+		LEFT JOIN v_weapon_classes wt ON wt.weapon_name = t.weapon_name
 		WHERE t.kills <> 0 OR t.shots <> 0 OR COALESCE(t.seconds_drawn, 0) <> 0
 		ORDER BY t.kills DESC, t.shots DESC, t.weapon_name`
 	return all[PlayerWeapon](ctx, s, query, args...)

@@ -75,7 +75,7 @@ type NameChange struct {
 // PlayerWeapon is one weapon in a player's breakdown.
 type PlayerWeapon struct {
 	WeaponName       string   `json:"weapon_name" db:"weapon_name"`
-	WeaponType       *string  `json:"weapon_type" db:"weapon_type" doc:"Null for weapons only the pre-v2 stats know."`
+	WeaponType       *string  `json:"weapon_type" db:"weapon_type" doc:"The theater's weapon_class (rifle_automatic_fire, pistol, grenade_frag, ...) in the latest theater version that has it. Null for a weapon no recorded theater version has, e.g. one only the pre-v2 stats know."`
 	Kills            int64    `json:"kills" db:"kills"`
 	Shots            int64    `json:"shots" db:"shots"`
 	ShotsHitEnemy    int64    `json:"shots_hit_enemy" db:"shots_hit_enemy"`
@@ -150,7 +150,7 @@ type PlayerRound struct {
 // WeaponTotals is one weapon across all players.
 type WeaponTotals struct {
 	WeaponName       string   `json:"weapon_name" db:"weapon_name"`
-	WeaponType       *string  `json:"weapon_type" db:"weapon_type"`
+	WeaponType       *string  `json:"weapon_type" db:"weapon_type" doc:"The theater's weapon_class (rifle_automatic_fire, pistol, grenade_frag, ...) in the latest theater version that has it. Null for a weapon no recorded theater version has, e.g. one only the pre-v2 stats know."`
 	Kills            int64    `json:"kills" db:"kills"`
 	UniquePlayers    int64    `json:"unique_players" db:"unique_players" doc:"Players with at least one kill with it."`
 	Shots            int64    `json:"shots" db:"shots"`

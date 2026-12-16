@@ -101,13 +101,23 @@ SELECT pg_temp.check((SELECT count(*) FROM v_theater_item_changes) > 0, 'switche
 
 -- History through the run: a kill with the RPG's rocket in version 1.
 INSERT INTO players VALUES (76561190000000001) ON CONFLICT DO NOTHING;
-INSERT INTO weapons VALUES ('rocket_rpg7', NULL), ('m4a1', NULL) ON CONFLICT DO NOTHING;
+INSERT INTO weapons VALUES ('rocket_rpg7'), ('m4a1') ON CONFLICT DO NOTHING;
 INSERT INTO kills (round_id, killed_at, attacker_steam_id, victim_bot_name, weapon_name, headshot, domination, revenge, savior, offensive, defensive, damagebits, customkill)
 SELECT r.round_id, r.started_at, 76561190000000001, 'Bot', w, false, false, false, false, false, false, 0, 0
 FROM rounds r JOIN map_runs m USING (map_run_id), unnest(ARRAY['rocket_rpg7', 'm4a1']) w
 WHERE m.started_at = timestamptz '2027-01-01 00:00Z';
 SELECT pg_temp.check((SELECT theater_weapon FROM v_kill_weapons WHERE weapon_name = 'rocket_rpg7' AND theater_version_id IS NOT NULL) IS NOT NULL, 'explosive kill finds its weapon');
 SELECT pg_temp.check((SELECT weapon_class FROM v_kill_weapons WHERE weapon_name = 'm4a1' AND theater_version_id IS NOT NULL) IS NOT NULL, 'kill finds its weapon class');
+
+-- Each weapon's class as of the version used last (stats_16_weapon_classes.sql): the runs end on
+-- version 1, so it agrees with the kills in version 1, the rocket's being its launcher's.
+SELECT pg_temp.check((SELECT weapon_class FROM v_weapon_classes WHERE weapon_name = 'm4a1')
+                     = (SELECT weapon_class FROM v_kill_weapons WHERE weapon_name = 'm4a1' AND theater_version_id IS NOT NULL), 'weapon class from the latest version');
+SELECT pg_temp.check((SELECT weapon_class FROM v_weapon_classes WHERE weapon_name = 'rocket_rpg7')
+                     = (SELECT weapon_class FROM v_kill_weapons WHERE weapon_name = 'rocket_rpg7' AND theater_version_id IS NOT NULL), 'projectile classed by its launcher');
+SELECT pg_temp.check((SELECT theater_version_id FROM v_weapon_classes WHERE weapon_name = 'm4a1') = (SELECT v1 FROM t_v), 'class from the version used last');
+SELECT pg_temp.check(NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema()
+                                 AND table_name = 'weapons' AND column_name = 'weapon_type'), 'weapons.weapon_type dropped');
 
 DO $$ DECLARE f text; BEGIN
     FOR f IN SELECT msg FROM t_fail LOOP RAISE WARNING 'FAIL: %', f; END LOOP;

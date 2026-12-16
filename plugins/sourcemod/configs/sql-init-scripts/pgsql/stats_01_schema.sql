@@ -36,10 +36,8 @@ CREATE TABLE IF NOT EXISTS maps (map_name TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS game_modes (game_mode TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS theaters (theater_name TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS weapon_types (weapon_type TEXT PRIMARY KEY);
-CREATE TABLE IF NOT EXISTS weapons (
-    weapon_name TEXT PRIMARY KEY,
-    weapon_type TEXT REFERENCES weapon_types
-);
+-- A weapon's category is per theater version (theater_weapons.weapon_class, v_weapon_classes).
+CREATE TABLE IF NOT EXISTS weapons (weapon_name TEXT PRIMARY KEY);
 -- Names repeated on millions of rows get a small key instead: a bot class is ~33 characters on
 -- every bot kill, an item name ~15 on every item of every loadout.
 CREATE TABLE IF NOT EXISTS bot_classes (
