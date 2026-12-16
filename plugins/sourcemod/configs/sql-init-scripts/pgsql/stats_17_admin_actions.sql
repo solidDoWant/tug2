@@ -2,8 +2,8 @@
 -- Stats v2 (issue #44), part 17: admin actions on players (issue #121). Needs stats_01_schema.sql,
 -- stats_02_events.sql and stats_03_results.sql.
 --
--- Every action a plugin logs with LogAction against a human player (slay, ignite, slap, kick, mute,
--- rename, ...) is recorded: who did it, to whom, when, and in which round. SourceMod logs one line
+-- Every action a plugin logs with LogAction against a player (slay, ignite, slap, kick, mute,
+-- rename, ...) is recorded, against a human by SteamID and, since issue #123, against a bot by name: who did it, to whom, when, and in which round. SourceMod logs one line
 -- per target, as "<admin>" <verb> "<target>" (<details>), whether the admin used a command or the
 -- admin menu, so the verb ("slayed", "ignited") is the action. gg2_stats2 writes the rows.
 --
@@ -21,14 +21,28 @@ CREATE TABLE IF NOT EXISTS admin_actions (
     acted_at        TIMESTAMPTZ NOT NULL,
     round_id        BIGINT REFERENCES rounds,
     admin_steam_id  BIGINT REFERENCES players,
-    target_steam_id BIGINT NOT NULL REFERENCES players,
+    target_steam_id BIGINT REFERENCES players,
     plugin          TEXT NOT NULL CHECK (length(plugin) BETWEEN 1 AND 128),
     action          TEXT CHECK (length(action) BETWEEN 1 AND 128),
     details         TEXT CHECK (length(details) BETWEEN 1 AND 512),
     message         TEXT NOT NULL CHECK (length(message) BETWEEN 1 AND 512),
     -- A flush that is sent again (after a reconnect) must not add the action twice.
-    UNIQUE (target_steam_id, acted_at, message)
+    UNIQUE (target_steam_id, acted_at, message),
+    target_bot_name TEXT,
+    CONSTRAINT admin_actions_one_target CHECK (num_nonnulls(target_steam_id, target_bot_name) = 1)
 );
+-- Bot targets (issue #123), added after the first deploy at the end, as a fresh table has them.
+ALTER TABLE admin_actions ADD COLUMN IF NOT EXISTS target_bot_name TEXT;
+ALTER TABLE admin_actions ALTER COLUMN target_steam_id DROP NOT NULL;
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'admin_actions'::regclass AND conname = 'admin_actions_one_target') THEN
+        ALTER TABLE admin_actions ADD CONSTRAINT admin_actions_one_target CHECK (num_nonnulls(target_steam_id, target_bot_name) = 1);
+    END IF;
+END $$;
+-- The same for a bot's actions (the UNIQUE above never matches a NULL SteamID).
+CREATE UNIQUE INDEX IF NOT EXISTS idx_admin_actions_bot_once ON admin_actions (target_bot_name, acted_at, message)
+    WHERE target_bot_name IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_admin_actions_admin ON admin_actions (admin_steam_id, acted_at) WHERE admin_steam_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_admin_actions_round ON admin_actions (round_id) WHERE round_id IS NOT NULL;
 
@@ -44,7 +58,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_action_deaths_action ON admin_action_deaths
 -- SteamIDs), with the map and mode of the round.
 CREATE OR REPLACE VIEW v_admin_actions AS
 SELECT a.admin_action_id, a.acted_at, a.round_id, mr.map_name, mr.game_mode,
-       a.admin_steam_id, a.target_steam_id, a.plugin, a.action, a.details
+       a.admin_steam_id, a.target_steam_id, a.plugin, a.action, a.details, a.target_bot_name
 FROM admin_actions a
 LEFT JOIN rounds r USING (round_id)
 LEFT JOIN map_runs mr ON mr.map_run_id = r.map_run_id;
@@ -53,17 +67,19 @@ LEFT JOIN map_runs mr ON mr.map_run_id = r.map_run_id;
 CREATE OR REPLACE VIEW v_admin_action_deaths AS
 SELECT d.admin_action_id, d.kill_id, k.round_id, k.killed_at, a.acted_at, d.cause,
        a.admin_steam_id, a.target_steam_id AS victim_steam_id, a.action, a.details, k.weapon_name,
-       stats_death_kind(k.attacker_steam_id, k.attacker_bot_name, k.victim_steam_id, k.victim_bot_name, k.attacker_team, k.victim_team) AS kind
+       stats_death_kind(k.attacker_steam_id, k.attacker_bot_name, k.victim_steam_id, k.victim_bot_name, k.attacker_team, k.victim_team) AS kind,
+       a.target_bot_name AS victim_bot_name
 FROM admin_action_deaths d
 JOIN admin_actions a USING (admin_action_id)
 JOIN kills k USING (kill_id);
 
-COMMENT ON TABLE admin_actions IS 'Actions plugins logged against a human player with LogAction: admin commands and admin-menu actions such as slay, ignite (sm_burn), slap, kick, ban, mute, gag and rename. One row per target. Read v_admin_actions; v_admin_action_deaths has the deaths they caused.';
+COMMENT ON TABLE admin_actions IS 'Actions plugins logged against a player with LogAction (a bot since 2026-12, issue #123): admin commands and admin-menu actions such as slay, ignite (sm_burn), slap, kick, ban, mute, gag and rename. One row per target. Read v_admin_actions; v_admin_action_deaths has the deaths they caused.';
 COMMENT ON COLUMN admin_actions.admin_action_id IS 'Row id.';
 COMMENT ON COLUMN admin_actions.acted_at IS 'When it was logged.';
 COMMENT ON COLUMN admin_actions.round_id IS 'rounds: the round then. NULL between rounds.';
 COMMENT ON COLUMN admin_actions.admin_steam_id IS 'players: who it is from (usually an admin; the player who started a vote for vote results). NULL for the server console or RCON.';
-COMMENT ON COLUMN admin_actions.target_steam_id IS 'players: who it was done to.';
+COMMENT ON COLUMN admin_actions.target_steam_id IS 'players: who it was done to. NULL for a bot (target_bot_name).';
+COMMENT ON COLUMN admin_actions.target_bot_name IS 'The bot it was done to, by name (bot names repeat, so a name is not one bot). NULL for a human. Exactly one of target_steam_id and target_bot_name is set.';
 COMMENT ON COLUMN admin_actions.plugin IS 'The plugin that logged it (funcommands.smx, playercommands.smx, basecommands.smx, basecomm.smx, basebans.smx, ...), or core.';
 COMMENT ON COLUMN admin_actions.action IS 'The verb as logged: slayed, slapped, ignited (sm_burn), set a FireBomb on, set a TimeBomb on, set a FreezeBomb on, froze, set a beacon on, set blind on, drugged, toggled noclip on, set gravity on, renamed, kicked, muted, gagged, silenced (and un- forms), ... NULL if the line names fewer than two players.';
 COMMENT ON COLUMN admin_actions.details IS 'What the line says after the target, without the parentheses: seconds "20.000000" for an ignite, damage "5" for a slap, reason "..." for a kick, to "name" for a rename. NULL if nothing.';
@@ -81,7 +97,8 @@ COMMENT ON COLUMN v_admin_actions.round_id IS 'rounds: the round then. NULL betw
 COMMENT ON COLUMN v_admin_actions.map_name IS 'The map, from the round. NULL between rounds.';
 COMMENT ON COLUMN v_admin_actions.game_mode IS 'The game mode, from the round. NULL between rounds.';
 COMMENT ON COLUMN v_admin_actions.admin_steam_id IS 'players: who it is from (usually an admin). NULL for the server console or RCON.';
-COMMENT ON COLUMN v_admin_actions.target_steam_id IS 'players: who it was done to.';
+COMMENT ON COLUMN v_admin_actions.target_steam_id IS 'players: who it was done to. NULL for a bot.';
+COMMENT ON COLUMN v_admin_actions.target_bot_name IS 'The bot it was done to, by name (slays of @bots are one row per bot). NULL for a human. Leave bots out with target_steam_id IS NOT NULL.';
 COMMENT ON COLUMN v_admin_actions.plugin IS 'The plugin that logged it, or core.';
 COMMENT ON COLUMN v_admin_actions.action IS 'The verb as logged: slayed, slapped, ignited (sm_burn), set a FireBomb on, set a TimeBomb on, froze, kicked, muted, gagged, renamed, ... NULL if the line names fewer than two players.';
 COMMENT ON COLUMN v_admin_actions.details IS 'What the line says after the target: seconds "20.000000" for an ignite, damage "5" for a slap, reason "..." for a kick. NULL if nothing.';
@@ -94,7 +111,8 @@ COMMENT ON COLUMN v_admin_action_deaths.killed_at IS 'When they died.';
 COMMENT ON COLUMN v_admin_action_deaths.acted_at IS 'When the action was logged (for an ignite, the burning death comes later).';
 COMMENT ON COLUMN v_admin_action_deaths.cause IS 'during_action (died inside the action: slay, slap) or admin_flame (burned by the ignite''s flame).';
 COMMENT ON COLUMN v_admin_action_deaths.admin_steam_id IS 'players: who the action is from. NULL for the server console or RCON.';
-COMMENT ON COLUMN v_admin_action_deaths.victim_steam_id IS 'players: who died.';
+COMMENT ON COLUMN v_admin_action_deaths.victim_steam_id IS 'players: who died. NULL for a bot.';
+COMMENT ON COLUMN v_admin_action_deaths.victim_bot_name IS 'The bot that died, by name; NULL for a human. Bots'' admin deaths are linked since 2026-12 (issue #123).';
 COMMENT ON COLUMN v_admin_action_deaths.action IS 'The action''s verb: slayed, slapped, ignited, or another plugin''s verb for an action that killed outright.';
 COMMENT ON COLUMN v_admin_action_deaths.details IS 'The action''s details (seconds "20.000000" for an ignite, damage "500" for a slap).';
 COMMENT ON COLUMN v_admin_action_deaths.weapon_name IS 'weapons: what the kill was put down to (entityflame for fire). NULL if none.';

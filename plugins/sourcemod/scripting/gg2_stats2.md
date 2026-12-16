@@ -43,8 +43,8 @@ change. Any row can be rebuilt from the raw tables, and the schema test checks i
 | `map_votes`, `map_vote_options`, `map_vote_ballots` | the end-of-map vote: `CMapVoting::StartVote` / `RegisterVote` / `EndVote` detours and the `MapVoteStart` user message; a vote still open at map end is `cut_short` |
 | `round_perf` | the time between server frames during live play, and the most bots alive |
 | `player_feedback` | `!fb <text>` (once per 30 s per player), with where they stood and looked |
-| `admin_actions` | `OnLogAction`: every line a plugin logs with `LogAction` against a human player (slay, ignite, slap, kick, mute, rename, from a command or the admin menu), with the verb between the two players as the action and what follows as details; `round_id` NULL between rounds (issue #121) |
-| `admin_action_deaths` | `player_death`: a death in the same tick as an action on the player (slay and slap kill inside the call that logs them), or one whose killing blow's inflictor is the `entityflame` an ignite created in its tick (`OnEntityCreated` + `m_hEffectEntity`). TimeBomb and FireBomb deaths aren't linked |
+| `admin_actions` | `OnLogAction`: every line a plugin logs with `LogAction` against a player, a human by SteamID or a bot by name (issue #123) (slay, ignite, slap, kick, mute, rename, from a command or the admin menu), with the verb between the two players as the action and what follows as details; `round_id` NULL between rounds (issue #121) |
+| `admin_action_deaths` | `player_death`: a death in the same tick as an action on the player (slay and slap kill inside the call that logs them), or one whose killing blow's inflictor is the `entityflame` an ignite created in its tick (`OnEntityCreated` + `m_hEffectEntity`). Bots' deaths are linked by name. TimeBomb and FireBomb deaths aren't linked |
 | `trace_rounds` | gg2_trace's `Trace_OnRoundStart` / `Trace_OnRoundEnd`; the trace-uploader fills in the object key (see `gg2_trace.md`) |
 
 The forwards it listens to are declared in `include/gg2_stats.inc`. Everything added for issue #113

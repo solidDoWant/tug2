@@ -2095,16 +2095,25 @@ public Action Event_PlayerDeath(Event event, const char[] name, bool dontBroadca
            event.GetInt("damagebits"), event.GetInt("customkill"), stance, aim, damage, yaw);
     AddRow(T_KILLS, tuple);
 
-    if (adminCause[0] != '\0' && victimHuman)
+    if (adminCause[0] != '\0')
     {
         // After the kill row and the action's own statement in the flush, so both are there to join.
-        char stmt[700];
-        Format(stmt, sizeof(stmt),
-               " INSERT INTO admin_action_deaths (kill_id, admin_action_id, cause)"
-             ... " SELECT k.kill_id, a.admin_action_id, '%s' FROM kills k JOIN admin_actions a ON a.target_steam_id = k.victim_steam_id"
-             ... " WHERE k.round_id = (SELECT id FROM r) AND k.victim_steam_id = %s AND k.killed_at = %s AND a.acted_at = %s"
-             ... " ORDER BY k.kill_id, a.admin_action_id LIMIT 1 ON CONFLICT DO NOTHING",
-               adminCause, g_sid[victim], ts, adminTs);
+        // A bot is matched by its name, as OnLogAction wrote it for the action (#123).
+        char stmt[900];
+        if (victimHuman)
+            Format(stmt, sizeof(stmt),
+                   " INSERT INTO admin_action_deaths (kill_id, admin_action_id, cause)"
+                 ... " SELECT k.kill_id, a.admin_action_id, '%s' FROM kills k JOIN admin_actions a ON a.target_steam_id = k.victim_steam_id"
+                 ... " WHERE k.round_id = (SELECT id FROM r) AND k.victim_steam_id = %s AND k.killed_at = %s AND a.acted_at = %s"
+                 ... " ORDER BY k.kill_id, a.admin_action_id LIMIT 1 ON CONFLICT DO NOTHING",
+                   adminCause, g_sid[victim], ts, adminTs);
+        else
+            Format(stmt, sizeof(stmt),
+                   " INSERT INTO admin_action_deaths (kill_id, admin_action_id, cause)"
+                 ... " SELECT k.kill_id, a.admin_action_id, '%s' FROM kills k JOIN admin_actions a ON a.target_bot_name = k.victim_bot_name"
+                 ... " WHERE k.round_id = (SELECT id FROM r) AND k.victim_bot_name = %s AND k.killed_at = %s AND a.acted_at = %s"
+                 ... " ORDER BY k.kill_id, a.admin_action_id LIMIT 1 ON CONFLICT DO NOTHING",
+                   adminCause, vbot, ts, adminTs);
         AddStmt(stmt);
     }
     return Plugin_Continue;
@@ -5369,7 +5378,10 @@ public Action OnLogAction(Handle source, Identity ident, int client, int target,
     char ts[64];
     Ts(GetEngineTime(), ts, sizeof(ts));
     NoteAdminAction(target, ts);
-    if (g_disabled || !IsHuman(target)) return Plugin_Continue;
+    // Humans by SteamID, bots by name (#123: a bot's slay is linked to its death too). A human not yet
+    // authenticated has neither.
+    bool targetHuman = IsHuman(target);
+    if (g_disabled || (!targetHuman && !IsFakeClient(target))) return Plugin_Continue;
 
     char plugin[PLATFORM_MAX_PATH];
     switch (ident)
@@ -5406,13 +5418,23 @@ public Action OnLogAction(Handle source, Identity ident, int client, int target,
     strcopy(line, sizeof(line), message);
     CutUtf8(line, 512);
 
-    char admin[24] = "NULL", qplugin[300], qaction[300], qdetails[1100], qline[1100], stmt[3072];
+    char admin[24] = "NULL", sid[24] = "NULL", bot[140] = "NULL", qplugin[300], qaction[300], qdetails[1100], qline[1100], stmt[3072];
     if (IsHuman(client))
     {
         strcopy(admin, sizeof(admin), g_sid[client]);
         NotePlayer(g_sid[client]);
     }
-    NotePlayer(g_sid[target]);
+    if (targetHuman)
+    {
+        strcopy(sid, sizeof(sid), g_sid[target]);
+        NotePlayer(g_sid[target]);
+    }
+    else
+    {
+        char name[MAX_NAME_LENGTH];
+        GetClientName(target, name, sizeof(name));
+        Quote(name, bot, sizeof(bot));
+    }
     Quote(plugin, qplugin, sizeof(qplugin));
     QuoteOrNull(action, qaction, sizeof(qaction));
     QuoteOrNull(details, qdetails, sizeof(qdetails));
@@ -5421,17 +5443,17 @@ public Action OnLogAction(Handle source, Identity ident, int client, int target,
     if (HaveRound() && g_roundHumans)
     {
         Format(stmt, sizeof(stmt),
-               " INSERT INTO admin_actions (acted_at, round_id, admin_steam_id, target_steam_id, plugin, action, details, message)"
-             ... " SELECT %s, id, %s, %s, %s, %s, %s, %s FROM r ON CONFLICT DO NOTHING",
-               ts, admin, g_sid[target], qplugin, qaction, qdetails, qline);
+               " INSERT INTO admin_actions (acted_at, round_id, admin_steam_id, target_steam_id, target_bot_name, plugin, action, details, message)"
+             ... " SELECT %s, id, %s, %s, %s, %s, %s, %s, %s FROM r ON CONFLICT DO NOTHING",
+               ts, admin, sid, bot, qplugin, qaction, qdetails, qline);
         AddStmt(stmt);
     }
     else
     {
         Format(stmt, sizeof(stmt),
-               "INSERT INTO admin_actions (acted_at, round_id, admin_steam_id, target_steam_id, plugin, action, details, message)"
-             ... " VALUES (%s, NULL, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
-               ts, admin, g_sid[target], qplugin, qaction, qdetails, qline);
+               "INSERT INTO admin_actions (acted_at, round_id, admin_steam_id, target_steam_id, target_bot_name, plugin, action, details, message)"
+             ... " VALUES (%s, NULL, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
+               ts, admin, sid, bot, qplugin, qaction, qdetails, qline);
         AddPlain(stmt);
     }
     // Never Plugin_Handled: Core's own log and gg2_admin_logger's Discord post must still happen.
