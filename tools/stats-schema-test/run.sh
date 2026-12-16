@@ -155,7 +155,7 @@ else
     echo "names: ok"
     # The bot reads the issue #113 tables, but not player feedback or the mapgen_* views; admin actions
     # (issue #121) only through the views, not the table with the raw log line.
-    for t in map_votes bot_stuck_spells v_map_preference v_admin_actions v_admin_action_deaths team_kill_settings v_team_kill_status; do
+    for t in map_votes bot_stuck_spells v_map_preference v_admin_actions v_admin_action_deaths team_kill_settings v_team_kill_status kit_changes; do
         [ "$(psql "$ADMIN dbname=sourcemod-insurgency-stats" -Atc "SELECT has_table_privilege('discord-bot', '\"insurgency-test\".$t', 'SELECT')")" = t ] \
             || { echo "FAIL: discord-bot cannot read $t"; exit 1; }
     done

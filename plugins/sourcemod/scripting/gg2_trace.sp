@@ -123,6 +123,9 @@ bool  g_dropping[MAXPLAYERS + 1];
 int   g_resupplyCmd[MAXPLAYERS + 1];
 int   g_resupplyCmdTick[MAXPLAYERS + 1];
 bool  g_inResupply[MAXPLAYERS + 1];
+// The kit last written for the life (its "kit" line, then each kit_change): a resupply that hands
+// over a different one is a kit_change whatever started it (issue #148).
+char  g_lastKit[MAXPLAYERS + 1][2048];
 int   g_dropTick[MAXPLAYERS + 1];
 char  g_dropItem[MAXPLAYERS + 1][64];
 char  g_inflictor[MAXPLAYERS + 1][64];
@@ -763,6 +766,7 @@ void StartLife(int client)
     if (g_life[client]) EndLife(client, false);
     int tick = GetGameTickCount() + 1;    // this tick's frame has run: the first sample is the next one
     g_life[client]      = true;
+    g_lastKit[client][0] = '\0';
     g_lifeStart[client] = tick;
     g_samples[client]   = 0;
     g_nextMags[client]  = tick;
@@ -785,6 +789,7 @@ public Action Timer_Kit(Handle timer, int userid)
     if (client < 1 || !g_life[client] || !IsPlayerAlive(client)) return Plugin_Stop;
     char kit[2048], line[2200];
     BuildKit(client, kit, sizeof(kit));
+    strcopy(g_lastKit[client], sizeof(g_lastKit[]), kit);
     Format(line, sizeof(line), "{\"k\":\"kit\",\"id\":\"%s\",\"kit\":%s}", g_id[client], kit);
     WriteLine(line);
     return Plugin_Stop;
@@ -1601,10 +1606,14 @@ public MRESReturn Detour_ResupplyPost(int client, DHookParam p)
     if (!Ref(client, ref, sizeof(ref)) || !g_life[client]) return MRES_Ignored;
     bool kitChange = g_resupplyCmd[client] == 2 && GetGameTickCount() - g_resupplyCmdTick[client] < g_tickrate;
     g_resupplyCmd[client] = 0;
+    // A kit handed over without the buy menu's confirm (inventory_resupply, or LoadoutSaverSlots'
+    // loads: issue #148) is a kit change too when it differs from the last one written.
+    char kit[2048];
+    BuildKit(client, kit, sizeof(kit));
+    if (!StrEqual(kit, g_lastKit[client])) kitChange = true;
     if (kitChange)
     {
-        char kit[2048];
-        BuildKit(client, kit, sizeof(kit));
+        strcopy(g_lastKit[client], sizeof(g_lastKit[]), kit);
         Format(line, sizeof(line), "\"type\":\"kit_change\",\"player\":%s,\"kit\":%s", ref, kit);
     }
     else

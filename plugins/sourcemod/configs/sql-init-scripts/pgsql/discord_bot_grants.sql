@@ -59,7 +59,9 @@ DECLARE
         'trace_rounds', 'capture_progress', 'objective_zone_visits', 'bot_stuck_spells', 'bot_spawn_exits',
         'map_votes', 'map_vote_options', 'map_vote_ballots', 'round_perf',
         -- Issue #127 (stats_18_team_kill_rules.sql): the rules it explains (and v_team_kill_status).
-        'team_kill_settings'
+        'team_kill_settings',
+        -- Issue #148 (stats_19_kit_changes.sql).
+        'kit_changes'
         -- Issue #121 (stats_17_admin_actions.sql): not admin_actions, whose raw log line repeats names
         -- and SteamIDs; the bot reads v_admin_actions and v_admin_action_deaths.
     ];
