@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log/slog"
@@ -686,6 +687,14 @@ func (b *Bot) sendAnswer(log *slog.Logger, threadID, userID string, ans Answer) 
 	}
 	if ans.Heatmap != nil {
 		b.sendHeatmap(log, threadID, userID, ans.Heatmap)
+	}
+	if ans.Playback != nil {
+		if _, err := b.session.ChannelMessageSendComplex(threadID, &discordgo.MessageSend{
+			Files:           []*discordgo.File{{Name: ans.Playback.Name, ContentType: "video/mp4", Reader: bytes.NewReader(ans.Playback.MP4)}},
+			AllowedMentions: noMentions,
+		}); err != nil {
+			log.Error("sending playback", "err", err)
+		}
 	}
 }
 

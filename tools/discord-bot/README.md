@@ -147,6 +147,10 @@ Filing an issue or posting a comment always needs the reporter to press **Confir
   where things happened over the map's floor plan, with its objectives and
   spawn zones, and posts the image below the reply with buttons to switch
   layers. See [Map heatmaps](#map-heatmaps).
+- **Round playback:** "show me how round 1234 went", "play back those team
+  kills". `map_playback` makes a short video of a round's kills and
+  explosions appearing over the map as they happened. See
+  [Round playback](#round-playback).
 - **Using the API:** gives people links to the public stats API, its docs and
   curl examples. These come from a built-in endpoint reference that a test
   checks against the stats API's OpenAPI spec, so the bot doesn't invent
@@ -671,6 +675,37 @@ state (`hm:<request>:<s|e>:<state>:<action>`), and the request's data (read
 once, in one query batch with an 8 s limit) stays in memory for 6 hours, at
 most 40 requests. A click after that, or after a restart, gets "ask again".
 
+## Round playback
+
+`map_playback` (issue #151) makes an H.264 MP4 of a round, several
+consecutive rounds of one map, or a window of up to 3 hours, and posts it
+after the reply. Discord shows it with a player (pause, seek, fullscreen),
+which a GIF wouldn't get. It uses the same data as `map_heatmap`, and the
+same incident filters (kill IDs, a kill kind, a player, a weapon):
+
+- **What's drawn:** the floor plan, objectives and spawn zones, then each
+  death (ring, with a killer-to-victim line), bot death with no player
+  involved, and explosion (labelled with the explosive), appearing when it
+  happened and fading over 2.5 s of video. A clock gives the game time, the
+  speed and, in checkpoint, the objective under attack or the counterattack.
+  Hits aren't drawn. Player movement isn't recorded in the stats database, so
+  it isn't drawn either.
+- **Speed:** the slowest of 1x, 2x, 3x, 5x, 10x, ... 240x that fits the span
+  into 90 s of video (a 20-minute round plays at 15x), or the model's choice
+  up to 180 s of video.
+- **Size and cost:** 15 fps at the heatmap's size. A 20-minute round takes
+  about 2 s and comes out around 1 MB. A video over 9.5 MB is encoded again
+  at lower quality, then refused (Discord's limit for bots on a server
+  without boosts is 10 MB). One video is made at a time, with a 90 s limit.
+- **Encoding:** FFmpeg 9.0 with libx264, through
+  [go-astiav](https://github.com/asticode/go-astiav), built from source in
+  the Dockerfile with only the x264 encoder, the MP4 muxer and swscale, and
+  linked statically, so the image only adds glibc (`distroless/cc`). The MP4
+  is written in memory and its index moved to the front (`faststart.go`), so
+  Discord can show the seek bar before the whole file loads. The cgo code is
+  behind the `astiav` build tag: a plain `go build` or `go test` needs no
+  FFmpeg, and the bot built that way doesn't offer the tool.
+
 ## Deployment: run exactly one replica
 
 Run **one** replica, and in Kubernetes use the `Recreate` strategy rather
@@ -955,8 +990,9 @@ API, game server or channel the bot can't reach.
 ## Development
 
 ```sh
-make test     # unit tests
-make binary   # build for the local platform
+make test        # unit tests
+make test-video  # map_playback's tests with the real encoder, in Docker
+make binary      # build for the local platform (without video)
 make push VERSION=x.y.z CONTAINER_REGISTRY=<registry>/tug2
 ```
 

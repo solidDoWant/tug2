@@ -57,9 +57,10 @@ type heatEvent struct {
 	KX, KY  float32
 	KZ      float32
 	HasK    bool
-	KHuman  bool // the killer (or thrower) is a human
-	Phase   int  // the objective under attack (control point), or -1 if unknown
-	Counter bool // during a counterattack
+	KHuman  bool   // the killer (or thrower) is a human
+	Phase   int    // the objective under attack (control point), or -1 if unknown
+	Counter bool   // during a counterattack
+	What    string // the weapon of a kill, the explosive of an explosion (for playback labels)
 }
 
 type navArea struct {
@@ -105,6 +106,9 @@ type heatData struct {
 	Truncated []string
 	// Filter describes a player or weapon filter, for the image's subtitle.
 	Filter string
+	// Phases is each round's completed objectives and counterattacks
+	// (checkpoint only), for playback's "attacking" label.
+	Phases objectiveRounds
 }
 
 // heatQuery selects the events of one map.
@@ -377,7 +381,7 @@ func loadHeatData(ctx context.Context, tx pgx.Tx, q heatQuery) (*heatData, error
 		WHERE m.map_name = $1 AND m.game_mode = $2`
 	rows, err = tx.Query(ctx, `SELECT k.round_id, extract(epoch FROM k.killed_at)::float8, k.victim_x, k.victim_y, k.victim_z,
 			k.attacker_x, k.attacker_y, k.attacker_z, k.victim_steam_id IS NOT NULL, k.attacker_steam_id IS NOT NULL,
-			k.attacker_bot_name IS NOT NULL, k.victim_team IS NOT DISTINCT FROM k.attacker_team
+			k.attacker_bot_name IS NOT NULL, k.victim_team IS NOT DISTINCT FROM k.attacker_team, COALESCE(k.weapon_name, '')
 		FROM kills k `+scope+` AND k.killed_at >= $3 AND k.killed_at < $4 AND k.victim_x IS NOT NULL
 		  AND num_nonnulls(k.victim_steam_id, k.attacker_steam_id) > 0
 		  AND ($5::bigint = 0 OR k.attacker_steam_id = $5::bigint OR k.victim_steam_id = $5::bigint)
@@ -392,7 +396,7 @@ func loadHeatData(ctx context.Context, tx pgx.Tx, q heatQuery) (*heatData, error
 		var e heatEvent
 		var kx, ky, kz *float32
 		var victimHuman, attackerHuman, attackerBot, sameTeam bool
-		if err := r.Scan(&e.Round, &e.At, &e.VX, &e.VY, &e.VZ, &kx, &ky, &kz, &victimHuman, &attackerHuman, &attackerBot, &sameTeam); err != nil {
+		if err := r.Scan(&e.Round, &e.At, &e.VX, &e.VY, &e.VZ, &kx, &ky, &kz, &victimHuman, &attackerHuman, &attackerBot, &sameTeam, &e.What); err != nil {
 			return e, err
 		}
 		if kx != nil && ky != nil && kz != nil {
@@ -474,7 +478,8 @@ func loadHeatData(ctx context.Context, tx pgx.Tx, q heatQuery) (*heatData, error
 	}
 
 	if haveExplosions && !q.killsOnly() {
-		rows, err = tx.Query(ctx, `SELECT x.round_id, extract(epoch FROM x.exploded_at)::float8, x.x, x.y, x.z, x.thrower_steam_id IS NOT NULL
+		rows, err = tx.Query(ctx, `SELECT x.round_id, extract(epoch FROM x.exploded_at)::float8, x.x, x.y, x.z, x.thrower_steam_id IS NOT NULL,
+				COALESCE(x.explosive, '')
 			FROM explosions x `+scope+` AND x.exploded_at >= $3 AND x.exploded_at < $4
 			  AND ($5::bigint = 0 OR x.thrower_steam_id = $5::bigint)
 			  AND ($6::text = '' OR x.explosive ILIKE '%' || $6::text || '%')`+fmt.Sprintf(inRounds, "x")+`
@@ -484,7 +489,7 @@ func loadHeatData(ctx context.Context, tx pgx.Tx, q heatQuery) (*heatData, error
 		}
 		exps, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (heatEvent, error) {
 			e := heatEvent{Kind: evExplosion}
-			err := r.Scan(&e.Round, &e.At, &e.VX, &e.VY, &e.VZ, &e.KHuman)
+			err := r.Scan(&e.Round, &e.At, &e.VX, &e.VY, &e.VZ, &e.KHuman, &e.What)
 			return e, err
 		})
 		if err != nil {
@@ -590,6 +595,7 @@ func loadHeatData(ctx context.Context, tx pgx.Tx, q heatQuery) (*heatData, error
 			return nil, err
 		}
 		assignPhases(d.Events, phases)
+		d.Phases = phases
 	} else {
 		for i := range d.Events {
 			d.Events[i].Phase = -1

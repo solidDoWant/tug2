@@ -31,6 +31,8 @@ type toolContext struct {
 	// heatmap is the map image map_heatmap drew for this question, if any
 	// (the latest, when it was called more than once).
 	heatmap *heatmapReply
+	// playback is the video map_playback made for this question, if any.
+	playback *playbackReply
 }
 
 // tool is one function the model may call. run returns the content for the
@@ -121,6 +123,9 @@ func NewToolset(cfg *Config, stats *StatsClient, issues *IssueTracker, channels 
 	if dbServers := cfg.statsDBServers(); db != nil && len(dbServers) > 0 {
 		ts.addQueryStatsTool(cfg, dbServers, db)
 		ts.addHeatmapTool(cfg, dbServers, db)
+		if videoAvailable {
+			ts.addPlaybackTool(cfg, dbServers, db)
+		}
 	}
 	ts.addLoadoutTool(cfg, db)
 

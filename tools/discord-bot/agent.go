@@ -51,6 +51,8 @@ type Answer struct {
 	ToolsUsed []string
 	// Heatmap is a map image to post after the text, with its buttons.
 	Heatmap *heatmapReply
+	// Playback is a video to post after the text.
+	Playback *playbackReply
 }
 
 // Agent answers questions with the model and the toolset.
@@ -122,6 +124,9 @@ func buildSystemPrompt(cfg *Config, issuesEnabled bool) string {
 	heatmaps := ""
 	if len(cfg.statsDBServers()) > 0 {
 		heatmaps = "\n- Draw where things happen on a map with map_heatmap: where players or bots die, where they kill from, kill lines, damage taken, explosions, or two of those side by side, for a period, objective, player or weapon. The image is posted below your reply with buttons to switch layers, so keep the text to what stands out."
+		if videoAvailable {
+			heatmaps += "\n- Make a video of how a round or an incident unfolded with map_playback: kills, kill lines and explosions appearing over the map as they happened, with a game clock. It is posted below your reply."
+		}
 	}
 
 	readIssues := ""
@@ -284,10 +289,10 @@ func (a *Agent) Answer(ctx context.Context, guildID string, history []Turn) (Ans
 				text = strings.TrimSpace(text + "\n\n_(My answer got cut off. Try asking for less at once.)_")
 				limit = "output"
 			}
-			if text == "" && tc.draft == nil && tc.heatmap == nil {
+			if text == "" && tc.draft == nil && tc.heatmap == nil && tc.playback == nil {
 				text = "Sorry, I couldn't come up with an answer to that."
 			}
-			return Answer{Text: polishReply(text, tc.names), Draft: tc.draft, Limit: limit, Tokens: spent, ToolsUsed: tc.tools, Heatmap: tc.heatmap}, nil
+			return Answer{Text: polishReply(text, tc.names), Draft: tc.draft, Limit: limit, Tokens: spent, ToolsUsed: tc.tools, Heatmap: tc.heatmap, Playback: tc.playback}, nil
 		}
 
 		if finishing {
@@ -298,7 +303,7 @@ func (a *Agent) Answer(ctx context.Context, guildID string, history []Turn) (Ans
 				text = "That needed more lookups than I'm allowed for one question. Try narrowing it down."
 			}
 			a.skipTools(resp)
-			return Answer{Text: polishReply(text, tc.names), Draft: tc.draft, Limit: limit, Tokens: spent, ToolsUsed: tc.tools, Heatmap: tc.heatmap}, nil
+			return Answer{Text: polishReply(text, tc.names), Draft: tc.draft, Limit: limit, Tokens: spent, ToolsUsed: tc.tools, Heatmap: tc.heatmap, Playback: tc.playback}, nil
 		}
 
 		// The next call resends everything so far plus the tool results. Run
