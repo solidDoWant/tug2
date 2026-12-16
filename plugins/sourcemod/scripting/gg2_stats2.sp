@@ -165,6 +165,10 @@ char  g_roundKey[1024];       // stats_round_id(...) for the current round
 int  g_cacheEventTick = -1;    // the tick the game's object_destroyed last fired
 bool g_cacheGone[2049];
 #define PFLAG_SPAWNZONE 0x800
+// Issue #147: the spawn whose recorded kit a resupply soon after it replaces (see SPAWN_KIT_WINDOW).
+float g_spawnEngineTime[MAXPLAYERS + 1];   // the life's spawn, for SPAWN_KIT_WINDOW
+char  g_spawnTs[MAXPLAYERS + 1][64];       // its spawned_at literal: with the SteamID, the spawn's key
+int   g_spawnKitHash[MAXPLAYERS + 1];      // of the recorded items; 0 = not recorded yet
 char  g_hitInflictor[MAXPLAYERS + 1][64];
 int   g_hitInflictorTick[MAXPLAYERS + 1];
 int   g_hitInflictorRef[MAXPLAYERS + 1] = { INVALID_ENT_REFERENCE, ... };   // the entity, for admin flames
@@ -1747,6 +1751,7 @@ public void OnClientDisconnect(int client)
     }
     ResetClientCounters(client);
     g_sid[client][0] = '\0';
+    g_spawnKitHash[client] = 0;
 }
 
 void ResetClientCounters(int client)
@@ -1850,9 +1855,18 @@ void CloseSpan(int client, float at)
 // Spawns and loadouts
 // ===================================================================================================
 
+// A kit handed over this soon after the spawn replaces the spawn's recorded items (issue #147).
+// LoadoutSaverSlots applies its loads - the class-pick auto-load, a !loadlo held from death - 1 s
+// after the spawn (plus the database fetch for a named one), after the 0.5 s read below, and a
+// player in the spawn zone may change kit from the buy menu straight away. Either is the kit the
+// life is actually played with. CINSPlayer::Resupply is only reached from inventory_resupply and
+// inventory_confirm (never from the spawn itself), so it marks exactly such a change.
+#define SPAWN_KIT_WINDOW 10.0
+
 public void Event_PlayerSpawn(Event event, const char[] name, bool dontBroadcast)
 {
     int client = GetClientOfUserId(event.GetInt("userid"));
+    if (client >= 1 && client <= MaxClients) g_spawnKitHash[client] = 0;
     if (!IsHuman(client) || !HaveRound() || g_roundOver) return;
     if (GetClientTeam(client) < TEAM_SECURITY) return;
     DataPack pack = new DataPack();
@@ -1879,12 +1893,24 @@ public Action Timer_RecordSpawn(Handle timer, DataPack pack)
     pos[2] = pack.ReadFloat();
     if (!IsHuman(client) || !IsPlayerAlive(client) || !HaveRound()) return Plugin_Stop;
 
-    char ts[64], stmt[4096], item[96];
+    char ts[64], stmt[4096];
     Ts(spawned, ts, sizeof(ts));
     // Continues the "WITH r AS (...)" the flush puts in front.
     Format(stmt, sizeof(stmt),
            ", s AS (INSERT INTO spawns (round_id, steam_id, spawned_at, x, y, z) SELECT id, %s, %s, %.1f, %.1f, %.1f FROM r ON CONFLICT DO NOTHING RETURNING spawn_id) ",
            g_sid[client], ts, pos[0], pos[1], pos[2]);
+    g_spawnEngineTime[client] = spawned;
+    strcopy(g_spawnTs[client], sizeof(g_spawnTs[]), ts);
+    RecordSpawnKit(client, stmt, ts, false);
+    return Plugin_Stop;
+}
+
+// Records client's current kit as the spawn's items, after stmt (which defines s, the spawn's id).
+// Does nothing when the kit is the one already recorded for this spawn. With replace, the spawn's
+// recorded items are deleted first, by its key: the spawn row may already be in the database.
+void RecordSpawnKit(int client, char stmt[4096], const char[] ts, bool replace)
+{
+    char item[96];
 
     // Items: gear by theater name, weapons by classname. One row each; duplicates collapse.
     StringMap seen  = new StringMap();
@@ -1915,6 +1941,35 @@ public Action Timer_RecordSpawn(Handle timer, DataPack pack)
     }
     delete seen;
 
+    char pair[200];
+    int hash = KitHash(0, values);
+    for (int i = 0; i < upgrades.Length; i++)
+    {
+        upgradeWeapons.GetString(i, pair, sizeof(pair));
+        hash = KitHash(hash, pair);
+        upgrades.GetString(i, pair, sizeof(pair));
+        hash = KitHash(hash, pair);
+    }
+    if (hash == 0) hash = 1;
+    if (hash == g_spawnKitHash[client])
+    {
+        delete upgradeWeapons;
+        delete upgrades;
+        return;
+    }
+    g_spawnKitHash[client] = hash;
+    if (replace)
+    {
+        // Upgrades first, for their foreign key to the items.
+        char del[300];
+        Format(del, sizeof(del), "DELETE FROM spawn_upgrades WHERE spawn_id IN (SELECT spawn_id FROM spawns WHERE steam_id = %s AND spawned_at = %s)",
+               g_sid[client], ts);
+        AddStmt(del);
+        Format(del, sizeof(del), "DELETE FROM spawn_items WHERE spawn_id IN (SELECT spawn_id FROM spawns WHERE steam_id = %s AND spawned_at = %s)",
+               g_sid[client], ts);
+        AddStmt(del);
+    }
+
     NotePlayer(g_sid[client]);
     if (values[0] != '\0')
     {
@@ -1929,6 +1984,42 @@ public Action Timer_RecordSpawn(Handle timer, DataPack pack)
     AddSpawnUpgrades(g_sid[client], ts, upgradeWeapons, upgrades);
     delete upgradeWeapons;
     delete upgrades;
+}
+
+// FNV-1a over s, continuing from h (0 to start).
+int KitHash(int h, const char[] s)
+{
+    if (h == 0) h = 0x811C9DC5;
+    for (int i = 0; s[i] != '\0'; i++)
+    {
+        h ^= s[i] & 0xFF;
+        h *= 0x01000193;
+    }
+    h ^= 0x1F;   // separates consecutive strings
+    h *= 0x01000193;
+    return h;
+}
+
+// CINSPlayer::Resupply(bool) post: see SPAWN_KIT_WINDOW. The kit is read a moment later, as at spawn.
+public MRESReturn Detour_ResupplyPost(int client, DHookParam p)
+{
+    if (client < 1 || client > MaxClients || g_spawnKitHash[client] == 0) return MRES_Ignored;
+    if (GetEngineTime() - g_spawnEngineTime[client] > SPAWN_KIT_WINDOW) return MRES_Ignored;
+    CreateTimer(0.1, Timer_RerecordSpawnKit, GetClientUserId(client), TIMER_FLAG_NO_MAPCHANGE);
+    return MRES_Ignored;
+}
+
+public Action Timer_RerecordSpawnKit(Handle timer, int userid)
+{
+    int client = GetClientOfUserId(userid);
+    if (!IsHuman(client) || !IsPlayerAlive(client) || !HaveRound() || g_spawnKitHash[client] == 0) return Plugin_Stop;
+    // All of a replacement or none of it: the deletes must not run without the inserts.
+    if (g_disabled || g_bufferedRows + 8 >= MAX_BUFFERED) return Plugin_Stop;
+
+    char stmt[4096];
+    Format(stmt, sizeof(stmt), ", s AS (SELECT spawn_id FROM spawns WHERE steam_id = %s AND spawned_at = %s) ",
+           g_sid[client], g_spawnTs[client]);
+    RecordSpawnKit(client, stmt, g_spawnTs[client], true);
     return Plugin_Stop;
 }
 
@@ -4722,6 +4813,16 @@ void StartTracking()
     GameData conf = new GameData("tug2.games");
     if (conf == null) return;
     DynamicDetour d;
+    // Same declaration as gg2_trace's, which detours it too.
+    Address resupply = conf.GetMemSig("CINSPlayer::Resupply");
+    if (resupply == Address_Null)
+        LogError("[STATS2] CINSPlayer::Resupply not found in gamedata tug2.games: a kit loaded just after a spawn is not recorded");
+    else
+    {
+        d = new DynamicDetour(resupply, CallConv_THISCALL, ReturnType_Void, ThisPointer_CBaseEntity);
+        d.AddParam(HookParamType_Bool);
+        d.Enable(Hook_Post, Detour_ResupplyPost);
+    }
     if ((d = VoteDetour(conf, "CMapVoting::StartVote")) != null)
     {
         d.AddParam(HookParamType_Bool);
