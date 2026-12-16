@@ -250,6 +250,11 @@ public bool PlayerHasAmnesty(int attacker_client)
 // tk_amnesty_min_kptk. Both come from the stats v2 view v_player_lifetime (kills of enemies, team
 // kills given), which covers all of a player's recorded play. Only connected players are looked up,
 // so the old "active within tk_amnesty_time_cutoff" test is always met and is not repeated.
+//
+// Team kills the victim forgave don't count against the ratio: they are subtracted using
+// v_team_kills, which covers the same history (v2 kills and the old logs before the cutover). A
+// player whose team kills were all forgiven passes the ratio. team_kills > 0 is kept as it was, so a
+// player with no team kills at all is still not on the list (their first TK takes the normal path).
 public void QueryAmnestyPlayers()
 {
     if (g_Database == null) return;
@@ -259,9 +264,10 @@ public void QueryAmnestyPlayers()
 
     char query[3072];
     Format(query, sizeof(query),
-           "SELECT steam_id::text FROM v_player_lifetime "
-         ... "WHERE steam_id = ANY(ARRAY[%s]::bigint[]) AND kills >= %i AND team_kills > 0 "
-         ... "AND (kills::numeric / team_kills) > %i",
+           "SELECT l.steam_id::text FROM v_player_lifetime l "
+         ... "CROSS JOIN LATERAL (SELECT count(*) AS n FROM v_team_kills t WHERE t.attacker_steam_id = l.steam_id AND t.forgiven) f "
+         ... "WHERE l.steam_id = ANY(ARRAY[%s]::bigint[]) AND l.kills >= %i AND l.team_kills > 0 "
+         ... "AND (l.team_kills <= f.n OR l.kills::numeric / (l.team_kills - f.n) > %i)",
            steamIdList, g_cvarAmnestyMinKillCount.IntValue, g_cvarAmnestyMinKPTK.IntValue);
 
     g_Database.Query(OnAmnestyPlayersLoaded, query);

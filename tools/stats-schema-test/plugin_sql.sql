@@ -93,15 +93,57 @@ BEGIN
            format('round stats %s', c);    -- span ended before the round end: not present at the end
 END $$;
 
+-- gg2_teamkill's amnesty lookup as it formats it (QueryAmnestyPlayers), for min kills and min kills per TK.
+CREATE FUNCTION pg_temp.amnesty(min_kills int, min_kptk int) RETURNS text[] LANGUAGE sql AS $$
+    SELECT array_agg(l.steam_id::text) FROM v_player_lifetime l
+    CROSS JOIN LATERAL (SELECT count(*) AS n FROM v_team_kills t WHERE t.attacker_steam_id = l.steam_id AND t.forgiven) f
+    WHERE l.steam_id = ANY(ARRAY[76561198000000011,76561198000000012]::bigint[]) AND l.kills >= min_kills AND l.team_kills > 0
+    AND (l.team_kills <= f.n OR l.kills::numeric / (l.team_kills - f.n) > min_kptk) $$;
+
 -- gg2_teamkill's amnesty and offender lookups (phase 4), as it formats them.
 DO $$ BEGIN
-    ASSERT (SELECT array_agg(steam_id::text) FROM v_player_lifetime
-            WHERE steam_id = ANY(ARRAY[76561198000000011,76561198000000012]::bigint[]) AND kills >= 1 AND team_kills > 0
-            AND (kills::numeric / team_kills) > 0) = ARRAY['76561198000000011'], 'amnesty lookup';
+    ASSERT pg_temp.amnesty(1, 0) = ARRAY['76561198000000011'], 'amnesty lookup';
     ASSERT (SELECT count(*) FROM v_player_lifetime
             WHERE steam_id = ANY(ARRAY[76561198000000011]::bigint[]) AND kills >= 500 AND team_kills > 0
             AND (kills::numeric / team_kills) < 100) = 0, 'offender lookup';
 END $$;
+
+-- Forgiven team kills don't count against amnesty (issue #115 follow-up). Starts the player at 10
+-- kills and 3 team kills (copies of their one of each; the flush above forgave the TK, so its forgive
+-- is removed first), then forgives them one at a time: kills per unforgiven TK go 3.3, 5, 10, then no
+-- unforgiven TK at all. The round's cached results are dropped so the views count the copies live.
+-- Rolled back, so the rest of the file is unaffected.
+BEGIN;
+DO $$
+DECLARE cols text; rid bigint;
+BEGIN
+    SELECT round_id INTO rid FROM kills WHERE attacker_steam_id = 76561198000000011 LIMIT 1;
+    DELETE FROM player_round_weapon_results WHERE round_id = rid;
+    DELETE FROM player_round_results WHERE round_id = rid;
+    DELETE FROM round_results_done WHERE round_id = rid;
+    DELETE FROM team_kill_forgives WHERE kill_id IN (SELECT kill_id FROM v_team_kills WHERE attacker_steam_id = 76561198000000011);
+    SELECT string_agg(quote_ident(column_name), ', ') INTO cols FROM information_schema.columns
+    WHERE table_schema = current_schema() AND table_name = 'kills' AND column_name NOT IN ('kill_id', 'killed_at');
+    -- n copies of the player's one kill of each kind, a second apart.
+    EXECUTE format('INSERT INTO kills (killed_at, %1$s) SELECT killed_at + make_interval(secs => g), %1$s FROM kills, generate_series(1, 9) g
+                    WHERE attacker_steam_id = 76561198000000011 AND attacker_team IS DISTINCT FROM victim_team', cols);
+    EXECUTE format('INSERT INTO kills (killed_at, %1$s) SELECT killed_at + make_interval(secs => g), %1$s FROM kills, generate_series(1, 2) g
+                    WHERE kill_id = (SELECT kill_id FROM v_team_kills WHERE attacker_steam_id = 76561198000000011 AND source = ''v2'')', cols);
+    ASSERT (SELECT (kills, team_kills) = (10, 3) FROM v_player_lifetime WHERE steam_id = 76561198000000011),
+           format('setup: %s', (SELECT (kills, team_kills) FROM v_player_lifetime WHERE steam_id = 76561198000000011));
+    ASSERT pg_temp.amnesty(10, 3) = ARRAY['76561198000000011'] AND pg_temp.amnesty(10, 4) IS NULL, 'none forgiven: 3.3 kills per TK';
+    INSERT INTO team_kill_forgives (kill_id, forgiven_at)
+    SELECT kill_id, killed_at FROM v_team_kills WHERE attacker_steam_id = 76561198000000011 ORDER BY killed_at LIMIT 1;
+    ASSERT pg_temp.amnesty(10, 4) = ARRAY['76561198000000011'] AND pg_temp.amnesty(10, 5) IS NULL, 'one forgiven: 5 kills per TK';
+    INSERT INTO team_kill_forgives (kill_id, forgiven_at)
+    SELECT kill_id, killed_at FROM v_team_kills WHERE attacker_steam_id = 76561198000000011 ORDER BY killed_at LIMIT 2 ON CONFLICT DO NOTHING;
+    ASSERT pg_temp.amnesty(10, 9) = ARRAY['76561198000000011'] AND pg_temp.amnesty(10, 10) IS NULL, 'two forgiven: 10 kills per TK';
+    INSERT INTO team_kill_forgives (kill_id, forgiven_at)
+    SELECT kill_id, killed_at FROM v_team_kills WHERE attacker_steam_id = 76561198000000011 ON CONFLICT DO NOTHING;
+    ASSERT pg_temp.amnesty(10, 100000) = ARRAY['76561198000000011'], 'all forgiven: passes any kills-per-TK bar';
+    ASSERT pg_temp.amnesty(11, 0) IS NULL, 'the kill minimum still applies';
+END $$;
+ROLLBACK;
 
 -- Issue #113 (stats_14): the statements gg2_stats2's tracking section and its Trace_OnRoundEnd handler
 -- build, in one more flush. The vote key is the one the plugin builds from the vote's start time.
