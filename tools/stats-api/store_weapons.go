@@ -22,7 +22,7 @@ func (s *Store) ListWeapons(ctx context.Context, w *Window, sort string, limit, 
 	}
 	var args []any
 	from := `
-		SELECT t.weapon_name, wt.weapon_type, t.kills, t.unique_players, t.shots, t.shots_hit_enemy,
+		SELECT t.weapon_name, wt.weapon_class AS weapon_type, t.kills, t.unique_players, t.shots, t.shots_hit_enemy,
 		       t.shots_hit_friendly, ` + rate("t.shots_hit_enemy", "t.shots", 1) + ` AS accuracy
 		FROM (
 			SELECT weapon_name, sum(kills)::bigint AS kills,
@@ -32,7 +32,7 @@ func (s *Store) ListWeapons(ctx context.Context, w *Window, sort string, limit, 
 			FROM (` + weaponTotals(w, &args, "") + `) pw
 			GROUP BY weapon_name
 		) t
-		LEFT JOIN weapons wt ON wt.weapon_name = t.weapon_name
+		LEFT JOIN v_weapon_classes wt ON wt.weapon_name = t.weapon_name
 		WHERE t.kills <> 0 OR t.shots <> 0`
 	return page[WeaponTotals](ctx, s, from, args, order+", weapon_name", limit, offset)
 }

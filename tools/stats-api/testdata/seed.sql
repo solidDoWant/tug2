@@ -121,8 +121,7 @@ INSERT INTO name_changes (steam_id, connected_at, changed_at, name) VALUES
     (76561198000000002, '2026-11-25 16:58Z', '2026-11-25 16:58Z', 'Bravo Tester'),
     (76561198000000004, '2026-11-25 16:59Z', '2026-11-25 16:59Z', 'Delta Newcomer');
 
-INSERT INTO weapon_types VALUES ('rifle'), ('explosive');
-INSERT INTO weapons VALUES ('m4a1', 'rifle'), ('ak74', 'rifle'), ('grenade_m67', 'explosive'), ('c4', 'explosive');
+INSERT INTO weapons VALUES ('m4a1'), ('ak74'), ('grenade_m67'), ('c4');
 
 INSERT INTO player_spans (round_id, steam_id, started_at, ended_at, team, squad, squad_slot, class_template) VALUES
     (1, 76561198000000001, '2026-11-25 17:00Z', '2026-11-25 17:05Z', 'security', 0, 1, 'template_rifleman_security'),
@@ -138,6 +137,20 @@ INSERT INTO bot_classes (bot_class_id, class_template) VALUES (1, 'template_rifl
 INSERT INTO spawns (spawn_id, round_id, steam_id, spawned_at) VALUES (1, 1, 76561198000000001, '2026-11-25 17:00:05Z');
 INSERT INTO items (item_id, item_name) VALUES (1, 'weapon_m4a1'), (2, 'kevlar_heavy');
 INSERT INTO spawn_items VALUES (1, 1), (1, 2);
+
+-- Two theater versions (v_weapon_classes): ministry's run used 1, sinjar's later run used 2, which
+-- moved ak74 to another class. m4a1 is only in 1; c4 is in neither. grenade_m67 is a projectile,
+-- classed by the weapon that fires it.
+INSERT INTO items (item_id, item_name) VALUES (3, 'weapon_ak74'), (4, 'weapon_m67');
+INSERT INTO weapon_types VALUES ('rifle_semi_auto'), ('rifle_automatic_fire'), ('grenade_frag');
+INSERT INTO theater_versions VALUES (1), (2);
+UPDATE map_runs SET theater_version_id = map_run_id;
+INSERT INTO theater_explosives (theater_version_id, explosive_name, engine_id) VALUES (2, 'grenade_m67', 1);
+INSERT INTO theater_weapons (theater_version_id, weapon_name, engine_id, weapon_class, weapon_type, explosive_name) VALUES
+    (1, 'weapon_m4a1', 1, 'rifle_automatic_fire', 'ballistic', NULL),
+    (1, 'weapon_ak74', 2, 'rifle_semi_auto', 'ballistic', NULL),
+    (2, 'weapon_ak74', 1, 'rifle_automatic_fire', 'ballistic', NULL),
+    (2, 'weapon_m67', 2, 'grenade_frag', 'grenade', 'grenade_m67');
 
 INSERT INTO kills (kill_id, round_id, killed_at, victim_steam_id, victim_bot_name, victim_team, victim_bot_class_id,
                    victim_x, victim_y, victim_z, attacker_steam_id, attacker_bot_name, attacker_team,

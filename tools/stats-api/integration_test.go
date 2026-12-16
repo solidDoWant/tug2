@@ -273,7 +273,9 @@ func TestIntegrationWeaponsMapsRounds(t *testing.T) {
 		byName[w.WeaponName] = w
 	}
 	eq(t, "m9 type (old only)", val(byName["m9"].WeaponType), nil)
-	eq(t, "ak74 type", val(byName["ak74"].WeaponType), "rifle")
+	eq(t, "ak74 type (latest version used)", val(byName["ak74"].WeaponType), "rifle_automatic_fire")
+	eq(t, "m4a1 type (older version)", val(byName["m4a1"].WeaponType), "rifle_automatic_fire")
+	eq(t, "c4 type (no version)", val(byName["c4"].WeaponType), nil)
 	eq(t, "ak74 players", byName["ak74"].UniquePlayers, int64(3))
 
 	if _, _, err := s.GetWeaponPlayers(ctx, nil, "nope", "accuracy", 100, 50, 0); !errors.Is(err, ErrNotFound) {

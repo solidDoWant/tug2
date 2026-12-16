@@ -103,7 +103,9 @@ if [ -n "$FROM_REF" ]; then
     apply "$FROM_SQL" stats_03_results.sql
     snapshot > "$WORK/before"
     boot_twice "$SQL_DIR"
-    snapshot > "$WORK/after"
+    # Views the upgrade adds are new, not changed: compare only the views there were before.
+    snapshot | awk -v keep="$(grep '^== ' "$WORK/before" | tr '\n' '|')" \
+        '/^== / { on = index(keep, $0 "|") > 0 } on' > "$WORK/after"
     if ! diff -u "$WORK/before" "$WORK/after" > "$WORK/diff"; then
         echo "FAIL: the views changed in the upgrade from $FROM_REF:"; head -60 "$WORK/diff"; exit 1
     fi
