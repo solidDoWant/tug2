@@ -19,7 +19,7 @@ COMMENT ON COLUMN spawns.spawned_at IS 'When they spawned.';
 COMMENT ON COLUMN spawns.x IS 'Where they spawned, world units (about an inch each). NULL for spawns recorded before positions were added.';
 COMMENT ON COLUMN spawns.y IS 'Spawn position, world units.';
 COMMENT ON COLUMN spawns.z IS 'Spawn position, world units (height).';
-COMMENT ON TABLE spawn_items IS 'The loadout carried at each spawn: weapons and gear by theater item name. Their upgrades (attachments): spawn_upgrades.';
+COMMENT ON TABLE spawn_items IS 'The loadout carried at each spawn: weapons and gear by theater item name. A kit loaded or bought within 10 seconds of the spawn (e.g. a saved loadout applied by !loadlo) replaces the kit the game handed out, so this is the kit the life was played with. Recorded this way from issue #147 on; earlier spawns can show the default kit instead. Their upgrades (attachments): spawn_upgrades.';
 COMMENT ON TABLE spawn_upgrades IS 'The upgrades (attachments: optics, grips, ammo types...) on each weapon at each spawn. Recorded since 2026-11-29; earlier spawns have none.';
 COMMENT ON COLUMN spawn_upgrades.spawn_id IS 'spawns.spawn_id.';
 COMMENT ON COLUMN spawn_upgrades.weapon_item_id IS 'items.item_id of the weapon (its spawn_items row).';

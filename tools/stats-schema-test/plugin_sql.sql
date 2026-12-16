@@ -324,3 +324,22 @@ BEGIN
            'bots'' deaths with no human change no player''s results';
 END $$;
 ROLLBACK;
+
+-- Issue #147: a kit handed over just after the spawn (a LoadoutSaverSlots load) replaces the spawn's
+-- recorded items, as Timer_RerecordSpawnKit queues it: the two deletes by the spawn's key, then
+-- RecordSpawnKit's inserts with s found by that key. Rolled back.
+BEGIN;
+WITH r AS (SELECT :key AS id) DELETE FROM spawn_upgrades WHERE spawn_id IN (SELECT spawn_id FROM spawns WHERE steam_id = 76561198000000011 AND spawned_at = to_timestamp(1764086400+3611.000));
+WITH r AS (SELECT :key AS id) DELETE FROM spawn_items WHERE spawn_id IN (SELECT spawn_id FROM spawns WHERE steam_id = 76561198000000011 AND spawned_at = to_timestamp(1764086400+3611.000));
+WITH r AS (SELECT :key AS id) , s AS (SELECT spawn_id FROM spawns WHERE steam_id = 76561198000000011 AND spawned_at = to_timestamp(1764086400+3611.000)) INSERT INTO spawn_items (spawn_id, item_id) SELECT s.spawn_id, i.item_id FROM s, (VALUES ('kevlar_heavy'),('weapon_m9')) v(item) JOIN items i ON i.item_name = v.item ON CONFLICT DO NOTHING;
+WITH r AS (SELECT :key AS id) INSERT INTO spawn_upgrades (spawn_id, weapon_item_id, upgrade_item_id) SELECT sp.spawn_id, w.item_id, u.item_id FROM spawns sp, (VALUES ('weapon_m9','optic_aimpoint')) v(weapon, upgrade) JOIN items w ON w.item_name = v.weapon JOIN items u ON u.item_name = v.upgrade WHERE sp.steam_id = 76561198000000011 AND sp.spawned_at = to_timestamp(1764086400+3611.000) AND EXISTS (SELECT 1 FROM spawn_items si WHERE si.spawn_id = sp.spawn_id AND si.item_id = w.item_id) ON CONFLICT DO NOTHING;
+DO $$
+BEGIN
+    ASSERT (SELECT count(*) FROM spawns WHERE steam_id = 76561198000000011 AND spawned_at = to_timestamp(1764086400+3611.000)) = 1, 'still one spawn';
+    ASSERT (SELECT string_agg(i.item_name, ',' ORDER BY i.item_name) FROM spawn_items si JOIN items i USING (item_id)
+            JOIN spawns sp USING (spawn_id) WHERE sp.steam_id = 76561198000000011 AND sp.spawned_at = to_timestamp(1764086400+3611.000))
+           = 'kevlar_heavy,weapon_m9', 'the loaded kit replaced the spawn kit';
+    ASSERT (SELECT string_agg(weapon_name || ':' || upgrade_name, ',') FROM v_spawn_upgrades) = 'weapon_m9:optic_aimpoint',
+           (SELECT string_agg(weapon_name || ':' || upgrade_name, ',') FROM v_spawn_upgrades);
+END $$;
+ROLLBACK;
