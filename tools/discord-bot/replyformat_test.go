@@ -89,14 +89,16 @@ func TestPolishReplyLinksEachRowToItsOwnPlayer(t *testing.T) {
 	const wrongURL = "https://steamcommunity.com/profiles/76561198000000001"
 	bases := []string{"PlayerA", "PlayerB", "PlayerC", "PlayerD", "PlayerE", "PlayerF", "PlayerG", "PlayerH", "PlayerI", "PlayerJ"}
 	forms := map[string]func(name, md string) string{
-		"name_md":        func(n, md string) string { return md },
-		"plain":          func(n, md string) string { return n },
-		"bold":           func(n, md string) string { return "**" + n + "**" },
-		"escaped bold":   func(n, md string) string { return "**" + escapeMarkdown(n) + "**" },
-		"wrong link":     func(n, md string) string { return "[**" + n + "**](<" + wrongURL + ">)" },
-		"wrong plain":    func(n, md string) string { return "[" + n + "](" + wrongURL + ")" },
-		"wrapped":        func(n, md string) string { return "[" + md + "](<" + wrongURL + ">)" },
-		"profile beside": func(n, md string) string { return n + " ([profile](<" + wrongURL + ">))" },
+		"name_md":         func(n, md string) string { return md },
+		"plain":           func(n, md string) string { return n },
+		"bold":            func(n, md string) string { return "**" + n + "**" },
+		"escaped bold":    func(n, md string) string { return "**" + escapeMarkdown(n) + "**" },
+		"wrong link":      func(n, md string) string { return "[**" + n + "**](<" + wrongURL + ">)" },
+		"wrong plain":     func(n, md string) string { return "[" + n + "](" + wrongURL + ")" },
+		"wrapped":         func(n, md string) string { return "[" + md + "](<" + wrongURL + ">)" },
+		"profile beside":  func(n, md string) string { return n + " ([profile](<" + wrongURL + ">))" },
+		"double bold":     func(n, md string) string { return "**" + md + "**" },
+		"bold wrong link": func(n, md string) string { return "**[**" + n + "**](<" + wrongURL + ">)**" },
 	}
 	for _, first := range []string{"PlayerA", "TAG", "[TAG]PlayerA"} {
 		for _, row9 := range []string{"[TAG]%s", "%s[TAG]", "[TAG] %s", "%s [x]", "[%s]", "[[%s]]", "%s]", "[%s", "[TAG]%s[2]", "(%s)", "%s|[TAG]"} {
@@ -122,6 +124,37 @@ func TestPolishReplyLinksEachRowToItsOwnPlayer(t *testing.T) {
 					}
 				}
 			}
+		}
+	}
+}
+
+// The model sometimes wraps a name that is bold already in another pair of
+// ** (issue #119): "**[**name**](<profile>)**" shows stray asterisks.
+func TestPolishReplyDoubleBold(t *testing.T) {
+	const u3, u4 = "https://steamcommunity.com/profiles/76561198000000003", "https://steamcommunity.com/profiles/76561198000000004"
+	names := map[string]string{
+		"TestPlayerAlpha": playerNameMarkdown("TestPlayerAlpha", "76561198000000003"),
+		"[TAG]PlayerBeta": playerNameMarkdown("[TAG]PlayerBeta", "76561198000000004"),
+		"Gamma*":          playerNameMarkdown("Gamma*", "76561198000000005"), // can't be linked: bold only
+	}
+	alpha, beta, gamma := names["TestPlayerAlpha"], names["[TAG]PlayerBeta"], names["Gamma*"]
+	for _, c := range []struct{ name, in, want string }{
+		{"issue #119: bold around name_md, on every mention",
+			"**" + alpha + "** has 958 kills. Top weapon for **" + alpha + "**: M4A1.",
+			alpha + " has 958 kills. Top weapon for " + alpha + ": M4A1."},
+		{"a bracketed name", "- **" + beta + "**: 12 kills", "- " + beta + ": 12 kills"},
+		{"two on one line", "**" + alpha + "** and **" + beta + "**", alpha + " and " + beta},
+		{"the model's own link to the wrong profile, in bold",
+			"**[**TestPlayerAlpha**](<" + u4 + ">)**", alpha},
+		{"an unlinked name_md", "**" + gamma + "** joined", gamma + " joined"},
+		{"a bold-labelled link to someone the tools never returned",
+			"**[**Stranger**](<" + u3 + ">)**", "[**Stranger**](<" + u3 + ">)"},
+		{"bold text beside a name stays", "**Top:** " + alpha + " **958**", "**Top:** " + alpha + " **958**"},
+		{"a bold link that isn't a name goes with its bold markers", "TestPlayerAlpha (**[profile page](<" + u3 + ">)**) leads", alpha + " leads"},
+		{"code is left alone", "`**" + alpha + "**`", "`**" + alpha + "**`"},
+	} {
+		if got := polishReply(c.in, names); got != c.want {
+			t.Errorf("%s:\n got %q\nwant %q", c.name, got, c.want)
 		}
 	}
 }

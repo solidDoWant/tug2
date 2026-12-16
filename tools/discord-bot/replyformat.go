@@ -21,7 +21,8 @@ func polishReply(text string, names map[string]string) string {
 		s = tablesToLists(s)
 		return utcTimesToTimestamps(s)
 	})
-	return linkPlayerNames(text, names)
+	text = linkPlayerNames(text, names)
+	return outsideCode(text, func(s string) string { return unboldNames(s, names) })
 }
 
 // outsideCode applies f to the parts of text outside code spans and blocks.
@@ -51,13 +52,7 @@ var steamLinkTail = regexp.MustCompile(`\]\(<?https://steamcommunity\.com/profil
 //   - any other link (such as "profile") goes, with the parentheses and space
 //     around it, since the name beside it is linked anyway.
 func dropModelProfileLinks(s string, names map[string]string) string {
-	byLabel := make(map[string]string, 2*len(names))
-	isMD := make(map[string]bool, len(names))
-	for name, md := range names {
-		byLabel[name] = md
-		byLabel[escapeMarkdown(name)] = md
-		isMD[md] = true
-	}
+	byLabel, isMD := nameLookups(names)
 	from := 0
 	for range 1000 { // each pass changes or passes one link; bounded for safety
 		loc := steamLinkTail.FindStringIndex(s[from:])
@@ -65,19 +60,7 @@ func dropModelProfileLinks(s string, names map[string]string) string {
 			break
 		}
 		closeAt, end := from+loc[0], from+loc[1]
-		// The label starts at the nearest "[" that makes it a known name or
-		// name_md, else at the bracket matching the "]": a name with an
-		// unpaired bracket can't be matched by counting.
-		open := -1
-		for i := closeAt - 1; i >= 0 && s[i] != '\n'; i-- {
-			if s[i] == '[' && (byLabel[boldInner(s[i+1:closeAt])] != "" || isMD[s[i+1:closeAt]]) {
-				open = i
-				break
-			}
-		}
-		if open < 0 {
-			open = matchingOpenBracket(s, closeAt)
-		}
+		open := linkLabelStart(s, closeAt, byLabel, isMD)
 		if open < 0 {
 			from = end
 			continue
@@ -93,7 +76,12 @@ func dropModelProfileLinks(s string, names map[string]string) string {
 			from = end // a bold name the tools never returned: keep
 			continue
 		default:
-			// Not a name: drop it, with the parentheses and space around it.
+			// Not a name: drop it, with any bold markers, parentheses and
+			// space around it.
+			if open >= 2 && s[open-2:open] == "**" && strings.HasPrefix(s[end:], "**") {
+				open -= 2
+				end += 2
+			}
 			if open > 0 && s[open-1] == '(' && end < len(s) && s[end] == ')' {
 				open--
 				end++
@@ -110,6 +98,63 @@ func dropModelProfileLinks(s string, names map[string]string) string {
 		// and a replacement may be the label of an outer link.
 		s = s[:open] + repl + s[end:]
 		from = open
+	}
+	return s
+}
+
+// nameLookups maps each player name, as written and escaped, to its name_md,
+// and records which strings are a name_md.
+func nameLookups(names map[string]string) (byLabel map[string]string, isMD map[string]bool) {
+	byLabel = make(map[string]string, 2*len(names))
+	isMD = make(map[string]bool, len(names))
+	for name, md := range names {
+		byLabel[name] = md
+		byLabel[escapeMarkdown(name)] = md
+		isMD[md] = true
+	}
+	return byLabel, isMD
+}
+
+// linkLabelStart returns the index of the "[" opening the label of the link
+// whose "]" is at closeAt, or -1. The label starts at the nearest "[" that
+// makes it a known name or name_md, else at the bracket matching the "]": a
+// name with an unpaired bracket can't be matched by counting.
+func linkLabelStart(s string, closeAt int, byLabel map[string]string, isMD map[string]bool) int {
+	for i := closeAt - 1; i >= 0 && s[i] != '\n'; i-- {
+		if s[i] == '[' && (byLabel[boldInner(s[i+1:closeAt])] != "" || isMD[s[i+1:closeAt]]) {
+			return i
+		}
+	}
+	return matchingOpenBracket(s, closeAt)
+}
+
+// unboldNames removes bold markers the model put around a name that is bold
+// already (issue #119): "**[**name**](<profile>)**" shows stray asterisks in
+// Discord instead of a bold link, and "****name****" for an unlinked name_md
+// isn't bold at all. Any bold-labelled profile link is unwrapped, not only a
+// known player's.
+func unboldNames(s string, names map[string]string) string {
+	for _, md := range names {
+		if !strings.HasPrefix(md, "[") {
+			s = strings.ReplaceAll(s, "**"+md+"**", md)
+		}
+	}
+	byLabel, isMD := nameLookups(names)
+	from := 0
+	for range 1000 { // each pass changes or passes one link; bounded for safety
+		loc := steamLinkTail.FindStringIndex(s[from:])
+		if loc == nil {
+			break
+		}
+		closeAt, end := from+loc[0], from+loc[1]
+		from = end
+		open := linkLabelStart(s, closeAt, byLabel, isMD)
+		if open < 2 || s[open-2:open] != "**" || !strings.HasPrefix(s[end:], "**") ||
+			!strings.HasPrefix(s[open+1:closeAt], "**") {
+			continue
+		}
+		s = s[:open-2] + s[open:end] + s[end+2:]
+		from = end - 2
 	}
 	return s
 }

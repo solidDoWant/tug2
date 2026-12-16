@@ -44,7 +44,8 @@ Filing an issue or posting a comment always needs the reporter to press **Confir
   `name_md` with no link. Before posting, the bot rewrites any name the model
   left plain or only bold, and replaces any profile link the model made itself
   with the player's `name_md`, so a name can only ever link to that player's
-  own profile, even when it contains square brackets. A name Discord can't
+  own profile, even when it contains square brackets. Extra bold markers the
+  model puts around a name that is bold already are removed. A name Discord can't
   show inside a link (an unpaired bracket, `*`, `\`, a `<...>` mention, and
   so on) is bold without a link. Leaderboards are numbered lists rather than code
   blocks, since markdown doesn't render in code blocks; replies naming more
