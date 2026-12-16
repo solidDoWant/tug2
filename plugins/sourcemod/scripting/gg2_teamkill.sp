@@ -661,7 +661,8 @@ public Action Event_PlayerDeath(Event event, const char[] name, bool dontBroadca
         //     ForcePlayerSuicide(attacker);
         // }
 
-        CPrintToChat(attacker, "%T", "teamkill_be_careful", attacker, tk_count + 1);
+        // The window in whole minutes, as the message words it (#126).
+        CPrintToChat(attacker, "%T", "teamkill_be_careful", attacker, tk_count + 1, (g_TKTimeWindowSeconds + 59) / 60);
         CPrintToChat(victim, "%T", "teamkill_how_to_forgive", victim);
         return Plugin_Continue;
     }
@@ -677,7 +678,8 @@ public Action Event_PlayerDeath(Event event, const char[] name, bool dontBroadca
 
     char attacker_name[64];
     Format(attacker_name, sizeof(attacker_name), "%N", attacker);
-    CPrintToChatAll("%t", "teamkill_player_banned", attacker_name);
+    // The ban length from tk_ban_basetime, the one sm_ban got above (#126).
+    CPrintToChatAll("%t", "teamkill_player_banned", attacker_name, g_cvarBanTime.IntValue);
 
     ResetPlayerTKData(attacker);
 
