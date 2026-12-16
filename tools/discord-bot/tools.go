@@ -829,18 +829,45 @@ func (ts *Toolset) addQueryStatsTool(cfg *Config, servers []string, db statsDB) 
 			if err := decode(raw, &in); err != nil {
 				return nil, err
 			}
+			server := pickServer(in.Server, servers[0])
 			if err := checkQuery(in.SQL); err != nil {
+				logQueryStats(ctx, server, in.SQL, 0, nil, err, true)
 				return nil, err
 			}
-			server := pickServer(in.Server, servers[0])
 			schema, ok := ts.querySchemas[server]
 			if !ok {
 				return nil, fmt.Errorf("unknown server %q", in.Server)
 			}
+			start := time.Now()
 			res, err := db.Query(ctx, schema, in.SQL)
+			logQueryStats(ctx, server, in.SQL, time.Since(start), res, err, false)
 			addNameMarkdownColumn(res)
 			return res, err
 		})
+}
+
+// logQueryStats logs one query_stats call: its SQL, how long it took, how many
+// rows it returned and how it ended. These lines, joined to the question
+// (logged by answer) by their message and thread, are what tug2#86 reviews to
+// choose the stats database's indexes. They are the only record of the queries
+// the 3 s timeout stops: Postgres's own statistics count only statements that
+// finish. rejected means checkQuery refused it before it reached the database.
+func logQueryStats(ctx context.Context, server, sql string, took time.Duration, res *QueryResult, err error, rejected bool) {
+	outcome := "ok"
+	switch {
+	case rejected:
+		outcome = "rejected"
+	case errors.Is(err, errQueryTimeout):
+		outcome = "timeout"
+	case err != nil:
+		outcome = "error"
+	}
+	rows, truncated := 0, false
+	if res != nil {
+		rows, truncated = len(res.Rows), res.Truncated
+	}
+	logger(ctx).Info("query_stats", "server", server, "outcome", outcome, "duration_ms", took.Milliseconds(),
+		"rows", rows, "truncated", truncated, "sql", sql, "error", errString(err))
 }
 
 // playerSQLRule keeps player lookups in query_stats on find_players' match
