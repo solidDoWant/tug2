@@ -99,6 +99,23 @@
   },
 
   packageRules: [
+    // Source links and changelogs. Renovate links a package's name and fetches its release notes
+    // only when the datasource reports a source URL, and neither of these does.
+    {
+      // The custom datasource above returns releases only. With the repository, PRs link it and
+      // show the GitHub release notes ("What's Changed") and a compare link for each version.
+      description: "AlliedModders releases: their GitHub repository",
+      matchDatasources: ["custom.alliedmodders"],
+      sourceUrl: "https://github.com/{{{packageName}}}",
+    },
+    {
+      // A branch commit has no versions, so Renovate never fetches release notes for it. The
+      // changelog link is GitHub's compare view of the commits the update takes in.
+      description: "Git commits tracking a branch: the repository and a compare link",
+      matchDatasources: ["git-refs"],
+      sourceUrl: "https://github.com/{{{depName}}}",
+      changelogUrl: "https://github.com/{{{depName}}}/compare/{{{currentDigest}}}...{{{newDigest}}}",
+    },
     // Last so it overrides any preset rule. The owner merges Renovate's PRs.
     {
       description: "Automerge disabled for everything",
