@@ -15,14 +15,14 @@
   "teamkiller_has_amnesty"
   {
     "#format"   "{1:s}"
-    "en"        "{red}[TEAMKILL] {common}Your TK'er, {1}, has amnesty and cannot be forgiven."
-    "ua"        "{red}[TEAMKILL] {common}Команда, яка вас вбила, {1}, має амністію і не може бути пробачена"
-    "jp"        "{red}[TEAMKILL] {common}{1}という名前の味方があなたを殺害し、彼には恩赦があり、許されることはありません"
-    "chi"       "{red}[TEAMKILL] {common}杀你的队友{1}有赦免特权，无需被原谅"
-    "ru"        "{red}[TEAMKILL] {common}Команда, которая убила вас, {1}, получила амнистию и не может быть простена"
-    "es"        "{red}[TEAMKILL] {common}El compañero de equipo que te mató, {1}, tiene amnistía y no puede ser perdonado"
-    "pt_p"      "{red}[TEAMKILL] {common}O colega de equipe que te matou, {1}, tem anistia e não pode ser perdoado"
-    "tr"        "{red}[TEAMKILL] {common}Sizi öldüren takım arkadaşınız {1}, affedilemez ve affedilemez"
+    "en"        "{red}[TEAMKILL] {common}Your TK'er, {1}, has amnesty and won't be banned. Type {blue}'/forgive' {common}in chat to forgive them anyway."
+    "ua"        "{red}[TEAMKILL] {common}Гравець, який вас вбив, {1}, має амністію і не буде забанений. Напишіть {blue}'/forgive' {common}в чаті, щоб все одно пробачити його."
+    "jp"        "{red}[TEAMKILL] {common}あなたをキルした味方{1}には恩赦があるため、BANされません。それでも許す場合は、チャットで{blue}'/forgive' {common}と入力してください。"
+    "chi"       "{red}[TEAMKILL] {common}杀你的队友{1}有赦免特权，不会被封禁。如仍想原谅，请在聊天栏中输入{blue}'/forgive'{common}。"
+    "ru"        "{red}[TEAMKILL] {common}Игрок, который вас убил, {1}, имеет амнистию и не будет забанен. Напишите {blue}'/forgive' {common}в чате, чтобы всё равно простить его."
+    "es"        "{red}[TEAMKILL] {common}El compañero que te mató, {1}, tiene amnistía y no será baneado. Escribe {blue}'/perdonar' {common}en el chat para perdonarlo de todos modos."
+    "pt_p"      "{red}[TEAMKILL] {common}O colega que te matou, {1}, tem anistia e não será banido. Digite {blue}'/perdoar' {common}no chat para perdoá-lo mesmo assim."
+    "tr"        "{red}[TEAMKILL] {common}Sizi öldüren takım arkadaşınız {1} affa sahip ve yasaklanmayacak. Yine de affetmek için sohbete {blue}'/affetmek' {common}yazın."
   }
   "counterattack_is_hold"
   {
