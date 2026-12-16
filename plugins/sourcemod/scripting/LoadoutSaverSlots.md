@@ -168,8 +168,8 @@ like anything else, so re-buying it is symmetric and costs what it originally co
 `!loadlo` (bare or named) typed while dead is fetched and checked straight away — an unknown or
 ambiguous name, or a cross-class load that is disabled, is reported then — but nothing is bought.
 The request is held and applied once the player is alive again, at least 1 second after their
-`player_spawn`, **and able to resupply where they stand**, through the same `ApplyLoadout` path as a
-live load. Typing it again while dead replaces the held one; a bare
+`player_spawn` (a respawn or a medic's revive), wherever they are, through the same `ApplyLoadout`
+path as a live load (see below for how the kit is handed over away from a resupply point). Typing it again while dead replaces the held one; a bare
 `!loadlo` resolves to the class the player actually spawns as. While a load is held, the class-pick
 auto-load stands aside so it cannot overwrite it.
 
@@ -187,11 +187,21 @@ unless `CINSPlayer::CanOpenInventoryMenu()` holds: `m_iPlayerFlags` 0x80 (resupp
 that fired as the player respawned outside one — a counterattack respawn — bought into the list and
 left them with the kit they spawned with.
 
-So a held load waits until the player can resupply: a 0.5 s poll applies it then, and a player still
-away from one is told once that it will load when they reach a resupply point. A manual `!loadlo` or
-`!loadcode` typed while alive away from a resupply point is held the same way instead of buying into
-a list the game won't hand over. The automatic loads (class pick, `inventory_reset`) are unchanged:
-they come in the spawn zone or from the open buy menu.
+So:
+
+- **A load typed while dead** ends with `CINSPlayer::Resupply(true)` (SDKCall, `tug2.games`) instead
+  of `inventory_resupply`. The force skips `CanOpenInventoryMenu()` and the resupply delay
+  (`CanResupplyNow()`), so the kit is handed over wherever the player respawned or was revived.
+  Everything else it does is a normal resupply's: it counts toward the coop resupply-delay penalty,
+  and it tops health up to full only when the player spawned more than 60 s ago (`CINSPlayer+0x1bd0`,
+  set in `CINSPlayer::Spawn()`, compared with 60.0), which a load a second after a respawn or revive
+  never is, so a revived player keeps the health the revive gave them. Without the gamedata entry it
+  falls back to the next point.
+- **A manual `!loadlo` or `!loadcode` typed while alive** away from a resupply point is held until
+  the player reaches one (a 0.5 s poll), with a message, instead of buying into a list the game won't
+  hand over.
+- The automatic loads (class pick, `inventory_reset`) are unchanged: they come in the spawn zone or
+  from the open buy menu.
 
 ## Loadout codes (`!loadcode`)
 
