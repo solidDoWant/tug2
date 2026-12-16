@@ -134,30 +134,58 @@ func addNameMarkdown(v any) {
 	}
 }
 
-// addNameMarkdownColumn adds a name_md column to a query_stats result that
-// selected both a player's name and steam_id.
+// addNameMarkdownColumn adds a <name column>_md column for each player a
+// query_stats result names. A name column is paired with the steam_id column
+// that shares its prefix: name and steam_id, victim_name and victim_steam_id,
+// or victim and victim_steam_id (a query naming both a killer and a victim has
+// to alias one of them). A name column with no steam_id beside it can't be
+// linked; a plain "name" column still gets name_md, bold, so the reply writes
+// it the way it writes every other name (issue #114).
 func addNameMarkdownColumn(res *QueryResult) {
-	if res == nil || slices.Contains(res.Columns, "name_md") {
+	if res == nil {
 		return
 	}
-	nameCol, idCol := slices.Index(res.Columns, "name"), slices.Index(res.Columns, "steam_id")
-	if nameCol < 0 || idCol < 0 {
-		return
+	type pair struct{ name, id int }
+	var pairs []pair
+	used := map[int]bool{}
+	for id, col := range res.Columns {
+		prefix, ok := strings.CutSuffix(col, "steam_id")
+		if !ok {
+			continue
+		}
+		for _, n := range []string{prefix + "name", strings.TrimSuffix(prefix, "_")} {
+			if i := slices.Index(res.Columns, n); n != "" && i >= 0 && !used[i] {
+				used[i] = true
+				pairs = append(pairs, pair{i, id})
+				break
+			}
+		}
 	}
-	res.Columns = append(res.Columns, "name_md")
-	for i, row := range res.Rows {
-		name, _ := row[nameCol].(string)
-		var id string
-		switch v := row[idCol].(type) {
-		case string:
-			id = v
-		case int64: // some tables store the SteamID64 as a bigint
-			id = strconv.FormatInt(v, 10)
+	if i := slices.Index(res.Columns, "name"); i >= 0 && !used[i] {
+		pairs = append(pairs, pair{i, -1})
+	}
+	for _, p := range pairs {
+		md := res.Columns[p.name] + "_md"
+		if slices.Contains(res.Columns, md) {
+			continue
 		}
-		var md any
-		if s := playerNameMarkdown(name, id); s != "" {
-			md = s
+		res.Columns = append(res.Columns, md)
+		for i, row := range res.Rows {
+			name, _ := row[p.name].(string)
+			var id string
+			if p.id >= 0 {
+				switch v := row[p.id].(type) {
+				case string:
+					id = v
+				case int64: // some tables store the SteamID64 as a bigint
+					id = strconv.FormatInt(v, 10)
+				}
+			}
+			var cell any
+			if s := playerNameMarkdown(name, id); s != "" {
+				cell = s
+			}
+			res.Rows[i] = append(row, cell)
 		}
-		res.Rows[i] = append(row, md)
 	}
 }

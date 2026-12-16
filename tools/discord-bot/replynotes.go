@@ -74,7 +74,8 @@ func toolNote(tools []string) string {
 
 // collectNameMarkdown records name -> name_md for every player in a tool
 // result (its JSON as sent to the model): objects with name and name_md, and
-// query_stats results with name and name_md columns.
+// query_stats results' name columns with their _md columns (name and name_md,
+// victim_name and victim_name_md, ...).
 func collectNameMarkdown(encoded string, into map[string]string) {
 	var v any
 	if json.Unmarshal([]byte(encoded), &v) != nil {
@@ -90,15 +91,22 @@ func collectNameMarkdown(encoded string, into map[string]string) {
 				into[name] = md
 			}
 			if cols, ok := v["columns"].([]any); ok {
-				ni, mi := slices.Index(cols, any("name")), slices.Index(cols, any("name_md"))
+				// Every column with a <column>_md beside it (see addNameMarkdownColumn).
 				rows, _ := v["rows"].([]any)
-				for _, r := range rows {
-					row, _ := r.([]any)
-					if ni >= 0 && mi >= 0 && ni < len(row) && mi < len(row) {
-						name, _ := row[ni].(string)
-						md, _ := row[mi].(string)
-						if name != "" && md != "" {
-							into[name] = md
+				for ni, c := range cols {
+					col, _ := c.(string)
+					mi := slices.Index(cols, any(col+"_md"))
+					if col == "" || mi < 0 {
+						continue
+					}
+					for _, r := range rows {
+						row, _ := r.([]any)
+						if ni < len(row) && mi < len(row) {
+							name, _ := row[ni].(string)
+							md, _ := row[mi].(string)
+							if name != "" && md != "" {
+								into[name] = md
+							}
 						}
 					}
 				}
@@ -124,7 +132,8 @@ const maxLinkedNames = 10
 // as its name_md (bold, linked to the Steam profile), since the model doesn't
 // reliably copy name_md. Only whole-word occurrences outside code change, and
 // names shorter than 3 characters are too likely to be words. In a reply that
-// names more than maxLinkedNames players, bold names are left as they are.
+// names more than maxLinkedNames players, names are bold without links: plain
+// ones are made bold and bold ones are left as they are.
 func linkPlayerNames(text string, names map[string]string) string {
 	if len(names) == 0 {
 		return text
@@ -142,6 +151,16 @@ func linkPlayerNames(text string, names map[string]string) string {
 		}
 	}
 	slices.SortFunc(keys, func(a, b string) int { return len(b) - len(a) })
+	if mentioned > maxLinkedNames {
+		bold := make(map[string]string, len(names))
+		for k, md := range names {
+			bold[k] = playerNameMarkdown(k, "")
+			if strings.Contains(text, md) {
+				bold[k] = md // the model wrote it linked: leave it
+			}
+		}
+		names = bold
+	}
 	upgradeBold := mentioned <= maxLinkedNames
 	return outsideCode(text, func(s string) string { return linkNamesIn(s, keys, names, upgradeBold) })
 }

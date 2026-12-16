@@ -42,8 +42,10 @@ func TestReplyNotesKeepsTheNewest(t *testing.T) {
 func TestCollectNameMarkdown(t *testing.T) {
 	names := map[string]string{}
 	collectNameMarkdown(`{"players":[{"steam_id":"1","name":"Jane Doe","name_md":"[**Jane Doe**](<u1>)"}],
-		"result":{"columns":["steam_id","name","kills","name_md"],"rows":[["2","TestPlayerBeta",3,"[**TestPlayerBeta**](<u2>)"],["3",null,1,null]]}}`, names)
-	want := map[string]string{"Jane Doe": "[**Jane Doe**](<u1>)", "TestPlayerBeta": "[**TestPlayerBeta**](<u2>)"}
+		"result":{"columns":["steam_id","name","kills","name_md"],"rows":[["2","TestPlayerBeta",3,"[**TestPlayerBeta**](<u2>)"],["3",null,1,null]]},
+		"tks":{"columns":["victim","victim_steam_id","n","victim_md"],"rows":[["TestPlayerGamma","4",2,"[**TestPlayerGamma**](<u4>)"]]}}`, names)
+	want := map[string]string{"Jane Doe": "[**Jane Doe**](<u1>)", "TestPlayerBeta": "[**TestPlayerBeta**](<u2>)",
+		"TestPlayerGamma": "[**TestPlayerGamma**](<u4>)"}
 	if fmt.Sprint(names) != fmt.Sprint(want) {
 		t.Errorf("names = %v, want %v", names, want)
 	}
@@ -88,6 +90,16 @@ func TestLinkPlayerNamesLongList(t *testing.T) {
 	in := strings.Join(lines, "\n")
 	if got := linkPlayerNames(in, names); got != in {
 		t.Errorf("a list of %d bold names was changed:\n%s", maxLinkedNames+1, got)
+	}
+
+	// Issue #114: a long list the model left plain (grouped "1 each" names
+	// included) comes out bold, without links.
+	plain := "Team kills by victim:\n9: TestPlayer01\n6: TestPlayer02\n1 each: TestPlayer03, TestPlayer04, TestPlayer05, " +
+		"TestPlayer06, TestPlayer07, TestPlayer08, TestPlayer09, TestPlayer10, TestPlayer11"
+	want := "Team kills by victim:\n9: **TestPlayer01**\n6: **TestPlayer02**\n1 each: **TestPlayer03**, **TestPlayer04**, **TestPlayer05**, " +
+		"**TestPlayer06**, **TestPlayer07**, **TestPlayer08**, **TestPlayer09**, **TestPlayer10**, **TestPlayer11**"
+	if got := linkPlayerNames(plain, names); got != want {
+		t.Errorf("long plain list:\n got %q\nwant %q", got, want)
 	}
 }
 

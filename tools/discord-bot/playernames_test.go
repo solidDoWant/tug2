@@ -97,13 +97,40 @@ func TestAddNameMarkdownColumn(t *testing.T) {
 		t.Errorf("got %#v\nwant %#v", res, want)
 	}
 
-	// Without a steam_id column there is nothing to link, so nothing is added.
-	plain := &QueryResult{Columns: []string{"name"}, Rows: [][]any{{"TestPlayerAlpha"}}}
+	// Without a steam_id column there is nothing to link, but the name is still
+	// written bold like every other.
+	plain := &QueryResult{Columns: []string{"name", "kills"}, Rows: [][]any{{"TestPlayerAlpha", int64(1)}}}
 	addNameMarkdownColumn(plain)
-	if len(plain.Columns) != 1 || len(plain.Rows[0]) != 1 {
-		t.Errorf("name-only result changed: %#v", plain)
+	if !reflect.DeepEqual(plain, &QueryResult{Columns: []string{"name", "kills", "name_md"},
+		Rows: [][]any{{"TestPlayerAlpha", int64(1), "**TestPlayerAlpha**"}}}) {
+		t.Errorf("name-only result: %#v", plain)
 	}
 	addNameMarkdownColumn(nil)
+}
+
+// A row naming two players (issue #114: who someone team killed most) pairs
+// each name with the steam_id sharing its prefix.
+func TestAddNameMarkdownColumnPrefixes(t *testing.T) {
+	res := &QueryResult{
+		Columns: []string{"attacker_name", "attacker_steam_id", "victim", "victim_steam_id", "team_kills", "map_name"},
+		Rows:    [][]any{{"TestPlayerAlpha", int64(76561198000000001), "[TAG] Beta*", "76561198000000002", int64(9), "ministry"}},
+	}
+	addNameMarkdownColumn(res)
+	want := &QueryResult{
+		Columns: []string{"attacker_name", "attacker_steam_id", "victim", "victim_steam_id", "team_kills", "map_name", "attacker_name_md", "victim_md"},
+		Rows: [][]any{{"TestPlayerAlpha", int64(76561198000000001), "[TAG] Beta*", "76561198000000002", int64(9), "ministry",
+			"[**TestPlayerAlpha**](<https://steamcommunity.com/profiles/76561198000000001>)", `**\[TAG\] Beta\***`}},
+	}
+	if !reflect.DeepEqual(res, want) {
+		t.Errorf("got %#v\nwant %#v", res, want)
+	}
+
+	// A result that already has the column keeps it.
+	again := &QueryResult{Columns: []string{"name", "steam_id", "name_md"}, Rows: [][]any{{"A", "1", "x"}}}
+	addNameMarkdownColumn(again)
+	if len(again.Columns) != 3 {
+		t.Errorf("name_md added twice: %v", again.Columns)
+	}
 }
 
 func TestFindPlayersHasNameMarkdown(t *testing.T) {

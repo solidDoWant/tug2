@@ -35,12 +35,17 @@ the reporter to press **Confirm**.
 - **Player names stand out:** every player name in a reply is bold and, when
   the SteamID is known, links to the player's Steam profile (without a link
   preview). The model doesn't build these itself: the stats tools,
-  `server_status` and `query_stats` (when the query selects `steam_id` with
-  `name`) return a ready-made `name_md` beside each name, with Discord
-  markdown characters escaped, so a name like `*x*` or `[TAG]x` can't break
-  the formatting. Leaderboards are numbered lists rather than code blocks,
-  since markdown doesn't render in code blocks; lists of more than 10 players
-  drop the links to save space. Issue drafts keep names plain.
+  `server_status` and `query_stats` return a ready-made `name_md` beside each
+  name, with Discord markdown characters escaped, so a name like `*x*` or
+  `[TAG]x` can't break the formatting. In `query_stats` each name column is
+  paired with the `steam_id` column sharing its prefix (`name` and `steam_id`,
+  `victim_name` and `victim_steam_id`, `victim` and `victim_steam_id`) and gets
+  a `<column>_md` column; a `name` column without a `steam_id` gets a bold
+  `name_md` with no link. Before posting, the bot rewrites any name the model
+  left plain or only bold. Leaderboards are numbered lists rather than code
+  blocks, since markdown doesn't render in code blocks; replies naming more
+  than 10 players drop the links to save space and keep the names bold.
+  Issue drafts keep names plain.
 - **Live server state:** map, players (names, scores, time connected), round
   number, objective progress, and whether the map vote is up. This comes from
   the Source server query (A2S) on the game port, so it needs no RCON password.
