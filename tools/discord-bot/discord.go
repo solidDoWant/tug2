@@ -160,15 +160,21 @@ func startsWithName(content, name string) bool {
 // and picking the role looks the same (a blue @tug-bot) but doesn't mention
 // the bot itself.
 func (b *Bot) mentionsOwnRole(guildID string, m *discordgo.Message) bool {
+	return len(b.ownRolesMentioned(guildID, m)) > 0
+}
+
+// ownRolesMentioned returns the IDs of the bot's own roles m mentions (see
+// mentionsOwnRole).
+func (b *Bot) ownRolesMentioned(guildID string, m *discordgo.Message) []string {
 	if len(m.MentionRoles) == 0 || guildID == "" {
-		return false
+		return nil
 	}
 	me, err := b.lookupMember(guildID, b.session.State.User.ID)
 	if err != nil {
 		slog.Warn("reading the bot's roles", "guild", guildID, "err", err)
-		return false
+		return nil
 	}
-	return ownRoleMentioned(m.MentionRoles, me.Roles, func(roleID string) bool {
+	managed := func(roleID string) bool {
 		if role, err := b.session.State.Role(guildID, roleID); err == nil {
 			return role.Managed
 		}
@@ -183,7 +189,14 @@ func (b *Bot) mentionsOwnRole(guildID string, m *discordgo.Message) bool {
 			}
 		}
 		return false
-	})
+	}
+	var own []string
+	for _, r := range m.MentionRoles {
+		if ownRoleMentioned([]string{r}, me.Roles, managed) {
+			own = append(own, r)
+		}
+	}
+	return own
 }
 
 // ownRoleMentioned reports whether one of the mentioned roles is a managed
@@ -338,7 +351,7 @@ func (b *Bot) answer(m *discordgo.Message, threadID string) {
 	newThread := threadID == ""
 	if newThread {
 		thread, err := b.session.MessageThreadStartComplex(m.ChannelID, m.ID, &discordgo.ThreadStart{
-			Name:                threadName(b.cleanContent(m)),
+			Name:                threadName(b.cleanContent(m.GuildID, m)),
 			AutoArchiveDuration: b.cfg.ThreadArchiveMinutes,
 		})
 		if err != nil {
@@ -351,7 +364,7 @@ func (b *Bot) answer(m *discordgo.Message, threadID string) {
 	log = log.With("thread", threadID)
 	// The question as asked, so the tool calls logged under this message and
 	// thread can be read against it (tug2#86 reviews query_stats this way).
-	log.Info("question", "text", truncate(b.cleanContent(m), 2000))
+	log.Info("question", "text", truncate(b.cleanContent(m.GuildID, m), 2000))
 
 	select {
 	case b.busy <- struct{}{}:
@@ -448,19 +461,38 @@ func threadName(question string) string {
 }
 
 // cleanContent is the message text with the bot's mention removed and other
-// user, role and channel mentions turned into readable names.
-func (b *Bot) cleanContent(m *discordgo.Message) string {
-	content, err := m.ContentWithMoreMentionsReplaced(b.session)
-	if err != nil {
-		content = m.ContentWithMentionsReplaced()
-	}
+// user, role and channel mentions turned into readable names. guildID is
+// given separately because messages read over REST don't carry it.
+func (b *Bot) cleanContent(guildID string, m *discordgo.Message) string {
 	me := b.session.State.User
-	for _, mention := range []string{"@" + me.Username, "<@" + me.ID + ">", "<@!" + me.ID + ">"} {
+	return cleanMessageText(m.Content, me.ID, me.Username, b.ownRolesMentioned(guildID, m), func(content string) string {
+		c := *m
+		c.Content = content
+		replaced, err := c.ContentWithMoreMentionsReplaced(b.session)
+		if err != nil {
+			replaced = c.ContentWithMentionsReplaced()
+		}
+		return replaced
+	})
+}
+
+// cleanMessageText removes the mentions that address the bot from content:
+// the bot's own user and role mentions (<@id>, <@!id>, <@&role>), taken out
+// before replaceMentions turns the other mentions into "@name" text, and a
+// typed or pasted "@<bot name>" at the very start. "@<bot name>" anywhere
+// else is left alone: it can be part of what was asked, such as a player
+// name containing it (issue #131).
+func cleanMessageText(content, botID, botName string, ownRoleIDs []string, replaceMentions func(string) string) string {
+	mentions := []string{"<@" + botID + ">", "<@!" + botID + ">"}
+	for _, r := range ownRoleIDs {
+		mentions = append(mentions, "<@&"+r+">")
+	}
+	for _, mention := range mentions {
 		content = strings.ReplaceAll(content, mention, "")
 	}
-	// A typed "@tug-bot" in another case, which ReplaceAll above misses.
-	if startsWithName(content, me.Username) {
-		content = strings.TrimSpace(content)[len("@"+me.Username):]
+	content = strings.TrimSpace(replaceMentions(content))
+	if startsWithName(content, botName) {
+		content = content[len("@"+botName):]
 	}
 	return strings.TrimSpace(content)
 }
@@ -550,7 +582,7 @@ func (b *Bot) history(threadID string) ([]Turn, error) {
 		if m.Author.Bot {
 			continue
 		}
-		turns = append(turns, Turn{Author: b.authorName(thread.GuildID, m), Text: withForwarded(b.cleanContent(m), m, b.channelName), Posted: m.Timestamp,
+		turns = append(turns, Turn{Author: b.authorName(thread.GuildID, m), Text: withForwarded(b.cleanContent(thread.GuildID, m), m, b.channelName), Posted: m.Timestamp,
 			ToBot: b.addressedToMe(thread.GuildID, m) || isAsk(m)})
 	}
 	return turns, nil
