@@ -167,8 +167,9 @@ like anything else, so re-buying it is symmetric and costs what it originally co
 
 `!loadlo` (bare or named) typed while dead is fetched and checked straight away — an unknown or
 ambiguous name, or a cross-class load that is disabled, is reported then — but nothing is bought.
-The request is held and applied 1 second after the player's next `player_spawn`, through the same
-`ApplyLoadout` path as a live load. Typing it again while dead replaces the held one; a bare
+The request is held and applied once the player is alive again, at least 1 second after their
+`player_spawn`, **and able to resupply where they stand**, through the same `ApplyLoadout` path as a
+live load. Typing it again while dead replaces the held one; a bare
 `!loadlo` resolves to the class the player actually spawns as. While a load is held, the class-pick
 auto-load stands aside so it cannot overwrite it.
 
@@ -176,6 +177,21 @@ No new purchase path is involved, so nothing can be bought that a live load coul
 item still goes through `inventory_buy_*`, which applies class restrictions and supply cost, and the
 usual "N item(s) could not be equipped" read-back runs after it. The automatic class-pick and
 `inventory_reset` loads are not held — they were dropped while dead before and still are.
+
+### Only where the player can resupply (issue #145)
+
+The `inventory_buy_*` commands only edit the purchase list. The kit is handed over by the
+`inventory_resupply` the load ends with, i.e. `CINSPlayer::Resupply(false)`, which gives nothing
+unless `CINSPlayer::CanOpenInventoryMenu()` holds: `m_iPlayerFlags` 0x80 (resupply allowed) or
+0x800 (in a spawn zone) (read off `server_srv.so`; both bits verified live in issue #113). A held load
+that fired as the player respawned outside one — a counterattack respawn — bought into the list and
+left them with the kit they spawned with.
+
+So a held load waits until the player can resupply: a 0.5 s poll applies it then, and a player still
+away from one is told once that it will load when they reach a resupply point. A manual `!loadlo` or
+`!loadcode` typed while alive away from a resupply point is held the same way instead of buying into
+a list the game won't hand over. The automatic loads (class pick, `inventory_reset`) are unchanged:
+they come in the spawn zone or from the open buy menu.
 
 ## Loadout codes (`!loadcode`)
 
