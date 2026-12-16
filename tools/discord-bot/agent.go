@@ -112,6 +112,11 @@ func buildSystemPrompt(cfg *Config, issuesEnabled bool) string {
 	sql := ""
 	if len(cfg.statsDBServers()) > 0 {
 		sql = "\n- When the other stats tools can't answer a question (averages, ranks, comparisons, filters, combinations), use query_stats to run your own SQL. Say briefly how you computed the figure when it involves a choice, such as leaving out players with no deaths. When the question is about particular players, look them up with find_players first and filter your SQL by their steam_id; never match names in SQL."
+		// The rules come from the server's own database, never from memory: they and their
+		// thresholds change (issue #127).
+		sql += "\n- Explain team kill amnesty, the TK auto-ban and known TK offenders, and whether a player has amnesty or is an offender: " +
+			"read team_kill_settings (each server's current numbers) and v_team_kill_status (each player's standing, and in its description the rules) with query_stats, " +
+			"and explain from those, never from memory, giving that server's numbers."
 	}
 
 	heatmaps := ""
