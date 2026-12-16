@@ -42,7 +42,11 @@ Filing an issue or posting a comment always needs the reporter to press **Confir
   `victim_name` and `victim_steam_id`, `victim` and `victim_steam_id`) and gets
   a `<column>_md` column; a `name` column without a `steam_id` gets a bold
   `name_md` with no link. Before posting, the bot rewrites any name the model
-  left plain or only bold. Leaderboards are numbered lists rather than code
+  left plain or only bold, and replaces any profile link the model made itself
+  with the player's `name_md`, so a name can only ever link to that player's
+  own profile, even when it contains square brackets. A name Discord can't
+  show inside a link (an unpaired bracket, `*`, `\`, a `<...>` mention, and
+  so on) is bold without a link. Leaderboards are numbered lists rather than code
   blocks, since markdown doesn't render in code blocks; replies naming more
   than 10 players drop the links to save space and keep the names bold.
   Issue drafts keep names plain.
