@@ -79,12 +79,21 @@ boot_twice() {   # <dir>
 }
 
 # Every stats view, row by row, in a stable order.
+# Every view's rows. The first snapshot notes each view's columns and later ones read only those, so a
+# column an upgrade adds at a view's end is not a change; a column it drops or renames is an error.
 snapshot() {
-    local v
+    local v cols
     for v in $(psql "$USER_DB" -Atc "SELECT relname FROM pg_class WHERE relnamespace = current_schema()::regnamespace
                                      AND relkind = 'v' AND relname LIKE 'v\_%' ORDER BY 1"); do
         echo "== $v"
-        psql "$USER_DB" -Atc "SELECT t::text FROM $v t ORDER BY 1"
+        cols=
+        [ -f "$WORK/cols" ] && cols=$(awk -v v="$v" '$1 == v { print $2 }' "$WORK/cols")
+        if [ -z "$cols" ]; then
+            cols=$(psql "$USER_DB" -Atc "SELECT string_agg('t.' || quote_ident(attname), ',' ORDER BY attnum) FROM pg_attribute
+                                         WHERE attrelid = '$v'::regclass AND attnum > 0 AND NOT attisdropped")
+            echo "$v $cols" >> "$WORK/cols"
+        fi
+        psql "$USER_DB" -Atc "SELECT ROW($cols)::text FROM $v t ORDER BY 1"
     done
 }
 

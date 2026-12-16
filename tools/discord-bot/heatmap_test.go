@@ -272,6 +272,14 @@ func checkHeatmapData(t *testing.T, ctx context.Context, db migratedDB) {
 			attacker_bot_name, attacker_team, attacker_x, attacker_y, attacker_z, headshot, domination, revenge, savior, offensive, defensive,
 			damagebits, customkill) SELECT id, to_timestamp(1764086700), 76561198000000001, 'security', -900, 10, 0, 'Bot B', 'insurgents', 500, 0, 64,
 			false, false, false, false, false, false, 2, 0 FROM r`,
+		// Bots' deaths with no player (#123): one slayed (its own killer), one fallen.
+		`WITH r AS (SELECT ` + key + ` AS id) INSERT INTO kills (round_id, killed_at, victim_bot_name, victim_team, victim_x, victim_y, victim_z,
+			attacker_bot_name, attacker_team, attacker_x, attacker_y, attacker_z, headshot, domination, revenge, savior, offensive, defensive,
+			damagebits, customkill) SELECT id, to_timestamp(1764086710), 'Bot C', 'insurgents', 300, 20, 64, 'Bot C', 'insurgents', 300, 20, 64,
+			false, false, false, false, false, false, 0, 0 FROM r`,
+		`WITH r AS (SELECT ` + key + ` AS id) INSERT INTO kills (round_id, killed_at, victim_bot_name, victim_team, victim_x, victim_y, victim_z,
+			headshot, domination, revenge, savior, offensive, defensive, damagebits, customkill)
+			SELECT id, to_timestamp(1764086720), 'Bot D', 'insurgents', 400, -20, 0, false, false, false, false, false, false, 32, 0 FROM r`,
 		`WITH r AS (SELECT ` + key + ` AS id) INSERT INTO explosions (round_id, exploded_at, explosive, thrower_bot_name, thrower_team, x, y, z)
 			SELECT id, to_timestamp(1764086650), NULL, 'Bot B', 'insurgents', 0, 0, 64 FROM r`,
 		`WITH r AS (SELECT ` + key + ` AS id) INSERT INTO objective_events (round_id, at, kind, control_point, team) SELECT id, to_timestamp(1764086680), 'captured', 0, 'security' FROM r`,
@@ -312,7 +320,7 @@ func checkHeatmapData(t *testing.T, ctx context.Context, db migratedDB) {
 	for _, e := range d.Events {
 		kinds[e.Kind]++
 	}
-	if kinds[evBotKilled] != 1 || kinds[evPlayerKilledByBot] != 1 || kinds[evExplosion] != 1 {
+	if kinds[evBotKilled] != 1 || kinds[evPlayerKilledByBot] != 1 || kinds[evExplosion] != 1 || kinds[evBotDiedOther] != 2 {
 		t.Errorf("events: %v", kinds)
 	}
 	for _, e := range d.Events {
@@ -321,8 +329,20 @@ func checkHeatmapData(t *testing.T, ctx context.Context, db migratedDB) {
 			t.Errorf("phase of %+v", e)
 		}
 	}
-	if _, err := renderHeatmap(d, heatState{Show: showBotsKilled, View: viewHeat, Obj: true, Spawn: true, Lines: true}); err != nil {
-		t.Errorf("rendering what the database gave: %v", err)
+	for _, show := range []heatShow{showBotsKilled, showBotsDiedOther} {
+		if _, err := renderHeatmap(d, heatState{Show: show, View: viewHeat, Obj: true, Spawn: true, Lines: true}); err != nil {
+			t.Errorf("rendering %s from what the database gave: %v", show, err)
+		}
+	}
+	// The bot kill stays the only one in bots_killed.
+	n := 0
+	for i := range d.Events {
+		if showBotsKilled.includes(&d.Events[i]) {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("bots_killed has %d events, want 1", n)
 	}
 	if q, err := bot.HeatmapData(ctx, "insurgency-test", heatQuery{Map: "quietmap", Mode: "survival", From: time.Unix(0, 0), To: time.Now()}); err != nil ||
 		len(q.Objectives) != 1 || !q.Candidates || len(q.Events) != 0 {

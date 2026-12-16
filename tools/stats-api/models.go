@@ -223,7 +223,7 @@ type StuckPosition struct {
 type MapDetail struct {
 	MapStats
 	RecentRuns    []MapRunBrief  `json:"recent_runs" db:"-" doc:"The last 20 map runs (v2), newest first."`
-	KillPositions []KillPosition `json:"kill_positions" db:"-" doc:"Recent v2 kills on the map with a recorded position, newest first."`
+	KillPositions []KillPosition `json:"kill_positions" db:"-" doc:"Recent v2 kills on the map with a recorded position and a player on either side, newest first."`
 	// Recorded since issue #113.
 	Preference                 []MapPreference `json:"preference" db:"-" doc:"Vote share and retention, overall and by people present."`
 	ObjectiveTimes             []ObjectiveTime `json:"objective_times" db:"-" doc:"Per mode and objective: how long captures take."`

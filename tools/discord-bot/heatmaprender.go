@@ -28,9 +28,10 @@ const (
 	showBotsFiring    heatShow = "bots_killing_from"    // bots killing players, where the bot stood
 	showDamageTaken   heatShow = "damage_taken"         // players' deaths and the hits they survived
 	showExplosions    heatShow = "explosions"           // where grenades and rockets went off
+	showBotsDiedOther heatShow = "bots_died_other"      // bots' deaths with no player involved: slays, falls, fire, other bots
 )
 
-var heatShows = []heatShow{showBotsKilled, showPlayerDeaths, showPlayersFiring, showBotsFiring, showDamageTaken, showExplosions}
+var heatShows = []heatShow{showBotsKilled, showPlayerDeaths, showPlayersFiring, showBotsFiring, showDamageTaken, showExplosions, showBotsDiedOther}
 
 // heatView is the kind of image.
 type heatView string
@@ -70,6 +71,8 @@ func (s heatShow) label() string {
 		return "Damage taken"
 	case showExplosions:
 		return "Explosions"
+	case showBotsDiedOther:
+		return "Bots' other deaths"
 	}
 	return string(s)
 }
@@ -88,6 +91,8 @@ func (s heatShow) title() string {
 		return "where players took damage"
 	case showExplosions:
 		return "where explosives went off"
+	case showBotsDiedOther:
+		return "where bots died with no player involved"
 	}
 	return string(s)
 }
@@ -97,7 +102,9 @@ func (s heatShow) atKiller() bool { return s == showPlayersFiring || s == showBo
 
 // botSide says the positions shown are bots' (orange) rather than players'
 // (cyan). Explosions have their own colour.
-func (s heatShow) botSide() bool { return s == showBotsKilled || s == showBotsFiring }
+func (s heatShow) botSide() bool {
+	return s == showBotsKilled || s == showBotsFiring || s == showBotsDiedOther
+}
 
 // includes says whether e counts towards the heat.
 func (s heatShow) includes(e *heatEvent) bool {
@@ -114,6 +121,8 @@ func (s heatShow) includes(e *heatEvent) bool {
 		return e.Kind == evPlayerKilledByBot || e.Kind == evPlayerDiedOther || e.Kind == evPlayerHit
 	case showExplosions:
 		return e.Kind == evExplosion
+	case showBotsDiedOther:
+		return e.Kind == evBotDiedOther
 	}
 	return false
 }
@@ -127,7 +136,8 @@ func (s heatShow) pos(e *heatEvent) (float32, float32) {
 }
 
 // hasLines says the show's events have a killer to draw a line from.
-func (s heatShow) hasLines() bool { return s != showExplosions }
+// A bot's other deaths mostly have none (the world, or the bot itself for a slay).
+func (s heatShow) hasLines() bool { return s != showExplosions && s != showBotsDiedOther }
 
 // inPhase filters by the state's phase.
 func (st heatState) inPhase(e *heatEvent, objectives []layoutObjective) bool {
@@ -1011,7 +1021,7 @@ func subtitle(d *heatData, st heatState, n int) string {
 func eventNoun(s heatShow, n int) string {
 	one, many := "kill", "kills"
 	switch s {
-	case showPlayerDeaths:
+	case showPlayerDeaths, showBotsDiedOther:
 		one, many = "death", "deaths"
 	case showDamageTaken:
 		one, many = "death or hit", "deaths and hits"

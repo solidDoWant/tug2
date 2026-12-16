@@ -254,3 +254,47 @@ BEGIN
            (SELECT string_agg(action || ':' || cause, ',') FROM v_admin_action_deaths);
 END $$;
 ROLLBACK;
+
+-- Issue #123: bots' deaths with no human on either side, as gg2_stats2 now records them: a bot slayed
+-- (its own killer), one that fell (no killer) and one killed by another bot with a human assisting.
+-- v_kills tells the three apart, and no player's results change. The slay is an admin's, logged against
+-- the bot by name and linked to its death as the plugin does, for two bots in one tick as /slay @bots
+-- does (one log line and death per bot); all sent twice. Rolled back.
+BEGIN;
+CREATE TEMP TABLE results_before_123 AS
+WITH r AS (SELECT :key AS id) SELECT s.* FROM r, stats_round_results(ARRAY[r.id]) s;
+WITH r AS (SELECT :key AS id)  INSERT INTO admin_actions (acted_at, round_id, admin_steam_id, target_steam_id, target_bot_name, plugin, action, details, message) SELECT to_timestamp(1764086400+3660.000), id, 76561198000000011, NULL, 'Rifleman Slayed', 'playercommands.smx', 'slayed', NULL, '"Admin<2><[U:1:22]><Security>" slayed "Rifleman Slayed<7><BOT><Insurgents>"' FROM r ON CONFLICT DO NOTHING;
+WITH r AS (SELECT :key AS id)  INSERT INTO admin_actions (acted_at, round_id, admin_steam_id, target_steam_id, target_bot_name, plugin, action, details, message) SELECT to_timestamp(1764086400+3660.000), id, 76561198000000011, NULL, 'Rifleman Also', 'playercommands.smx', 'slayed', NULL, '"Admin<2><[U:1:22]><Security>" slayed "Rifleman Also<8><BOT><Insurgents>"' FROM r ON CONFLICT DO NOTHING;
+WITH r AS (SELECT :key AS id)  INSERT INTO admin_actions (acted_at, round_id, admin_steam_id, target_steam_id, target_bot_name, plugin, action, details, message) SELECT to_timestamp(1764086400+3660.000), id, 76561198000000011, NULL, 'Rifleman Slayed', 'playercommands.smx', 'slayed', NULL, '"Admin<2><[U:1:22]><Security>" slayed "Rifleman Slayed<7><BOT><Insurgents>"' FROM r ON CONFLICT DO NOTHING;
+WITH r AS (SELECT :key AS id)  INSERT INTO admin_actions (acted_at, round_id, admin_steam_id, target_steam_id, target_bot_name, plugin, action, details, message) SELECT to_timestamp(1764086400+3660.000), id, 76561198000000011, NULL, 'Rifleman Also', 'playercommands.smx', 'slayed', NULL, '"Admin<2><[U:1:22]><Security>" slayed "Rifleman Also<8><BOT><Insurgents>"' FROM r ON CONFLICT DO NOTHING;
+WITH r AS (SELECT :key AS id) INSERT INTO kills (round_id, killed_at, victim_steam_id, victim_bot_name, victim_team, victim_bot_class_id, victim_x, victim_y, victim_z, attacker_steam_id, attacker_bot_name, attacker_team, attacker_bot_class_id, attacker_x, attacker_y, attacker_z, assister_steam_id, assister_bot_name, weapon_name, hitgroup, headshot, domination, revenge, savior, offensive, defensive, damagebits, customkill, attacker_stance, attacker_aim, damage, victim_yaw) VALUES ((SELECT id FROM r),to_timestamp(1764086400+3660.000),NULL,'Rifleman Slayed','insurgents',NULL,10.0,20.0,30.0,NULL,'Rifleman Slayed','insurgents',NULL,10.0,20.0,30.0,NULL,NULL,NULL,NULL,false,false,false,false,false,false,0,0,NULL,NULL,NULL,45.0),((SELECT id FROM r),to_timestamp(1764086400+3660.000),NULL,'Rifleman Also','insurgents',NULL,15.0,25.0,35.0,NULL,'Rifleman Also','insurgents',NULL,15.0,25.0,35.0,NULL,NULL,NULL,NULL,false,false,false,false,false,false,0,0,NULL,NULL,NULL,45.0),((SELECT id FROM r),to_timestamp(1764086400+3661.000),NULL,'Rifleman Fallen','insurgents',NULL,11.0,21.0,31.0,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,false,false,false,false,false,false,32,0,NULL,NULL,200,45.0),((SELECT id FROM r),to_timestamp(1764086400+3662.000),NULL,'Rifleman Fragged','insurgents',NULL,12.0,22.0,32.0,NULL,'Rifleman Thrower','insurgents',NULL,13.0,23.0,33.0,76561198000000011,NULL,NULL,NULL,false,false,false,false,false,false,64,0,NULL,NULL,150,45.0);
+WITH r AS (SELECT :key AS id)  INSERT INTO admin_action_deaths (kill_id, admin_action_id, cause) SELECT k.kill_id, a.admin_action_id, 'during_action' FROM kills k JOIN admin_actions a ON a.target_bot_name = k.victim_bot_name WHERE k.round_id = (SELECT id FROM r) AND k.victim_bot_name = 'Rifleman Slayed' AND k.killed_at = to_timestamp(1764086400+3660.000) AND a.acted_at = to_timestamp(1764086400+3660.000) ORDER BY k.kill_id, a.admin_action_id LIMIT 1 ON CONFLICT DO NOTHING;
+WITH r AS (SELECT :key AS id)  INSERT INTO admin_action_deaths (kill_id, admin_action_id, cause) SELECT k.kill_id, a.admin_action_id, 'during_action' FROM kills k JOIN admin_actions a ON a.target_bot_name = k.victim_bot_name WHERE k.round_id = (SELECT id FROM r) AND k.victim_bot_name = 'Rifleman Also' AND k.killed_at = to_timestamp(1764086400+3660.000) AND a.acted_at = to_timestamp(1764086400+3660.000) ORDER BY k.kill_id, a.admin_action_id LIMIT 1 ON CONFLICT DO NOTHING;
+WITH r AS (SELECT :key AS id)  INSERT INTO admin_action_deaths (kill_id, admin_action_id, cause) SELECT k.kill_id, a.admin_action_id, 'during_action' FROM kills k JOIN admin_actions a ON a.target_bot_name = k.victim_bot_name WHERE k.round_id = (SELECT id FROM r) AND k.victim_bot_name = 'Rifleman Slayed' AND k.killed_at = to_timestamp(1764086400+3660.000) AND a.acted_at = to_timestamp(1764086400+3660.000) ORDER BY k.kill_id, a.admin_action_id LIMIT 1 ON CONFLICT DO NOTHING;
+WITH r AS (SELECT :key AS id)  INSERT INTO admin_action_deaths (kill_id, admin_action_id, cause) SELECT k.kill_id, a.admin_action_id, 'during_action' FROM kills k JOIN admin_actions a ON a.target_bot_name = k.victim_bot_name WHERE k.round_id = (SELECT id FROM r) AND k.victim_bot_name = 'Rifleman Also' AND k.killed_at = to_timestamp(1764086400+3660.000) AND a.acted_at = to_timestamp(1764086400+3660.000) ORDER BY k.kill_id, a.admin_action_id LIMIT 1 ON CONFLICT DO NOTHING;
+DO $$
+BEGIN
+    ASSERT (SELECT count(*) FROM admin_actions WHERE target_bot_name IS NOT NULL) = 2, 'one action per bot of an @bots slay, the re-sent ones once';
+    ASSERT (SELECT target_steam_id IS NULL AND map_name IS NOT NULL FROM v_admin_actions WHERE target_bot_name = 'Rifleman Slayed'), 'bot action in the round';
+    ASSERT NOT EXISTS (SELECT 1 FROM admin_action_deaths d JOIN admin_actions a USING (admin_action_id) JOIN kills k USING (kill_id)
+                       WHERE a.target_bot_name IS DISTINCT FROM k.victim_bot_name), 'each bot''s slay linked to that bot''s own death';
+    ASSERT (SELECT string_agg(action || ':' || cause || ':' || kind || ':' || victim_bot_name || ':' || (victim_steam_id IS NULL), ',' ORDER BY victim_bot_name) FROM v_admin_action_deaths WHERE victim_bot_name IS NOT NULL)
+           = 'slayed:during_action:suicide:Rifleman Also:true,slayed:during_action:suicide:Rifleman Slayed:true',
+           (SELECT string_agg(action || ':' || cause || ':' || kind, ',') FROM v_admin_action_deaths WHERE victim_bot_name IS NOT NULL);
+END $$;
+DO $$
+BEGIN
+    ASSERT (SELECT string_agg(victim_bot_name || ':' || kind, ',' ORDER BY killed_at, victim_bot_name) FROM v_kills WHERE victim_bot_name LIKE 'Rifleman %' AND attacker_steam_id IS NULL)
+           = 'Rifleman Also:suicide,Rifleman Slayed:suicide,Rifleman Fallen:world,Rifleman Fragged:team_kill',
+           (SELECT string_agg(victim_bot_name || ':' || kind, ',' ORDER BY killed_at, victim_bot_name) FROM v_kills WHERE victim_bot_name LIKE 'Rifleman %' AND attacker_steam_id IS NULL);
+END $$;
+CREATE TEMP TABLE results_after_123 AS
+WITH r AS (SELECT :key AS id) SELECT s.* FROM r, stats_round_results(ARRAY[r.id]) s;
+DO $$
+BEGIN
+    ASSERT (SELECT count(*) FROM results_before_123) > 0, 'the round has results';
+    ASSERT NOT EXISTS (SELECT * FROM results_before_123 EXCEPT SELECT * FROM results_after_123)
+       AND NOT EXISTS (SELECT * FROM results_after_123 EXCEPT SELECT * FROM results_before_123),
+           'bots'' deaths with no human change no player''s results';
+END $$;
+ROLLBACK;

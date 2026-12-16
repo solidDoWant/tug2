@@ -40,6 +40,9 @@ const (
 	evPlayerHit
 	// A grenade, rocket or other explosive going off.
 	evExplosion
+	// A bot's death with no human on either side: a slay, a fall, fire,
+	// another bot (recorded since issue #123).
+	evBotDiedOther
 )
 
 // heatEvent is one kill, hit or explosion: where the victim (or the
@@ -332,7 +335,8 @@ func loadHeatData(ctx context.Context, tx pgx.Tx, q heatQuery) (*heatData, error
 	}
 
 	// Kills with a human on either side; positions are recorded for every kill
-	// since positions were added.
+	// since positions were added. Bots' deaths with no human come after, capped
+	// on their own so they never crowd out the players' kills.
 	args := []any{name, d.Mode, q.From, q.To, q.Player, q.Weapon, maxHeatEvents + 1}
 	const scope = `JOIN rounds r USING (round_id) JOIN map_runs m USING (map_run_id)
 		WHERE m.map_name = $1 AND m.game_mode = $2`
@@ -340,6 +344,7 @@ func loadHeatData(ctx context.Context, tx pgx.Tx, q heatQuery) (*heatData, error
 			k.attacker_x, k.attacker_y, k.attacker_z, k.victim_steam_id IS NOT NULL, k.attacker_steam_id IS NOT NULL,
 			k.attacker_bot_name IS NOT NULL, k.victim_team IS NOT DISTINCT FROM k.attacker_team
 		FROM kills k `+scope+` AND k.killed_at >= $3 AND k.killed_at < $4 AND k.victim_x IS NOT NULL
+		  AND num_nonnulls(k.victim_steam_id, k.attacker_steam_id) > 0
 		  AND ($5::bigint = 0 OR k.attacker_steam_id = $5::bigint OR k.victim_steam_id = $5::bigint)
 		  AND ($6::text = '' OR k.weapon_name ILIKE '%' || $6::text || '%')
 		ORDER BY k.killed_at DESC LIMIT $7::int`, args...)
@@ -376,6 +381,29 @@ func loadHeatData(ctx context.Context, tx pgx.Tx, q heatQuery) (*heatData, error
 		kills, d.Truncated = kills[:maxHeatEvents], append(d.Truncated, "kills")
 	}
 	d.Events = append(d.Events, kills...)
+
+	// A player filter leaves none of these: no player is involved.
+	if q.Player == 0 {
+		rows, err = tx.Query(ctx, `SELECT k.round_id, extract(epoch FROM k.killed_at)::float8, k.victim_x, k.victim_y, k.victim_z
+			FROM kills k `+scope+` AND k.killed_at >= $3 AND k.killed_at < $4 AND k.victim_x IS NOT NULL
+			  AND k.victim_bot_name IS NOT NULL AND k.attacker_steam_id IS NULL
+			  AND ($5::text = '' OR k.weapon_name ILIKE '%' || $5::text || '%')
+			ORDER BY k.killed_at DESC LIMIT $6::int`, name, d.Mode, q.From, q.To, q.Weapon, maxHeatEvents+1)
+		if err != nil {
+			return nil, err
+		}
+		other, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (heatEvent, error) {
+			e := heatEvent{Kind: evBotDiedOther}
+			return e, r.Scan(&e.Round, &e.At, &e.VX, &e.VY, &e.VZ)
+		})
+		if err != nil {
+			return nil, err
+		}
+		if len(other) > maxHeatEvents {
+			other, d.Truncated = other[:maxHeatEvents], append(d.Truncated, "bots' other deaths")
+		}
+		d.Events = append(d.Events, other...)
+	}
 
 	if haveHits {
 		rows, err = tx.Query(ctx, `SELECT h.round_id, extract(epoch FROM h.hit_at)::float8, h.victim_x, h.victim_y, h.victim_z,

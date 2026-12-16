@@ -24,7 +24,7 @@ import (
 const heatPrefix = "hm"
 
 var (
-	showCodes = map[heatShow]byte{showBotsKilled: 'b', showPlayerDeaths: 'p', showPlayersFiring: 'f', showBotsFiring: 'g', showDamageTaken: 'd', showExplosions: 'x'}
+	showCodes = map[heatShow]byte{showBotsKilled: 'b', showPlayerDeaths: 'p', showPlayersFiring: 'f', showBotsFiring: 'g', showDamageTaken: 'd', showExplosions: 'x', showBotsDiedOther: 'o'}
 	viewCodes = map[heatView]byte{viewHeat: 'h', viewCompare: 'c', viewDifference: 'v'}
 )
 

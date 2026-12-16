@@ -27,7 +27,7 @@ COMMENT ON COLUMN spawn_upgrades.upgrade_item_id IS 'items.item_id of the upgrad
 COMMENT ON COLUMN spawn_items.spawn_id IS 'spawns.spawn_id.';
 COMMENT ON COLUMN spawn_items.item_id IS 'items.item_id: join items for the theater item name.';
 
-COMMENT ON TABLE kills IS 'One row per death with a human on either side. Use v_kills: it adds each side''s team and the kind (enemy, team_kill, suicide, world).';
+COMMENT ON TABLE kills IS 'One row per death of a human or a bot. Use v_kills: it adds each side''s team and the kind (enemy, team_kill, suicide, world). Bots killed by players: attacker_steam_id IS NOT NULL AND victim_bot_name IS NOT NULL. A bot''s death with no human on either side (a slay, a fall, fire, another bot) is recorded since 2026-12 (issue #123); before then only deaths with a human were.';
 COMMENT ON COLUMN kills.kill_id IS 'Kill key.';
 COMMENT ON COLUMN kills.round_id IS 'rounds.round_id.';
 COMMENT ON COLUMN kills.killed_at IS 'When the death happened.';
@@ -39,7 +39,7 @@ COMMENT ON COLUMN kills.victim_x IS 'Victim position, world units.';
 COMMENT ON COLUMN kills.victim_y IS 'Victim position, world units.';
 COMMENT ON COLUMN kills.victim_z IS 'Victim position, world units (height).';
 COMMENT ON COLUMN kills.attacker_steam_id IS 'Human killer. NULL with attacker_bot_name NULL means a world death (fall, fire, ...).';
-COMMENT ON COLUMN kills.attacker_bot_name IS 'Bot killer''s name.';
+COMMENT ON COLUMN kills.attacker_bot_name IS 'Bot killer''s name; the victim''s own for a bot that killed itself (a slay), which v_kills calls a suicide.';
 COMMENT ON COLUMN kills.attacker_team IS 'Killer''s team at the death; NULL for world deaths or an unknown killer.';
 COMMENT ON COLUMN kills.attacker_bot_class_id IS 'Bot killer''s class (bot_classes.bot_class_id; v_kills has the name); NULL for humans.';
 COMMENT ON COLUMN kills.attacker_x IS 'Killer position at the kill, world units. Kill distance = distance between the two positions.';

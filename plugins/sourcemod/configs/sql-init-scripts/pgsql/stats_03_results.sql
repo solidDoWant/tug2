@@ -102,6 +102,17 @@ SELECT CASE
        END
 $f$;
 
+-- v_kills' kind: stats_kill_kind, and a bot's own death (a slay: the bot is its own killer) a suicide.
+-- stats_kill_kind can't tell that from a bot team kill, having no bot victim; it stays as it is for the
+-- per-player results, where a death with no human on either side counts for nobody whatever its kind,
+-- so changing it would only recompute every cached round for nothing.
+CREATE OR REPLACE FUNCTION stats_death_kind(p_attacker BIGINT, p_attacker_bot TEXT, p_victim BIGINT, p_victim_bot TEXT,
+                                            p_attacker_team team, p_victim_team team)
+RETURNS TEXT LANGUAGE sql IMMUTABLE AS $f$
+SELECT CASE WHEN p_attacker_bot = p_victim_bot THEN 'suicide'
+            ELSE stats_kill_kind(p_attacker, p_attacker_bot, p_victim, p_attacker_team, p_victim_team) END
+$f$;
+
 -- The given rounds' kills with the kind of death.
 CREATE OR REPLACE FUNCTION stats_round_kills(p_rounds BIGINT[])
 RETURNS TABLE (round_id BIGINT, killed_at TIMESTAMPTZ, attacker_steam_id BIGINT, victim_steam_id BIGINT,

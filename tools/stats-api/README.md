@@ -259,7 +259,7 @@ and a bot's weapons are plain arrays.
   into the next map). Votes nobody voted in are left out. Recorded since issue #113.
 - **`/maps/{map_name}`**: the `/maps` row, `recent_runs` (last 20 map runs) and
   `kill_positions` (the most recent `limit_positions`, default 2000, max 10000, v2
-  kills on the map with a recorded position). Since issue #113 also:
+  kills on the map with a recorded position and a player on either side). Since issue #113 also:
   `preference` (the vote and retention numbers again, overall and by people present:
   `all`, `1-8`, `9-16`, `17-24`, `25+`), `objective_times` (per mode and objective:
   times completed, median seconds from the first capture start to the capture, mean
@@ -276,7 +276,8 @@ and a bot's weapons are plain arrays.
   across the change to the next map, or is `null` until that map has run 3 minutes.
 - **`/rounds/{id}`**: the round plus `timeline`, every event in time order as
   `{at, type, ...}`: `kill` (kind, attacker/victim SteamID or bot name and name,
-  weapon, headshot), `objective` (kind, control point, name, team, participants),
+  weapon, headshot; since issue #123 also bots' deaths with no player on either side,
+  such as a slay (`suicide`), a fall or fire (`world`) or another bot (`team_kill`)), `objective` (kind, control point, name, team, participants),
   `counterattack_start`/`counterattack_end`, `revive` (reviver, revived, method),
   `survival_level` and, since issue #113, `capture_start`/`capture_interrupted`
   (control point, `attackers_alive`, also on objectives). Fields that don't apply are
