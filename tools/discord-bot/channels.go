@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -24,6 +25,9 @@ type messageReader interface {
 type channelSource interface {
 	messageReader
 	Readable(guildID string) ([]ReadableChannel, error)
+	// Thread finds a thread the bot may read by its ID (issue #132): threads
+	// aren't listed, as there are too many, but a link to one can be read.
+	Thread(guildID, threadID string) (ReadableChannel, error)
 	SearchMessages(ctx context.Context, guildID string, q url.Values) (*messageSearch, error)
 }
 
@@ -48,7 +52,8 @@ type DiscordChannels struct {
 	session       *discordgo.Session
 	botChannelIDs []string
 	descriptions  map[string]string
-	// refreshMember re-fetches the bot's roles before each listing (off in
+	// refreshMember re-fetches the bot's roles before each listing, and
+	// fetches a thread or channel the gateway state doesn't hold (off in
 	// tests, which have no API to call).
 	refreshMember bool
 }
@@ -113,6 +118,93 @@ func (d *DiscordChannels) Readable(guildID string) ([]ReadableChannel, error) {
 		readable = append(readable, ch)
 	}
 	return describeChannels(readable, categories, d.descriptions), nil
+}
+
+// Thread finds a thread by ID: a public or announcement thread in this guild
+// (archived ones too) whose parent text, announcement or forum channel the
+// bot can read. The bot's own question channels count as readable here: a
+// thread there is a past conversation someone pointed the bot at, e.g. for a
+// bug report. Private threads are never read.
+func (d *DiscordChannels) Thread(guildID, threadID string) (ReadableChannel, error) {
+	channel := func(id string) (*discordgo.Channel, error) {
+		if ch, err := d.session.State.Channel(id); err == nil {
+			return ch, nil
+		}
+		if !d.refreshMember {
+			return nil, discordgo.ErrStateNotFound
+		}
+		return d.session.Channel(id)
+	}
+	thread, err := channel(threadID)
+	if err != nil || thread.GuildID != guildID {
+		return ReadableChannel{}, fmt.Errorf("no readable channel or thread %q; call list_channels to see the channels you can read", threadID)
+	}
+	if !thread.IsThread() {
+		return ReadableChannel{}, fmt.Errorf("channel %q is not one you can read; call list_channels to see the ones you can", threadID)
+	}
+	parent, err := channel(thread.ParentID)
+	if err != nil {
+		return ReadableChannel{}, fmt.Errorf("thread %q: its channel isn't one you can read", threadID)
+	}
+	// A thread has no permission overwrites of its own: reading it takes the
+	// parent's View Channel and Read Message History.
+	me := d.session.State.User.ID
+	perms, err := d.session.State.UserChannelPermissions(me, parent.ID)
+	if err != nil && d.refreshMember {
+		perms, err = d.session.UserChannelPermissions(me, parent.ID) //nolint:staticcheck // falls back to the API when state is incomplete
+	}
+	if err := threadReadable(thread, parent, perms, err == nil); err != nil {
+		return ReadableChannel{}, fmt.Errorf("thread %q: %w", threadID, err)
+	}
+	return ReadableChannel{Name: thread.Name, ID: thread.ID, Category: "thread in #" + parent.Name}, nil
+}
+
+// threadReadable says whether the bot may read thread, from its parent and
+// the bot's permissions there (known says they could be worked out).
+func threadReadable(thread, parent *discordgo.Channel, perms int64, known bool) error {
+	switch {
+	case thread.Type == discordgo.ChannelTypeGuildPrivateThread:
+		return errors.New("it is a private thread, which you never read")
+	case parent.Type != discordgo.ChannelTypeGuildText && parent.Type != discordgo.ChannelTypeGuildNews && parent.Type != discordgo.ChannelTypeGuildForum:
+		return errors.New("its channel isn't one you can read")
+	case !known || perms&readPermissions != readPermissions:
+		return fmt.Errorf("the bot can't read #%s, its channel", parent.Name)
+	}
+	return nil
+}
+
+// discordLink matches a link to a channel, thread or message:
+// https://discord.com/channels/<guild>/<channel or thread>[/<message>].
+var discordLink = regexp.MustCompile(`^<?https?://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/channels/(\d+)/(\d+)(?:/(\d+))?/?>?$`)
+
+// channelRef is a read_channel or search_channels "channel": a name, an ID
+// or a link. It returns the channel or thread ID (or the name) and, for a
+// message link, the message's ID.
+func channelRef(guildID, ref string) (channel, message string, err error) {
+	ref = strings.TrimSpace(ref)
+	m := discordLink.FindStringSubmatch(ref)
+	if m == nil {
+		return ref, "", nil
+	}
+	if m[1] != guildID {
+		return "", "", errors.New("that link is to another Discord server; you can only read this one")
+	}
+	return m[2], m[3], nil
+}
+
+// resolveReadable finds what a "channel" argument names: a readable channel
+// by name or ID, or a thread by ID, either possibly given as a link. message
+// is the message a message link points at.
+func resolveReadable(src channelSource, guildID string, readable []ReadableChannel, ref string) (ch ReadableChannel, message string, err error) {
+	id, message, err := channelRef(guildID, ref)
+	if err != nil {
+		return ch, "", err
+	}
+	ch, err = resolveChannel(readable, id)
+	if err != nil && isSnowflake(id) {
+		ch, err = src.Thread(guildID, id)
+	}
+	return ch, message, err
 }
 
 // describeChannels orders channels by category then position, and attaches
@@ -211,7 +303,10 @@ func snowflakeAt(t time.Time) string {
 // text is cut to keep a single read within the context budget.
 //
 // Forwards name their source channel when it is in readable.
-func readChannel(ctx context.Context, reader messageReader, guildID string, ch ReadableChannel, readable []ReadableChannel, limit int, before, after time.Time) ([]ChannelMessage, error) {
+//
+// around, a message ID, reads the messages around that message instead (a
+// message link); before and after must then be zero.
+func readChannel(ctx context.Context, reader messageReader, guildID string, ch ReadableChannel, readable []ReadableChannel, limit int, before, after time.Time, around string) ([]ChannelMessage, error) {
 	channelName := func(id string) string {
 		for _, c := range readable {
 			if c.ID == id {
@@ -238,7 +333,10 @@ func readChannel(ctx context.Context, reader messageReader, guildID string, ch R
 		afterID = snowflakeAt(after)
 	}
 
-	msgs, err := reader.ChannelMessages(ch.ID, limit, beforeID, afterID, "", discordgo.WithContext(ctx))
+	if around != "" && (beforeID != "" || !after.IsZero()) {
+		return nil, errors.New("a message link reads the messages around that message: leave out before and after")
+	}
+	msgs, err := reader.ChannelMessages(ch.ID, limit, beforeID, afterID, around, discordgo.WithContext(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("reading #%s (does the bot have View Channel and Read Message History there?): %w", ch.Name, err)
 	}
