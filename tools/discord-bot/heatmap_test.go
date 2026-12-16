@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"image/png"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -246,6 +247,37 @@ func TestHeatmapTool(t *testing.T) {
 	if _, err := ts.Run(context.Background(), &toolContext{}, "map_heatmap", json.RawMessage(`{"map":"testmap","phase":"B"}`)); err == nil {
 		t.Error("a phase on a mode without phases was accepted")
 	}
+
+	// An incident (#150): three team kills by ID, no map. They are drawn on
+	// the layer that holds them, with kill lines.
+	tks := testHeatData(0)
+	for i := range 3 {
+		tks.Events = append(tks.Events, heatEvent{Round: 7, At: float64(100 + 20*i), Kind: evPlayerDiedOther,
+			VX: float32(100 * i), VY: 0, KX: -500, KY: 200, HasK: true, KHuman: true, Phase: -1})
+	}
+	db.heat["insurgency-test"] = tks
+	tc = &toolContext{}
+	if _, err := ts.Run(context.Background(), tc, "map_heatmap", json.RawMessage(`{"kill_ids":[11,12,13],"since":"2026-12-07 21:14:05"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if st := tc.heatmap.State; st.Show != showPlayerDeaths || !st.Lines {
+		t.Errorf("incident state %+v", st)
+	}
+	if q := db.heatQuery; !slices.Equal(q.Kills, []int64{11, 12, 13}) || q.Map != "" || !q.From.Equal(time.Date(2026, 12, 7, 21, 14, 5, 0, time.UTC)) {
+		t.Errorf("incident query %+v", q)
+	}
+	tc = &toolContext{}
+	if _, err := ts.Run(context.Background(), tc, "map_heatmap", json.RawMessage(`{"round_ids":[7],"kill_kind":"team_kill","kill_lines":false}`)); err != nil {
+		t.Fatal(err)
+	}
+	if st := tc.heatmap.State; st.Lines || db.heatQuery.KillKind != "team_kill" || !slices.Equal(db.heatQuery.Rounds, []int64{7}) {
+		t.Errorf("kill_lines false: %+v, %+v", st, db.heatQuery)
+	}
+	for _, bad := range []string{`{}`, `{"map":"x","kill_kind":"friendly"}`, `{"show":"player_deaths"}`} {
+		if _, err := ts.Run(context.Background(), &toolContext{}, "map_heatmap", json.RawMessage(bad)); err == nil {
+			t.Errorf("%s accepted", bad)
+		}
+	}
 }
 
 // checkHeatmapData records a floor plan, a layout and events as gg2_stats2
@@ -280,6 +312,13 @@ func checkHeatmapData(t *testing.T, ctx context.Context, db migratedDB) {
 		`WITH r AS (SELECT ` + key + ` AS id) INSERT INTO kills (round_id, killed_at, victim_bot_name, victim_team, victim_x, victim_y, victim_z,
 			headshot, domination, revenge, savior, offensive, defensive, damagebits, customkill)
 			SELECT id, to_timestamp(1764086720), 'Bot D', 'insurgents', 400, -20, 0, false, false, false, false, false, false, 32, 0 FROM r`,
+		// A team kill (#150): player 2 kills player 1.
+		`INSERT INTO players (steam_id) VALUES (76561198000000002) ON CONFLICT DO NOTHING`,
+		`INSERT INTO weapons (weapon_name) VALUES ('grenade_c4') ON CONFLICT DO NOTHING`,
+		`WITH r AS (SELECT ` + key + ` AS id) INSERT INTO kills (round_id, killed_at, victim_steam_id, victim_team, victim_x, victim_y, victim_z,
+			attacker_steam_id, attacker_team, attacker_x, attacker_y, attacker_z, weapon_name, headshot, domination, revenge, savior, offensive, defensive,
+			damagebits, customkill) SELECT id, to_timestamp(1764086730), 76561198000000001, 'security', -100, 50, 0, 76561198000000002, 'security', -300, 60, 0,
+			'grenade_c4', false, false, false, false, false, false, 64, 0 FROM r`,
 		`WITH r AS (SELECT ` + key + ` AS id) INSERT INTO explosions (round_id, exploded_at, explosive, thrower_bot_name, thrower_team, x, y, z)
 			SELECT id, to_timestamp(1764086650), NULL, 'Bot B', 'insurgents', 0, 0, 64 FROM r`,
 		`WITH r AS (SELECT ` + key + ` AS id) INSERT INTO objective_events (round_id, at, kind, control_point, team) SELECT id, to_timestamp(1764086680), 'captured', 0, 'security' FROM r`,
@@ -320,7 +359,7 @@ func checkHeatmapData(t *testing.T, ctx context.Context, db migratedDB) {
 	for _, e := range d.Events {
 		kinds[e.Kind]++
 	}
-	if kinds[evBotKilled] != 1 || kinds[evPlayerKilledByBot] != 1 || kinds[evExplosion] != 1 || kinds[evBotDiedOther] != 2 {
+	if kinds[evBotKilled] != 1 || kinds[evPlayerKilledByBot] != 1 || kinds[evPlayerDiedOther] != 1 || kinds[evExplosion] != 1 || kinds[evBotDiedOther] != 2 {
 		t.Errorf("events: %v", kinds)
 	}
 	for _, e := range d.Events {
@@ -349,8 +388,31 @@ func checkHeatmapData(t *testing.T, ctx context.Context, db migratedDB) {
 		t.Errorf("a map loaded but never played: %v, %+v", err, q)
 	}
 	// A player filter, and a map nobody recorded.
-	if d, err := bot.HeatmapData(ctx, "insurgency-test", heatQuery{Map: "testmap_coop", Player: 76561198000000001, From: time.Unix(0, 0), To: time.Now()}); err != nil || len(d.Events) != 2 {
+	if d, err := bot.HeatmapData(ctx, "insurgency-test", heatQuery{Map: "testmap_coop", Player: 76561198000000001, From: time.Unix(0, 0), To: time.Now()}); err != nil || len(d.Events) != 3 {
 		t.Errorf("player filter: %v, %+v", err, d)
+	}
+	// An incident (#150): the team kill by kind, then by its ID with no map, then its round.
+	all := time.Unix(0, 0)
+	tk, err := bot.HeatmapData(ctx, "insurgency-test", heatQuery{Map: "testmap_coop", KillKind: "team_kill", From: all, To: time.Now()})
+	if err != nil || len(tk.Events) != 1 || tk.Events[0].Kind != evPlayerDiedOther || !tk.Events[0].HasK || tk.Filter != "team kills" {
+		t.Fatalf("team kills: %v, %+v", err, tk)
+	}
+	var tkID, roundID int64
+	if err := game.QueryRow(ctx, `SELECT kill_id, round_id FROM kills WHERE attacker_steam_id = 76561198000000002`).Scan(&tkID, &roundID); err != nil {
+		t.Fatal(err)
+	}
+	if byID, err := bot.HeatmapData(ctx, "insurgency-test", heatQuery{Kills: []int64{tkID}, From: all, To: time.Now()}); err != nil ||
+		byID.Map != "testmap_coop" || byID.Mode != "checkpoint" || len(byID.Events) != 1 || byID.Events[0].At != 1764086730 {
+		t.Errorf("by kill ID: %v, %+v", err, byID)
+	}
+	if byRound, err := bot.HeatmapData(ctx, "insurgency-test", heatQuery{Rounds: []int64{roundID}, From: all, To: time.Now()}); err != nil || len(byRound.Events) != len(d.Events) {
+		t.Errorf("by round: %v, %d events, want %d", err, len(byRound.Events), len(d.Events))
+	}
+	if none, err := bot.HeatmapData(ctx, "insurgency-test", heatQuery{Map: "testmap_coop", Rounds: []int64{roundID + 1000}, From: all, To: time.Now()}); err != nil || len(none.Events) != 0 {
+		t.Errorf("another round: %v, %+v", err, none)
+	}
+	if _, err := bot.HeatmapData(ctx, "insurgency-test", heatQuery{Kills: []int64{tkID + 1000}, From: all, To: time.Now()}); err == nil {
+		t.Error("an unknown kill ID was drawn")
 	}
 	if _, err := bot.HeatmapData(ctx, "insurgency-test", heatQuery{Map: "nowhere", From: time.Unix(0, 0), To: time.Now()}); err == nil {
 		t.Error("an unrecorded map was found")

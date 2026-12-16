@@ -86,6 +86,7 @@ type fakeStatsDB struct {
 	stats map[string]*loadoutStats
 	// heat is what HeatmapData returns per schema.
 	heat      map[string]*heatData
+	heatQuery heatQuery // the last HeatmapData query
 	schemaErr error
 	// queryErr fails Query.
 	queryErr error
@@ -116,6 +117,7 @@ func (f *fakeStatsDB) LoadoutStats(_ context.Context, schema string, w loadoutWi
 }
 
 func (f *fakeStatsDB) HeatmapData(_ context.Context, schema string, q heatQuery) (*heatData, error) {
+	f.heatQuery = q
 	if d := f.heat[schema]; d != nil {
 		c := *d
 		return &c, nil

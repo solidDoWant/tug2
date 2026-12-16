@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -113,7 +114,21 @@ type heatQuery struct {
 	From, To time.Time
 	Player   int64  // SteamID64; 0 for everyone
 	Weapon   string // part of a weapon name; empty for all
+	// An incident (issue #150): only these rounds, only these kills, only
+	// kills of this kind (v_kills.kind: enemy, team_kill, suicide, world).
+	// Kill IDs or a kind leave only kills: no hits, explosions or bots' other
+	// deaths.
+	Rounds   []int64
+	Kills    []int64
+	KillKind string
 }
+
+// killsOnly is set when the query picks kills (by ID or kind), so the other
+// kinds of event are left out.
+func (q heatQuery) killsOnly() bool { return len(q.Kills) > 0 || q.KillKind != "" }
+
+// heatKillKinds are the kinds a kill_kind filter takes (stats_kill_kind).
+var heatKillKinds = []string{"enemy", "team_kill", "suicide", "world"}
 
 var errNoFloorPlans = errors.New("map floor plans aren't recorded on this server yet")
 
@@ -273,6 +288,11 @@ func loadHeatData(ctx context.Context, tx pgx.Tx, q heatQuery) (*heatData, error
 	if err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(q.Map) == "" && (len(q.Rounds) > 0 || len(q.Kills) > 0) {
+		if q.Map, q.Mode, err = incidentMap(ctx, tx, q, maps); err != nil {
+			return nil, err
+		}
+	}
 	name, err := matchMapName(q.Map, maps)
 	if err != nil {
 		return nil, err
@@ -333,11 +353,26 @@ func loadHeatData(ctx context.Context, tx pgx.Tx, q heatQuery) (*heatData, error
 		}
 		d.Filter += q.Weapon
 	}
+	for _, part := range incidentFilter(q) {
+		if d.Filter != "" {
+			d.Filter += ", "
+		}
+		d.Filter += part
+	}
+	rounds, killIDs := q.Rounds, q.Kills
+	if rounds == nil {
+		rounds = []int64{}
+	}
+	if killIDs == nil {
+		killIDs = []int64{}
+	}
 
 	// Kills with a human on either side; positions are recorded for every kill
 	// since positions were added. Bots' deaths with no human come after, capped
 	// on their own so they never crowd out the players' kills.
-	args := []any{name, d.Mode, q.From, q.To, q.Player, q.Weapon, maxHeatEvents + 1}
+	args := []any{name, d.Mode, q.From, q.To, q.Player, q.Weapon, maxHeatEvents + 1, rounds}
+	// Only the incident's rounds, when it names any ($8).
+	const inRounds = ` AND (cardinality($8::bigint[]) = 0 OR %[1]s.round_id = ANY($8::bigint[]))`
 	const scope = `JOIN rounds r USING (round_id) JOIN map_runs m USING (map_run_id)
 		WHERE m.map_name = $1 AND m.game_mode = $2`
 	rows, err = tx.Query(ctx, `SELECT k.round_id, extract(epoch FROM k.killed_at)::float8, k.victim_x, k.victim_y, k.victim_z,
@@ -346,8 +381,10 @@ func loadHeatData(ctx context.Context, tx pgx.Tx, q heatQuery) (*heatData, error
 		FROM kills k `+scope+` AND k.killed_at >= $3 AND k.killed_at < $4 AND k.victim_x IS NOT NULL
 		  AND num_nonnulls(k.victim_steam_id, k.attacker_steam_id) > 0
 		  AND ($5::bigint = 0 OR k.attacker_steam_id = $5::bigint OR k.victim_steam_id = $5::bigint)
-		  AND ($6::text = '' OR k.weapon_name ILIKE '%' || $6::text || '%')
-		ORDER BY k.killed_at DESC LIMIT $7::int`, args...)
+		  AND ($6::text = '' OR k.weapon_name ILIKE '%' || $6::text || '%')`+fmt.Sprintf(inRounds, "k")+`
+		  AND (cardinality($9::bigint[]) = 0 OR k.kill_id = ANY($9::bigint[]))
+		  AND ($10::text = '' OR stats_kill_kind(k.attacker_steam_id, k.attacker_bot_name, k.victim_steam_id, k.attacker_team, k.victim_team) = $10::text)
+		ORDER BY k.killed_at DESC LIMIT $7::int`, append(args, killIDs, q.KillKind)...)
 	if err != nil {
 		return nil, err
 	}
@@ -383,12 +420,13 @@ func loadHeatData(ctx context.Context, tx pgx.Tx, q heatQuery) (*heatData, error
 	d.Events = append(d.Events, kills...)
 
 	// A player filter leaves none of these: no player is involved.
-	if q.Player == 0 {
+	if q.Player == 0 && !q.killsOnly() {
 		rows, err = tx.Query(ctx, `SELECT k.round_id, extract(epoch FROM k.killed_at)::float8, k.victim_x, k.victim_y, k.victim_z
 			FROM kills k `+scope+` AND k.killed_at >= $3 AND k.killed_at < $4 AND k.victim_x IS NOT NULL
 			  AND k.victim_bot_name IS NOT NULL AND k.attacker_steam_id IS NULL
 			  AND ($5::text = '' OR k.weapon_name ILIKE '%' || $5::text || '%')
-			ORDER BY k.killed_at DESC LIMIT $6::int`, name, d.Mode, q.From, q.To, q.Weapon, maxHeatEvents+1)
+			  AND (cardinality($7::bigint[]) = 0 OR k.round_id = ANY($7::bigint[]))
+			ORDER BY k.killed_at DESC LIMIT $6::int`, name, d.Mode, q.From, q.To, q.Weapon, maxHeatEvents+1, rounds)
 		if err != nil {
 			return nil, err
 		}
@@ -405,12 +443,12 @@ func loadHeatData(ctx context.Context, tx pgx.Tx, q heatQuery) (*heatData, error
 		d.Events = append(d.Events, other...)
 	}
 
-	if haveHits {
+	if haveHits && !q.killsOnly() {
 		rows, err = tx.Query(ctx, `SELECT h.round_id, extract(epoch FROM h.hit_at)::float8, h.victim_x, h.victim_y, h.victim_z,
 				h.attacker_x, h.attacker_y, h.attacker_z, h.attacker_steam_id IS NOT NULL
 			FROM hits h `+scope+` AND h.hit_at >= $3 AND h.hit_at < $4 AND h.victim_steam_id IS NOT NULL AND h.victim_x IS NOT NULL
 			  AND ($5::bigint = 0 OR h.attacker_steam_id = $5::bigint OR h.victim_steam_id = $5::bigint)
-			  AND ($6::text = '' OR h.weapon_name ILIKE '%' || $6::text || '%')
+			  AND ($6::text = '' OR h.weapon_name ILIKE '%' || $6::text || '%')`+fmt.Sprintf(inRounds, "h")+`
 			ORDER BY h.hit_at DESC LIMIT $7::int`, args...)
 		if err != nil {
 			return nil, err
@@ -435,11 +473,11 @@ func loadHeatData(ctx context.Context, tx pgx.Tx, q heatQuery) (*heatData, error
 		d.Events = append(d.Events, hits...)
 	}
 
-	if haveExplosions {
+	if haveExplosions && !q.killsOnly() {
 		rows, err = tx.Query(ctx, `SELECT x.round_id, extract(epoch FROM x.exploded_at)::float8, x.x, x.y, x.z, x.thrower_steam_id IS NOT NULL
 			FROM explosions x `+scope+` AND x.exploded_at >= $3 AND x.exploded_at < $4
 			  AND ($5::bigint = 0 OR x.thrower_steam_id = $5::bigint)
-			  AND ($6::text = '' OR x.explosive ILIKE '%' || $6::text || '%')
+			  AND ($6::text = '' OR x.explosive ILIKE '%' || $6::text || '%')`+fmt.Sprintf(inRounds, "x")+`
 			ORDER BY x.exploded_at DESC LIMIT $7::int`, args...)
 		if err != nil {
 			return nil, err
@@ -558,4 +596,75 @@ func loadHeatData(ctx context.Context, tx pgx.Tx, q heatQuery) (*heatData, error
 		}
 	}
 	return d, nil
+}
+
+// incidentMap is the map (and mode) the given rounds and kills were played
+// on, for a request that names them but no map. They must all be one map with
+// a recorded floor plan.
+func incidentMap(ctx context.Context, tx pgx.Tx, q heatQuery, maps []string) (string, string, error) {
+	rounds, kills := q.Rounds, q.Kills
+	if rounds == nil {
+		rounds = []int64{}
+	}
+	if kills == nil {
+		kills = []int64{}
+	}
+	rows, err := tx.Query(ctx, `SELECT DISTINCT m.map_name, m.game_mode FROM rounds r JOIN map_runs m USING (map_run_id)
+		WHERE r.round_id = ANY($1::bigint[]) OR r.round_id IN (SELECT round_id FROM kills WHERE kill_id = ANY($2::bigint[]))
+		ORDER BY 1, 2`, rounds, kills)
+	if err != nil {
+		return "", "", err
+	}
+	type mapMode struct{ Map, Mode string }
+	found, err := pgx.CollectRows(rows, pgx.RowToStructByPos[mapMode])
+	if err != nil {
+		return "", "", err
+	}
+	switch {
+	case len(found) == 0:
+		return "", "", errors.New("no recorded round or kill has those IDs")
+	case len(found) > 1:
+		names := make([]string, len(found))
+		for i, f := range found {
+			names[i] = f.Map + " (" + f.Mode + ")"
+		}
+		return "", "", fmt.Errorf("those rounds and kills were on more than one map (%s); ask for one map at a time", strings.Join(names, ", "))
+	}
+	if !slices.Contains(maps, found[0].Map) {
+		return "", "", fmt.Errorf("no floor plan is recorded for %s, where those were played", found[0].Map)
+	}
+	mode := q.Mode
+	if mode == "" {
+		mode = found[0].Mode
+	}
+	return found[0].Map, mode, nil
+}
+
+// incidentFilter describes an incident filter for the image's subtitle.
+func incidentFilter(q heatQuery) []string {
+	var out []string
+	idList := func(what string, ids []int64) string {
+		if len(ids) == 1 {
+			return fmt.Sprintf("%s %d", what, ids[0])
+		}
+		parts := make([]string, 0, 4)
+		for i, id := range ids {
+			if i == 3 {
+				parts = append(parts, fmt.Sprintf("+%d more", len(ids)-3))
+				break
+			}
+			parts = append(parts, strconv.FormatInt(id, 10))
+		}
+		return what + "s " + strings.Join(parts, ", ")
+	}
+	if len(q.Rounds) > 0 {
+		out = append(out, idList("round", q.Rounds))
+	}
+	if len(q.Kills) > 0 {
+		out = append(out, idList("kill", q.Kills))
+	}
+	if q.KillKind != "" {
+		out = append(out, strings.ReplaceAll(q.KillKind, "_", " ")+"s")
+	}
+	return out
 }

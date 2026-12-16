@@ -726,12 +726,12 @@ func parseToolTime(raw string) (time.Time, error) {
 	if raw == "" {
 		return time.Time{}, nil
 	}
-	for _, layout := range []string{time.RFC3339, "2006-01-02 15:04", "2006-01-02T15:04", "2006-01-02"} {
+	for _, layout := range []string{time.RFC3339, "2006-01-02 15:04:05", "2006-01-02T15:04:05", "2006-01-02 15:04", "2006-01-02T15:04", "2006-01-02"} {
 		if t, err := time.Parse(layout, raw); err == nil {
 			return t.UTC(), nil
 		}
 	}
-	return time.Time{}, fmt.Errorf("could not parse %q as a date (use YYYY-MM-DD or YYYY-MM-DD HH:MM, UTC)", raw)
+	return time.Time{}, fmt.Errorf("could not parse %q as a date (use YYYY-MM-DD, YYYY-MM-DD HH:MM or YYYY-MM-DD HH:MM:SS, UTC)", raw)
 }
 
 // addChannelTools offers every channel the bot can read. The definitions
