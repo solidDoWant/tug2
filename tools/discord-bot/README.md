@@ -473,12 +473,20 @@ to**, without configuration. Access is decided by Discord permissions:
 - A channel is readable when the bot has **View Channel** and **Read Message
   History** in it. Grant or revoke these on the bot's role or on the channel,
   and the change applies to the next question. No restart is needed.
-- The bot's own question channels are never read. Voice channels, forums and
-  threads aren't read either.
+- The bot's own question channels are never listed or searched. Voice
+  channels and forums aren't listed either.
 - `list_channels` gives the model the readable channels with their
   category and topic. `read_channel` reads recent messages from one of them,
   by name or ID, optionally before or after a date, and links what it cites.
   Text and embeds are both read, since changelogs are often posted by webhooks.
+- **Links and threads** (issue #132): `read_channel` and `search_channels` also take a Discord link to a
+  channel, thread or message. A message link reads the messages around that
+  message. Threads aren't listed, but a link to one (or its ID) opens it when
+  it is a **public** thread whose channel the bot can read, as above, or is
+  one of the bot's own question channels or a forum it can read, so someone
+  can point the bot at an earlier conversation or forum post, e.g. for a bug
+  report. Archived threads open too. Private threads are never read, and a
+  link to another Discord server is refused.
 - `search_channels` searches the full history of readable channels with
   Discord's own message search (the app's search box), newest, oldest or most
   relevant first, 25 matches a page. `read_channel` only pages back from a

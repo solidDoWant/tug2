@@ -56,7 +56,7 @@ func TestReadChannelForward(t *testing.T) {
 	ts := time.Date(2026, 11, 11, 2, 0, 0, 0, time.UTC)
 	reader := &fakeReader{msgs: []*discordgo.Message{forwardOf("9", ts, "forwarded text")}}
 	got, err := readChannel(context.Background(), reader, "42", ReadableChannel{Name: "bugs", ID: "100"},
-		[]ReadableChannel{{Name: "bugs", ID: "100"}, {Name: "main-ingame", ID: "777"}}, 0, time.Time{}, time.Time{})
+		[]ReadableChannel{{Name: "bugs", ID: "100"}, {Name: "main-ingame", ID: "777"}}, 0, time.Time{}, time.Time{}, "")
 	if err != nil {
 		t.Fatal(err)
 	}

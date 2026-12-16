@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net/url"
 	"strings"
 	"testing"
@@ -13,11 +14,12 @@ import (
 type fakeReader struct {
 	msgs                []*discordgo.Message // newest first, as Discord returns them
 	gotBefore, gotAfter string
+	gotAround           string
 	gotLimit            int
 }
 
 func (f *fakeReader) ChannelMessages(channelID string, limit int, beforeID, afterID, aroundID string, options ...discordgo.RequestOption) ([]*discordgo.Message, error) {
-	f.gotLimit, f.gotBefore, f.gotAfter = limit, beforeID, afterID
+	f.gotLimit, f.gotBefore, f.gotAfter, f.gotAround = limit, beforeID, afterID, aroundID
 	if afterID != "" {
 		// Discord pages forward from "after" and returns oldest first.
 		out := append([]*discordgo.Message{}, f.msgs...)
@@ -44,7 +46,7 @@ func TestReadChannel(t *testing.T) {
 	}}
 	ch := ReadableChannel{Name: "changelog", ID: "999"}
 
-	got, err := readChannel(context.Background(), reader, "42", ch, nil, 0, time.Time{}, time.Time{})
+	got, err := readChannel(context.Background(), reader, "42", ch, nil, 0, time.Time{}, time.Time{}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,7 +58,7 @@ func TestReadChannel(t *testing.T) {
 	}
 
 	// Only "after": results come back newest first and exclude the boundary.
-	got, _ = readChannel(context.Background(), reader, "42", ch, nil, 100, time.Time{}, day(1))
+	got, _ = readChannel(context.Background(), reader, "42", ch, nil, 100, time.Time{}, day(1), "")
 	if reader.gotLimit != maxChannelRead || reader.gotAfter == "" {
 		t.Errorf("limit %d after %q", reader.gotLimit, reader.gotAfter)
 	}
@@ -65,7 +67,7 @@ func TestReadChannel(t *testing.T) {
 	}
 
 	// Both bounds: "before" is sent to Discord, "after" filters.
-	got, _ = readChannel(context.Background(), reader, "42", ch, nil, 10, day(9), day(1))
+	got, _ = readChannel(context.Background(), reader, "42", ch, nil, 10, day(9), day(1), "")
 	if reader.gotBefore != snowflakeAt(day(9)) || reader.gotAfter != "" {
 		t.Errorf("before %q after %q", reader.gotBefore, reader.gotAfter)
 	}
@@ -125,6 +127,10 @@ func testSession(t *testing.T) *discordgo.Session {
 			ParentID: parent, Position: pos, Topic: topic, PermissionOverwrites: ow}
 	}
 
+	thread := func(id, name, parent string, typ discordgo.ChannelType) *discordgo.Channel {
+		return &discordgo.Channel{ID: id, GuildID: guildID, Name: name, Type: typ, ParentID: parent}
+	}
+
 	s := &discordgo.Session{State: discordgo.NewState()}
 	s.State.User = &discordgo.User{ID: botID}
 	guild := &discordgo.Guild{
@@ -149,6 +155,14 @@ func testSession(t *testing.T) *discordgo.Session {
 			// The bot's own question channel is never offered.
 			text("400000000000000006", "ask-the-bot", "", 0, ""),
 			{ID: "400000000000000007", GuildID: guildID, Name: "Voice", Type: discordgo.ChannelTypeGuildVoice},
+			{ID: "400000000000000008", GuildID: guildID, Name: "suggestions", Type: discordgo.ChannelTypeGuildForum},
+		},
+		Threads: []*discordgo.Channel{
+			thread("500000000000000001", "crash on ministry", "400000000000000001", discordgo.ChannelTypeGuildPublicThread),
+			thread("500000000000000002", "secret", "400000000000000001", discordgo.ChannelTypeGuildPrivateThread),
+			thread("500000000000000003", "ban appeal", "400000000000000003", discordgo.ChannelTypeGuildPublicThread),
+			thread("500000000000000004", "my stats question", "400000000000000006", discordgo.ChannelTypeGuildPublicThread),
+			thread("500000000000000005", "more maps please", "400000000000000008", discordgo.ChannelTypeGuildPublicThread),
 		},
 	}
 	if err := s.State.GuildAdd(guild); err != nil {
@@ -182,6 +196,53 @@ func TestDiscordChannelsReadable(t *testing.T) {
 	}
 }
 
+// Threads open by ID when public and their channel is readable, including
+// the bot's own question channel and forums (issue #132).
+func TestDiscordChannelsThread(t *testing.T) {
+	d := &DiscordChannels{session: testSession(t), botChannelIDs: []string{"400000000000000006"}}
+	const guild = "200000000000000000"
+	for id, want := range map[string]string{
+		"500000000000000001": "thread in #general/crash on ministry",
+		"500000000000000004": "thread in #ask-the-bot/my stats question",
+		"500000000000000005": "thread in #suggestions/more maps please",
+	} {
+		if ch, err := d.Thread(guild, id); err != nil || ch.Category+"/"+ch.Name != want || ch.ID != id {
+			t.Errorf("%s -> %+v, %v", id, ch, err)
+		}
+	}
+	for id, want := range map[string]string{
+		"500000000000000002": "private thread",
+		"500000000000000003": "can't read #mod-chat",
+		"400000000000000003": "not one you can read", // a channel, not a thread
+		"599999999999999999": "no readable channel or thread",
+	} {
+		if _, err := d.Thread(guild, id); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v, want %q", id, err, want)
+		}
+	}
+	if _, err := d.Thread("299999999999999999", "500000000000000001"); err == nil {
+		t.Error("a thread read from another guild")
+	}
+}
+
+func TestChannelRef(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://discord.com/channels/42/500000000000000001":                            "500000000000000001/",
+		"<https://discord.com/channels/42/500000000000000001/600000000000000001>":       "500000000000000001/600000000000000001",
+		"https://ptb.discordapp.com/channels/42/400000000000000001/600000000000000002/": "400000000000000001/600000000000000002",
+		"#changelog": "#changelog/",
+		" 123 ":      "123/",
+	} {
+		ch, msg, err := channelRef("42", in)
+		if err != nil || ch+"/"+msg != want {
+			t.Errorf("%q -> %s/%s, %v; want %s", in, ch, msg, err, want)
+		}
+	}
+	if _, _, err := channelRef("42", "https://discord.com/channels/43/1/2"); err == nil || !strings.Contains(err.Error(), "another Discord server") {
+		t.Errorf("another guild's link: %v", err)
+	}
+}
+
 func TestResolveChannel(t *testing.T) {
 	readable := []ReadableChannel{
 		{Name: "changelog", ID: "1", Category: "Info"},
@@ -208,6 +269,7 @@ func TestResolveChannel(t *testing.T) {
 type fakeChannels struct {
 	fakeReader
 	readable []ReadableChannel
+	threads  []ReadableChannel
 	fetched  []string
 	// searched is the last search query; found is what searches return.
 	searched  url.Values
@@ -227,6 +289,15 @@ func (f *fakeChannels) SearchMessages(_ context.Context, _ string, q url.Values)
 }
 
 func (f *fakeChannels) Readable(string) ([]ReadableChannel, error) { return f.readable, nil }
+
+func (f *fakeChannels) Thread(_, id string) (ReadableChannel, error) {
+	for _, th := range f.threads {
+		if th.ID == id {
+			return th, nil
+		}
+	}
+	return ReadableChannel{}, errors.New("no readable channel or thread")
+}
 
 func (f *fakeChannels) ChannelMessages(channelID string, limit int, beforeID, afterID, aroundID string, options ...discordgo.RequestOption) ([]*discordgo.Message, error) {
 	f.fetched = append(f.fetched, channelID)
@@ -256,5 +327,34 @@ func TestChannelTools(t *testing.T) {
 	}
 	if strings.Join(src.fetched, ",") != "11" {
 		t.Errorf("fetched channels = %v, want only 11", src.fetched)
+	}
+
+	// Links (issue #132): a thread by link, a message by link (read around
+	// it), a channel by link; never another server's.
+	src.threads = []ReadableChannel{{Name: "crash on ministry", ID: "500000000000000001", Category: "thread in #changelog"}}
+	src.fetched = nil
+	for _, in := range []string{
+		`{"channel":"https://discord.com/channels/42/500000000000000001"}`,
+		`{"channel":"500000000000000001"}`,
+		`{"channel":"https://discord.com/channels/42/11/600000000000000001"}`,
+	} {
+		if _, err := ts.Run(context.Background(), tc, "read_channel", []byte(in)); err != nil {
+			t.Errorf("%s: %v", in, err)
+		}
+	}
+	if strings.Join(src.fetched, ",") != "500000000000000001,500000000000000001,11" || src.gotAround != "600000000000000001" {
+		t.Errorf("fetched %v around %q", src.fetched, src.gotAround)
+	}
+	for _, in := range []string{
+		`{"channel":"https://discord.com/channels/43/500000000000000001"}`,
+		`{"channel":"https://discord.com/channels/42/11/600000000000000001","before":"2026-11-01"}`,
+		`{"channel":"https://discord.com/channels/42/599999999999999999"}`,
+	} {
+		if _, err := ts.Run(context.Background(), tc, "read_channel", []byte(in)); err == nil {
+			t.Errorf("%s accepted", in)
+		}
+	}
+	if _, err := ts.Run(context.Background(), tc, "search_channels", []byte(`{"query":"crash","channels":["https://discord.com/channels/42/500000000000000001"]}`)); err != nil {
+		t.Errorf("searching a thread by link: %v", err)
 	}
 }
