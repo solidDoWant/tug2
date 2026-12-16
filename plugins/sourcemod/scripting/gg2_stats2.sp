@@ -167,6 +167,14 @@ bool g_cacheGone[2049];
 #define PFLAG_SPAWNZONE 0x800
 char  g_hitInflictor[MAXPLAYERS + 1][64];
 int   g_hitInflictorTick[MAXPLAYERS + 1];
+int   g_hitInflictorRef[MAXPLAYERS + 1] = { INVALID_ENT_REFERENCE, ... };   // the entity, for admin flames
+
+// Issue #121: the deaths admin actions cause (see "Admin actions" below), per target client.
+char  g_adminActTs[MAXPLAYERS + 1][64];       // the last action's acted_at, as written
+int   g_adminActTick[MAXPLAYERS + 1] = { -1, ... };
+int   g_adminFlameRef[MAXPLAYERS + 1] = { INVALID_ENT_REFERENCE, ... };   // a flame an action lit on them
+char  g_adminFlameTs[MAXPLAYERS + 1][64];     // that action's acted_at
+int   g_flameCreatedTick[2049] = { -1, ... };  // per entity index: the tick an entityflame was made
 bool  g_capDone[MAX_CP];          // the objective fell: its capping team dropping is no interruption
 int   g_capTeam = -1;             // capping team of the active objective at the last poll
 int   g_capPoint = -1;            // the active objective at the last poll
@@ -486,6 +494,8 @@ public Action Cmd_Status(int args)
 public void OnClientPutInServer(int client)
 {
     g_healthBeforeTick[client] = -1;
+    g_adminActTick[client]     = -1;
+    g_adminFlameRef[client]    = INVALID_ENT_REFERENCE;
     SDKHook(client, SDKHook_OnTakeDamage, OnTakeDamage_HealthBefore);
 }
 
@@ -2003,6 +2013,11 @@ void AppendItem(StringMap seen, const char[] item, char[] values, int maxlen)
 
 public Action Event_PlayerDeath(Event event, const char[] name, bool dontBroadcast)
 {
+    // Which admin action, if any, this death comes from; worked out for every death so a stale flame
+    // can't outlive its target.
+    char adminCause[24], adminTs[64];
+    AdminDeathCause(GetClientOfUserId(event.GetInt("userid")), adminCause, adminTs);
+
     if (!HaveRound()) return Plugin_Continue;
     int victim   = GetClientOfUserId(event.GetInt("userid"));
     int attacker = GetClientOfUserId(event.GetInt("attacker"));
@@ -2077,6 +2092,19 @@ public Action Event_PlayerDeath(Event event, const char[] name, bool dontBroadca
            (flags & 0x40) ? "true" : "false", (flags & 0x80) ? "true" : "false",
            event.GetInt("damagebits"), event.GetInt("customkill"), stance, aim, damage, yaw);
     AddRow(T_KILLS, tuple);
+
+    if (adminCause[0] != '\0' && victimHuman)
+    {
+        // After the kill row and the action's own statement in the flush, so both are there to join.
+        char stmt[700];
+        Format(stmt, sizeof(stmt),
+               " INSERT INTO admin_action_deaths (kill_id, admin_action_id, cause)"
+             ... " SELECT k.kill_id, a.admin_action_id, '%s' FROM kills k JOIN admin_actions a ON a.target_steam_id = k.victim_steam_id"
+             ... " WHERE k.round_id = (SELECT id FROM r) AND k.victim_steam_id = %s AND k.killed_at = %s AND a.acted_at = %s"
+             ... " ORDER BY k.kill_id, a.admin_action_id LIMIT 1 ON CONFLICT DO NOTHING",
+               adminCause, g_sid[victim], ts, adminTs);
+        AddStmt(stmt);
+    }
     return Plugin_Continue;
 }
 
@@ -2504,6 +2532,11 @@ public void Event_ObjectDestroyed(Event event, const char[] name, bool dontBroad
 
 public void OnEntityCreated(int entity, const char[] classname)
 {
+    if (entity >= 0 && entity <= 2048 && StrEqual(classname, "entityflame"))
+    {
+        g_flameCreatedTick[entity] = GetGameTickCount();
+        return;
+    }
     if (entity < 0 || entity > 2048 || !StrEqual(classname, "obj_weapon_cache")) return;
     g_cacheGone[entity] = false;
     SDKHook(entity, SDKHook_OnTakeDamagePost, Cache_DamagePost);
@@ -4758,6 +4791,8 @@ bool Who(int client, char[] out, int maxlen)
 void NoteInflictor(int victim, int attacker, int inflictor)
 {
     g_hitInflictor[victim][0] = '\0';
+    g_hitInflictorRef[victim] = (inflictor > MaxClients && IsValidEntity(inflictor)) ? EntIndexToEntRef(inflictor) : INVALID_ENT_REFERENCE;
+    g_hitInflictorTick[victim] = GetGameTickCount();
     if (inflictor <= MaxClients || inflictor == attacker || !IsValidEntity(inflictor)) return;
     char cls[64];
     GetEntityClassname(inflictor, cls, sizeof(cls));
@@ -5273,9 +5308,66 @@ static void CutUtf8(char[] s, int maxBytes)
     s[cut] = '\0';
 }
 
+// A death caused by an admin action is found where it happens, not guessed from times:
+//  - Slay and slap log their line and then, in the same call, kill: ForcePlayerSuicide / SlapPlayer
+//    fire player_death before control returns. A death in the tick of an action on the player is
+//    that action's ('during_action').
+//  - Ignite (IgniteEntity) makes an entityflame, puts it in the player's m_hEffectEntity, and logs
+//    right after. That flame is the action's; a death whose killing blow's inflictor is that flame
+//    is the action's ('admin_flame'). A molotov's or a spreading fire's flame (gg2_burn) is not.
+//    Igniting a player already on fire makes no new flame (the engine keeps the one they have), so
+//    their death stays with whatever lit them first.
+// TimeBomb and FireBomb go off later in funcommands' own timer without logging, so their deaths
+// can't be told from any other and aren't linked.
+// All of this was confirmed on the test server with bots (2026-12-16): sm_slay and sm_slap deaths in
+// the action's tick, sm_burn's flame made in its tick and the inflictor of the burning death, a second
+// sm_burn reusing the first flame, and players set alight by gg2_burn's spreading not linked.
+void NoteAdminAction(int target, const char[] ts)
+{
+    int tick = GetGameTickCount();
+    strcopy(g_adminActTs[target], sizeof(g_adminActTs[]), ts);
+    g_adminActTick[target] = tick;
+    int flame = GetEntPropEnt(target, Prop_Data, "m_hEffectEntity");
+    if (flame > MaxClients && flame <= 2048 && g_flameCreatedTick[flame] == tick)
+    {
+        char cls[32];
+        GetEntityClassname(flame, cls, sizeof(cls));
+        if (StrEqual(cls, "entityflame"))
+        {
+            g_adminFlameRef[target] = EntIndexToEntRef(flame);
+            strcopy(g_adminFlameTs[target], sizeof(g_adminFlameTs[]), ts);
+        }
+    }
+}
+
+// cause and ts for a death of victim: 'during_action' or 'admin_flame' and the action's acted_at, or
+// empty. Clears the victim's admin flame: it goes out with the death.
+void AdminDeathCause(int victim, char cause[24], char ts[64])
+{
+    cause[0] = '\0';
+    if (victim < 1 || victim > MaxClients) return;
+    int tick = GetGameTickCount();
+    if (g_adminActTick[victim] == tick)
+    {
+        strcopy(cause, 24, "during_action");
+        strcopy(ts, 64, g_adminActTs[victim]);
+    }
+    else if (g_adminFlameRef[victim] != INVALID_ENT_REFERENCE && g_hitInflictorTick[victim] == tick
+             && g_hitInflictorRef[victim] == g_adminFlameRef[victim])
+    {
+        strcopy(cause, 24, "admin_flame");
+        strcopy(ts, 64, g_adminFlameTs[victim]);
+    }
+    g_adminFlameRef[victim] = INVALID_ENT_REFERENCE;
+}
+
 public Action OnLogAction(Handle source, Identity ident, int client, int target, const char[] message)
 {
-    if (g_disabled || !IsHuman(target) || message[0] == '\0') return Plugin_Continue;
+    if (target < 1 || target > MaxClients || !IsClientInGame(target) || message[0] == '\0') return Plugin_Continue;
+    char ts[64];
+    Ts(GetEngineTime(), ts, sizeof(ts));
+    NoteAdminAction(target, ts);
+    if (g_disabled || !IsHuman(target)) return Plugin_Continue;
 
     char plugin[PLATFORM_MAX_PATH];
     switch (ident)
@@ -5312,8 +5404,7 @@ public Action OnLogAction(Handle source, Identity ident, int client, int target,
     strcopy(line, sizeof(line), message);
     CutUtf8(line, 512);
 
-    char ts[64], admin[24] = "NULL", qplugin[300], qaction[300], qdetails[1100], qline[1100], stmt[3072];
-    Ts(GetEngineTime(), ts, sizeof(ts));
+    char admin[24] = "NULL", qplugin[300], qaction[300], qdetails[1100], qline[1100], stmt[3072];
     if (IsHuman(client))
     {
         strcopy(admin, sizeof(admin), g_sid[client]);

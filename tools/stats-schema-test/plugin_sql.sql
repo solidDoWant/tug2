@@ -214,15 +214,20 @@ BEGIN
            (SELECT string_agg(option_index || '=' || votes, ',' ORDER BY option_index) FROM v_map_vote_tallies);
 END $$;
 
--- Issue #121 (stats_17): admin actions as gg2_stats2's OnLogAction writes them, in one more flush of the
--- round (player 12 died with no killer at 3630 and to a team kill at 3650), plus one between rounds.
--- The in-round ignite is sent twice, as a re-sent flush would: it is kept once.
+-- Issue #121 (stats_17): admin actions as gg2_stats2's OnLogAction writes them, and the death links its
+-- player_death handler adds, in one more flush of the round (player 12 died with no killer at 3630 and to
+-- a team kill at 3650), plus one action between rounds. The ignite and its link are sent twice, as a
+-- re-sent flush would: each is kept once. A link whose kill isn't there (a slap that didn't kill) adds
+-- nothing.
 BEGIN;
 INSERT INTO players (steam_id) VALUES (76561198000000011),(76561198000000012) ON CONFLICT DO NOTHING;
 INSERT INTO admin_actions (acted_at, round_id, admin_steam_id, target_steam_id, plugin, action, details, message) VALUES (to_timestamp(1764086400+3500.000), NULL, 76561198000000011, 76561198000000012, 'basecommands.smx', 'kicked', 'reason "Team killing"', '"AdminAlpha<2><STEAM_1:1:5><Security>" kicked "PlayerBeta<3><STEAM_1:0:6><>" (reason "Team killing")') ON CONFLICT DO NOTHING;
 WITH r AS (SELECT :key AS id)  INSERT INTO admin_actions (acted_at, round_id, admin_steam_id, target_steam_id, plugin, action, details, message) SELECT to_timestamp(1764086400+3625.000), id, 76561198000000011, 76561198000000012, 'funcommands.smx', 'ignited', 'seconds "20.000000"', '"AdminAlpha<2><STEAM_1:1:5><Security>" ignited "PlayerBeta<3><STEAM_1:0:6><Security>" (seconds "20.000000")' FROM r ON CONFLICT DO NOTHING;
 WITH r AS (SELECT :key AS id)  INSERT INTO admin_actions (acted_at, round_id, admin_steam_id, target_steam_id, plugin, action, details, message) SELECT to_timestamp(1764086400+3625.000), id, 76561198000000011, 76561198000000012, 'funcommands.smx', 'ignited', 'seconds "20.000000"', '"AdminAlpha<2><STEAM_1:1:5><Security>" ignited "PlayerBeta<3><STEAM_1:0:6><Security>" (seconds "20.000000")' FROM r ON CONFLICT DO NOTHING;
+WITH r AS (SELECT :key AS id)  INSERT INTO admin_action_deaths (kill_id, admin_action_id, cause) SELECT k.kill_id, a.admin_action_id, 'admin_flame' FROM kills k JOIN admin_actions a ON a.target_steam_id = k.victim_steam_id WHERE k.round_id = (SELECT id FROM r) AND k.victim_steam_id = 76561198000000012 AND k.killed_at = to_timestamp(1764086400+3630.000) AND a.acted_at = to_timestamp(1764086400+3625.000) ORDER BY k.kill_id, a.admin_action_id LIMIT 1 ON CONFLICT DO NOTHING;
+WITH r AS (SELECT :key AS id)  INSERT INTO admin_action_deaths (kill_id, admin_action_id, cause) SELECT k.kill_id, a.admin_action_id, 'admin_flame' FROM kills k JOIN admin_actions a ON a.target_steam_id = k.victim_steam_id WHERE k.round_id = (SELECT id FROM r) AND k.victim_steam_id = 76561198000000012 AND k.killed_at = to_timestamp(1764086400+3630.000) AND a.acted_at = to_timestamp(1764086400+3625.000) ORDER BY k.kill_id, a.admin_action_id LIMIT 1 ON CONFLICT DO NOTHING;
 WITH r AS (SELECT :key AS id)  INSERT INTO admin_actions (acted_at, round_id, admin_steam_id, target_steam_id, plugin, action, details, message) SELECT to_timestamp(1764086400+3649.000), id, 76561198000000011, 76561198000000012, 'playercommands.smx', 'slapped', 'damage "5"', '"AdminAlpha<2><STEAM_1:1:5><Security>" slapped "PlayerBeta<3><STEAM_1:0:6><Security>" (damage "5")' FROM r ON CONFLICT DO NOTHING;
+WITH r AS (SELECT :key AS id)  INSERT INTO admin_action_deaths (kill_id, admin_action_id, cause) SELECT k.kill_id, a.admin_action_id, 'during_action' FROM kills k JOIN admin_actions a ON a.target_steam_id = k.victim_steam_id WHERE k.round_id = (SELECT id FROM r) AND k.victim_steam_id = 76561198000000012 AND k.killed_at = to_timestamp(1764086400+3649.000) AND a.acted_at = to_timestamp(1764086400+3649.000) ORDER BY k.kill_id, a.admin_action_id LIMIT 1 ON CONFLICT DO NOTHING;
 WITH r AS (SELECT :key AS id)  INSERT INTO admin_actions (acted_at, round_id, admin_steam_id, target_steam_id, plugin, action, details, message) SELECT to_timestamp(1764086400+3690.000), id, NULL, 76561198000000011, 'playercommands.smx', 'slayed', NULL, '"Console<0><Console><Console>" slayed "AdminAlpha<2><STEAM_1:1:5><Security>"' FROM r ON CONFLICT DO NOTHING;
 COMMIT;
 
@@ -230,28 +235,22 @@ DO $$
 BEGIN
     ASSERT (SELECT count(*) FROM admin_actions) = 4, 'admin actions, the re-sent one once';
     ASSERT (SELECT map_name IS NULL AND round_id IS NULL FROM v_admin_actions WHERE action = 'kicked'), 'between rounds';
-    ASSERT (SELECT map_name IS NOT NULL AND can_kill_within = interval '22 seconds' FROM v_admin_actions WHERE action = 'ignited'), 'ignite window';
-    ASSERT (SELECT can_kill_within IS NULL FROM v_admin_actions WHERE action = 'kicked'), 'a kick can''t kill';
+    ASSERT (SELECT map_name IS NOT NULL AND game_mode IS NOT NULL FROM v_admin_actions WHERE action = 'ignited'), 'map and mode from the round';
     ASSERT (SELECT count(*) FROM v_admin_actions WHERE admin_steam_id = 76561198000000011 AND target_steam_id = 76561198000000012) = 3, 'by admin and target';
-    -- The ignite caused the death at 3630; the slap was followed by a team kill (a player killed them);
-    -- the slay had no death after it.
-    ASSERT (SELECT string_agg(action || '@' || extract(epoch FROM killed_at)::bigint - 1764086400 || ':' || kind, ',') FROM v_admin_action_deaths) = 'ignited@3630:world',
-           (SELECT string_agg(action || '@' || extract(epoch FROM killed_at)::bigint - 1764086400 || ':' || kind, ',') FROM v_admin_action_deaths);
-    ASSERT stats_admin_action_window('ignited', NULL) = interval '22 seconds', 'ignite without seconds: sm_burn''s default';
-    ASSERT stats_admin_action_window('set a FireBomb on', NULL) = interval '60 seconds'
-       AND stats_admin_action_window('set a FreezeBomb on', NULL) IS NULL, 'bomb windows';
+    ASSERT (SELECT admin_steam_id IS NULL FROM v_admin_actions WHERE action = 'slayed'), 'console';
+    ASSERT (SELECT string_agg(action || '@' || (extract(epoch FROM killed_at)::bigint - 1764086400) || ':' || cause || ':' || kind, ',') FROM v_admin_action_deaths) = 'ignited@3630:admin_flame:world',
+           (SELECT string_agg(action || '@' || (extract(epoch FROM killed_at)::bigint - 1764086400) || ':' || cause || ':' || kind, ',') FROM v_admin_action_deaths);
 END $$;
 
--- The later of two actions gets a death both could have caused: a slay just before the ignite's death.
--- An ignite whose seconds (plus 2 s) ran out before the death doesn't get it. Rolled back.
+-- A slay: the death the plugin records in the action's tick has the action's time, and is linked as
+-- during_action. Stands in with the death at 3630 in place of the ignite's link. Rolled back.
 BEGIN;
+DELETE FROM admin_action_deaths;
+WITH r AS (SELECT :key AS id)  INSERT INTO admin_actions (acted_at, round_id, admin_steam_id, target_steam_id, plugin, action, details, message) SELECT to_timestamp(1764086400+3630.000), id, NULL, 76561198000000012, 'playercommands.smx', 'slayed', NULL, '"Console<0><Console><Console>" slayed "PlayerBeta<3><STEAM_1:0:6><Security>"' FROM r ON CONFLICT DO NOTHING;
+WITH r AS (SELECT :key AS id)  INSERT INTO admin_action_deaths (kill_id, admin_action_id, cause) SELECT k.kill_id, a.admin_action_id, 'during_action' FROM kills k JOIN admin_actions a ON a.target_steam_id = k.victim_steam_id WHERE k.round_id = (SELECT id FROM r) AND k.victim_steam_id = 76561198000000012 AND k.killed_at = to_timestamp(1764086400+3630.000) AND a.acted_at = to_timestamp(1764086400+3630.000) ORDER BY k.kill_id, a.admin_action_id LIMIT 1 ON CONFLICT DO NOTHING;
 DO $$
 BEGIN
-    INSERT INTO admin_actions (acted_at, round_id, admin_steam_id, target_steam_id, plugin, action, details, message)
-    VALUES (to_timestamp(1764086400+3629.500), NULL, NULL, 76561198000000012, 'playercommands.smx', 'slayed', NULL, 'slay');
-    ASSERT (SELECT string_agg(action, ',') FROM v_admin_action_deaths) = 'slayed', 'the later action gets the death';
-    DELETE FROM admin_actions WHERE message = 'slay';
-    UPDATE admin_actions SET details = 'seconds "2.000000"' WHERE action = 'ignited';
-    ASSERT NOT EXISTS (SELECT 1 FROM v_admin_action_deaths), 'a 2 s ignite (4 s window) 5 s before the death';
+    ASSERT (SELECT action || ':' || cause || ':' || (admin_steam_id IS NULL) FROM v_admin_action_deaths) = 'slayed:during_action:true',
+           (SELECT string_agg(action || ':' || cause, ',') FROM v_admin_action_deaths);
 END $$;
 ROLLBACK;

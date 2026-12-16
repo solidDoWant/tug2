@@ -8,8 +8,10 @@
 -- admin menu, so the verb ("slayed", "ignited") is the action. gg2_stats2 writes the rows.
 --
 -- A death these actions cause has no player killer: it is a 'world' death or a 'suicide' in v_kills.
--- v_admin_action_deaths links such a death to the action behind it, so admin deaths can be told
--- apart from other ones.
+-- gg2_stats2 links it to the action where it happens (admin_action_deaths): a slay or slap kills in
+-- the same call that logs it, and an ignite's own flame is the inflictor of the burning death. So
+-- admin deaths can be told apart from other ones exactly. TimeBomb and FireBomb deaths can't be (they
+-- go off later without logging) and aren't linked.
 --
 -- Comments are in this file.
 -- =====================================================
@@ -30,54 +32,33 @@ CREATE TABLE IF NOT EXISTS admin_actions (
 CREATE INDEX IF NOT EXISTS idx_admin_actions_admin ON admin_actions (admin_steam_id, acted_at) WHERE admin_steam_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_admin_actions_round ON admin_actions (round_id) WHERE round_id IS NOT NULL;
 
--- How long after an action a death without a player killer is put down to it, or NULL for an action
--- that can't kill. Slay kills at once and a slap's damage lands at once; an ignite burns for the
--- seconds it was given (sm_burn's default is 20); a TimeBomb or FireBomb goes off after a countdown
--- (10 seconds by default) and a FireBomb then burns. The margins cover the server's frame timing.
-CREATE OR REPLACE FUNCTION stats_admin_action_window(p_action TEXT, p_details TEXT)
-RETURNS INTERVAL LANGUAGE sql IMMUTABLE AS $f$
-SELECT CASE
-           WHEN p_action IN ('slayed', 'slapped') THEN interval '2 seconds'
-           WHEN p_action = 'ignited' THEN make_interval(secs =>
-               coalesce(substring(p_details FROM 'seconds "([0-9]+(\.[0-9]+)?)"')::double precision, 20) + 2)
-           WHEN p_action IN ('set a TimeBomb on', 'set a FireBomb on') THEN interval '60 seconds'
-       END
-$f$;
+-- The deaths admin actions caused, as gg2_stats2 saw them happen.
+CREATE TABLE IF NOT EXISTS admin_action_deaths (
+    kill_id         BIGINT PRIMARY KEY REFERENCES kills,
+    admin_action_id BIGINT NOT NULL REFERENCES admin_actions,
+    cause           TEXT NOT NULL CHECK (cause IN ('during_action', 'admin_flame'))
+);
+CREATE INDEX IF NOT EXISTS idx_admin_action_deaths_action ON admin_action_deaths (admin_action_id);
 
 -- What the bot and stats tools read: the actions without the raw log line (which repeats names and
 -- SteamIDs), with the map and mode of the round.
 CREATE OR REPLACE VIEW v_admin_actions AS
 SELECT a.admin_action_id, a.acted_at, a.round_id, mr.map_name, mr.game_mode,
-       a.admin_steam_id, a.target_steam_id, a.plugin, a.action, a.details,
-       stats_admin_action_window(a.action, a.details) AS can_kill_within
+       a.admin_steam_id, a.target_steam_id, a.plugin, a.action, a.details
 FROM admin_actions a
 LEFT JOIN rounds r USING (round_id)
 LEFT JOIN map_runs mr ON mr.map_run_id = r.map_run_id;
 
--- Each action's target's first death after it, when that death had no player killer ('world' or
--- 'suicide') and came within the action's window. When two actions on the player could have caused
--- the same death (an ignite, then a slay), the later one gets it.
+-- Each admin-caused death with its action and kill.
 CREATE OR REPLACE VIEW v_admin_action_deaths AS
-SELECT a.admin_action_id, k.kill_id, k.round_id, k.killed_at, a.acted_at,
-       a.admin_steam_id, a.target_steam_id AS victim_steam_id, a.action, a.details,
-       k.weapon_name, stats_kill_kind(k.attacker_steam_id, k.attacker_bot_name, k.victim_steam_id,
-                                      k.attacker_team, k.victim_team) AS kind
-FROM admin_actions a
-CROSS JOIN LATERAL (
-    SELECT * FROM kills k
-    WHERE k.victim_steam_id = a.target_steam_id AND k.killed_at >= a.acted_at
-    ORDER BY k.killed_at LIMIT 1
-) k
-WHERE k.killed_at <= a.acted_at + stats_admin_action_window(a.action, a.details)
-  AND stats_kill_kind(k.attacker_steam_id, k.attacker_bot_name, k.victim_steam_id,
-                      k.attacker_team, k.victim_team) IN ('world', 'suicide')
-  AND NOT EXISTS (
-      SELECT 1 FROM admin_actions b
-      WHERE b.target_steam_id = a.target_steam_id AND b.acted_at > a.acted_at AND b.acted_at <= k.killed_at
-        AND stats_admin_action_window(b.action, b.details) IS NOT NULL
-        AND k.killed_at <= b.acted_at + stats_admin_action_window(b.action, b.details));
+SELECT d.admin_action_id, d.kill_id, k.round_id, k.killed_at, a.acted_at, d.cause,
+       a.admin_steam_id, a.target_steam_id AS victim_steam_id, a.action, a.details, k.weapon_name,
+       stats_kill_kind(k.attacker_steam_id, k.attacker_bot_name, k.victim_steam_id, k.attacker_team, k.victim_team) AS kind
+FROM admin_action_deaths d
+JOIN admin_actions a USING (admin_action_id)
+JOIN kills k USING (kill_id);
 
-COMMENT ON TABLE admin_actions IS 'Actions plugins logged against a human player with LogAction: admin commands and admin-menu actions such as slay, ignite (sm_burn), slap, kick, ban, mute, gag and rename. One row per target. Read v_admin_actions; v_admin_action_deaths links the deaths they caused.';
+COMMENT ON TABLE admin_actions IS 'Actions plugins logged against a human player with LogAction: admin commands and admin-menu actions such as slay, ignite (sm_burn), slap, kick, ban, mute, gag and rename. One row per target. Read v_admin_actions; v_admin_action_deaths has the deaths they caused.';
 COMMENT ON COLUMN admin_actions.admin_action_id IS 'Row id.';
 COMMENT ON COLUMN admin_actions.acted_at IS 'When it was logged.';
 COMMENT ON COLUMN admin_actions.round_id IS 'rounds: the round then. NULL between rounds.';
@@ -88,7 +69,10 @@ COMMENT ON COLUMN admin_actions.action IS 'The verb as logged: slayed, slapped, 
 COMMENT ON COLUMN admin_actions.details IS 'What the line says after the target, without the parentheses: seconds "20.000000" for an ignite, damage "5" for a slap, reason "..." for a kick, to "name" for a rename. NULL if nothing.';
 COMMENT ON COLUMN admin_actions.message IS 'The line as logged, up to 512 bytes, with the players'' names and SteamIDs.';
 
-COMMENT ON FUNCTION stats_admin_action_window(TEXT, TEXT) IS 'How long after an action a death without a player killer is put down to it (slay and slap 2 s, ignite its seconds + 2 s, TimeBomb and FireBomb 60 s), or NULL for an action that cannot kill.';
+COMMENT ON TABLE admin_action_deaths IS 'Deaths admin actions caused, linked by gg2_stats2 as they happened: one row per death. Read v_admin_action_deaths.';
+COMMENT ON COLUMN admin_action_deaths.kill_id IS 'kills: the death.';
+COMMENT ON COLUMN admin_action_deaths.admin_action_id IS 'admin_actions: the action that caused it.';
+COMMENT ON COLUMN admin_action_deaths.cause IS 'during_action: the player died inside the action itself (slay, a slap''s damage). admin_flame: they burned to death from the flame an ignite lit on them.';
 
 COMMENT ON VIEW v_admin_actions IS 'admin_actions with the map and mode of the round, without the raw log line. Count by admin_steam_id, target_steam_id and action for how often an admin did something to a player.';
 COMMENT ON COLUMN v_admin_actions.admin_action_id IS 'admin_actions row id.';
@@ -101,17 +85,17 @@ COMMENT ON COLUMN v_admin_actions.target_steam_id IS 'players: who it was done t
 COMMENT ON COLUMN v_admin_actions.plugin IS 'The plugin that logged it, or core.';
 COMMENT ON COLUMN v_admin_actions.action IS 'The verb as logged: slayed, slapped, ignited (sm_burn), set a FireBomb on, set a TimeBomb on, froze, kicked, muted, gagged, renamed, ... NULL if the line names fewer than two players.';
 COMMENT ON COLUMN v_admin_actions.details IS 'What the line says after the target: seconds "20.000000" for an ignite, damage "5" for a slap, reason "..." for a kick. NULL if nothing.';
-COMMENT ON COLUMN v_admin_actions.can_kill_within IS 'stats_admin_action_window: how long after it a death without a player killer counts as caused by it. NULL if it can''t kill.';
 
-COMMENT ON VIEW v_admin_action_deaths IS 'Deaths caused by admin actions: an action''s target''s first death after it, if no player killed them (kind world or suicide) and it came within the action''s window (stats_admin_action_window). If two actions could have caused it, the later one. Leave these kill_ids out to separate other world deaths from admin ones.';
+COMMENT ON VIEW v_admin_action_deaths IS 'Deaths caused by admin actions (slay, slap, ignite), as gg2_stats2 saw them happen; one row per death. Exact: a death is here only if the action itself killed (cause during_action) or the action''s own flame did (admin_flame), never from timing alone. TimeBomb and FireBomb deaths are not linked. Leave these kill_ids out to separate other world deaths and suicides from admin ones.';
 COMMENT ON COLUMN v_admin_action_deaths.admin_action_id IS 'admin_actions: the action.';
 COMMENT ON COLUMN v_admin_action_deaths.kill_id IS 'kills: the death.';
 COMMENT ON COLUMN v_admin_action_deaths.round_id IS 'rounds: the round of the death.';
 COMMENT ON COLUMN v_admin_action_deaths.killed_at IS 'When they died.';
-COMMENT ON COLUMN v_admin_action_deaths.acted_at IS 'When the action was logged.';
+COMMENT ON COLUMN v_admin_action_deaths.acted_at IS 'When the action was logged (for an ignite, the burning death comes later).';
+COMMENT ON COLUMN v_admin_action_deaths.cause IS 'during_action (died inside the action: slay, slap) or admin_flame (burned by the ignite''s flame).';
 COMMENT ON COLUMN v_admin_action_deaths.admin_steam_id IS 'players: who the action is from. NULL for the server console or RCON.';
 COMMENT ON COLUMN v_admin_action_deaths.victim_steam_id IS 'players: who died.';
-COMMENT ON COLUMN v_admin_action_deaths.action IS 'The action''s verb (slayed, ignited, slapped, set a FireBomb on, set a TimeBomb on).';
-COMMENT ON COLUMN v_admin_action_deaths.details IS 'The action''s details (seconds "20.000000" for an ignite).';
+COMMENT ON COLUMN v_admin_action_deaths.action IS 'The action''s verb: slayed, slapped, ignited, or another plugin''s verb for an action that killed outright.';
+COMMENT ON COLUMN v_admin_action_deaths.details IS 'The action''s details (seconds "20.000000" for an ignite, damage "500" for a slap).';
 COMMENT ON COLUMN v_admin_action_deaths.weapon_name IS 'weapons: what the kill was put down to (entityflame for fire). NULL if none.';
 COMMENT ON COLUMN v_admin_action_deaths.kind IS 'world or suicide (a slay is a suicide).';
