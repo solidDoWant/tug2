@@ -37,6 +37,9 @@ int      g_PlayerTKTimestamps[MAXPLAYERS + 1][3];
 // Stores the client index of the attacker who most recently teamkilled each player.
 // Array contents: [victim index] = attacker client index (used for the forgive command)
 int      g_PlayerLastAttacker[MAXPLAYERS + 1];
+// [victim index] = true when that last team kill was by a player with amnesty. It added no TK
+// timestamp, so forgiving it records the forgive but has no timestamp to pop (issue #115).
+bool     g_PlayerLastAttackerAmnesty[MAXPLAYERS + 1];
 int      EMPTY_TK_TIMESTAMPS[3] = { 0, 0, 0 };
 // Time window in seconds for counting teamkills (e.g., 3 TKs within this period triggers auto-ban)
 // This is different from g_cvarBanTime which controls how long the ban lasts
@@ -389,6 +392,15 @@ public void OnClientDisconnect(int client)
     if (IsFakeClient(client)) return;
 
     ResetPlayerTKData(client);
+    // Nobody can forgive a player who has left: the slot may be reused by someone else before the
+    // victim types !forgive. A normal TK was also guarded by the attacker's (now cleared) TK
+    // timestamps, but an amnesty TK has none.
+    for (int victim = 1; victim <= MaxClients; victim++)
+    {
+        if (g_PlayerLastAttacker[victim] != client) continue;
+        g_PlayerLastAttacker[victim]        = 0;
+        g_PlayerLastAttackerAmnesty[victim] = false;
+    }
 
     // Clear tracking data for this client slot
     g_ConnectedSteamIDs[client][0]     = '\0';
@@ -407,12 +419,27 @@ public Action Cmd_Forgive(int client, int args)
         return Plugin_Handled;
     }
 
-    LogMessage("[GG TK_AUTO_BAN] %N forgave %N, popping last entry in tk timer", client, attacker);
-    g_PlayerLastAttacker[client] = 0;
+    bool amnesty                        = g_PlayerLastAttackerAmnesty[client];
+    g_PlayerLastAttacker[client]        = 0;
+    g_PlayerLastAttackerAmnesty[client] = false;
+
+    // A team kill by a player with amnesty counted towards no ban, so there is no TK timestamp to
+    // clear, but the forgive is still recorded: without it an amnesty player's forgive rate in the
+    // stats only ever fell (issue #115).
+    bool forgiven = false;
+    if (amnesty)
+    {
+        LogMessage("[GG TK_AUTO_BAN] %N forgave %N (amnesty)", client, attacker);
+        forgiven = true;
+        UpdateTKForgivenInDB(attacker, client);
+    }
+    else
+    {
+        LogMessage("[GG TK_AUTO_BAN] %N forgave %N, popping last entry in tk timer", client, attacker);
+    }
 
     // Find and clear the most recent TK timestamp
-    bool forgiven                = false;
-    for (int i = 2; i >= 0; i--)
+    for (int i = 2; i >= 0 && !amnesty; i--)
     {
         if (g_PlayerTKTimestamps[attacker][i] == 0) continue;
 
@@ -449,8 +476,9 @@ public bool IsValidPlayer(int client)
 
 void ResetPlayerTKData(int client)
 {
-    g_PlayerTKTimestamps[client] = EMPTY_TK_TIMESTAMPS;
-    g_PlayerLastAttacker[client] = 0;
+    g_PlayerTKTimestamps[client]        = EMPTY_TK_TIMESTAMPS;
+    g_PlayerLastAttacker[client]        = 0;
+    g_PlayerLastAttackerAmnesty[client] = false;
 }
 
 void RecordTeamKill(int client, int victim)
@@ -592,6 +620,10 @@ public Action Event_PlayerDeath(Event event, const char[] name, bool dontBroadca
         Format(amnesty_attacker, sizeof(amnesty_attacker), "%N", attacker);
         CPrintToChat(victim, "%T", "teamkiller_has_amnesty", victim, amnesty_attacker);
 
+        // No ban follows, but the victim can still forgive it (issue #115).
+        g_PlayerLastAttacker[victim]        = attacker;
+        g_PlayerLastAttackerAmnesty[victim] = true;
+
         // The VICTIM goes in the message, not the attacker. send_to_discord already prefixes the
         // line with the name of the client passed as its first argument - "<attacker>: <message>" -
         // so naming the attacker again here printed them on both sides of the TK:
@@ -610,6 +642,7 @@ public Action Event_PlayerDeath(Event event, const char[] name, bool dontBroadca
     send_to_discord(attacker, d_message);
 
     RecordTeamKill(attacker, victim);
+    g_PlayerLastAttackerAmnesty[victim] = false;
     if (!ShouldTriggerAutoBan(attacker))
     {
         int tk_count = CountRecentTKs(attacker);
