@@ -119,6 +119,8 @@ int      g_EquippedGearOffset;
 // CBaseCombatWeapon::GetSlot. The whole point of this variant: the authoritative slot number for a
 // weapon, whatever the theater called it, rather than guessing from which bucket it was found in.
 Handle   g_hGetSlot = null;
+// CINSPlayer::Resupply(bool force), from tug2.games: force skips the zone and resupply-delay checks.
+Handle   g_hResupply = null;
 
 // Set once GetSlot is known good. Without it a save cannot record slots, and a loadout saved with
 // every weapon claiming slot 0 would be worse than no loadout at all, so saving is refused instead.
@@ -234,6 +236,27 @@ char     g_PendingLoadName[MAXPLAYERS + 1][MAX_LOADOUT_NAME + 1];
 char     g_PendingLoadCode[MAXPLAYERS + 1][MAX_LOADOUT_CODE_LENGTH + 1];
 // Same settle delay as the class-pick auto-load, so the spawn has finished before anything is bought.
 #define PENDING_LOAD_DELAY  1.0
+// A held load also waits until the player can resupply (issue #145). The buys only edit the
+// purchase list; the kit is handed over by inventory_resupply -> CINSPlayer::Resupply(false), which
+// gives nothing unless CINSPlayer::CanOpenInventoryMenu() - m_iPlayerFlags 0x80 (resupply allowed)
+// or 0x800 (in a spawn zone), read off server_srv.so. A respawn outside one (a counterattack's)
+// used to buy into the list and leave the player with the kit they spawned with.
+#define PFLAG_RESUPPLY      0x80
+#define PFLAG_SPAWNZONE     0x800
+// How often a held load checks whether its player can take it.
+#define PENDING_POLL        0.5
+float    g_SpawnTime[MAXPLAYERS + 1];
+// The player has been told the load waits for a resupply point (once per held load).
+bool     g_PendingZoneTold[MAXPLAYERS + 1];
+// The held load was typed while dead. It is applied on the respawn (or a medic's revive) wherever the
+// player is, handed over with CINSPlayer::Resupply(true) - the force skips CanOpenInventoryMenu and
+// the resupply delay. Everything else Resupply does is a normal resupply's: it counts toward the
+// coop resupply-delay penalty, and it tops health up to full only when the player spawned over 60 s
+// ago (player+0x1bd0, set in CINSPlayer::Spawn), which a load a second after a respawn or revive
+// never is. A load typed while alive away from a resupply point still waits for one.
+bool     g_PendingFromDeath[MAXPLAYERS + 1];
+// Set while the load being applied is such a one: ApplyLoadout forces its resupply.
+bool     g_ForceResupply[MAXPLAYERS + 1];
 
 // Game limits. Upper bounds only - the real counts come from the send table at runtime
 // (GetEntPropArraySize), which is what stops this plugin inheriting the original's two short
@@ -340,6 +363,8 @@ public void OnPluginStart()
     // Hook events
     HookEvent("player_pick_squad", Event_PlayerPickSquad);
     HookEvent("player_spawn", Event_PlayerSpawn);
+    // Not TIMER_FLAG_NO_MAPCHANGE: one timer for the plugin's life, across map changes.
+    CreateTimer(PENDING_POLL, Timer_PendingLoads, _, TIMER_REPEAT);
 
     g_ClassByHandle = new StringMap();
 
@@ -349,6 +374,7 @@ public void OnPluginStart()
         SetFailState("Failed to find m_EquippedGear offset!");
 
     SetupGetSlot();
+    SetupResupply();
     SetupInventoryOffset();
 
     // Get supply token base convar
@@ -373,6 +399,27 @@ public void OnPluginStart()
 // A missing offset is not fatal. Everything except saving still works, including loading loadouts
 // that were saved while it was available, so the plugin stays up and refuses only the one operation
 // it cannot do correctly.
+// Without it, a load typed while dead waits for a resupply point like any other.
+void SetupResupply()
+{
+    Handle gameConfig = LoadGameConfigFile("tug2.games");
+    if (gameConfig == null)
+    {
+        LogError("Missing gamedata file \"tug2.games\" - loads typed while dead wait for a resupply point");
+        return;
+    }
+    StartPrepSDKCall(SDKCall_Player);
+    if (PrepSDKCall_SetFromConf(gameConfig, SDKConf_Signature, "CINSPlayer::Resupply"))
+    {
+        PrepSDKCall_AddParameter(SDKType_Bool, SDKPass_Plain);
+        PrepSDKCall_SetReturnInfo(SDKType_Bool, SDKPass_Plain);
+        g_hResupply = EndPrepSDKCall();
+    }
+    delete gameConfig;
+    if (g_hResupply == null)
+        LogError("Failed to prepare CINSPlayer::Resupply - loads typed while dead wait for a resupply point");
+}
+
 void SetupGetSlot()
 {
     Handle gameConfig = LoadGameConfigFile("insurgency.games");
@@ -495,6 +542,11 @@ public void OnClientAuthorized(int client, const char[] auth)
     g_OverwriteConfirmed[client]    = false;
     g_PendingLoad[client]           = false;
     g_PendingLoadName[client][0]    = '\0';
+    g_PendingLoadCode[client][0]    = '\0';
+    g_PendingZoneTold[client]       = false;
+    g_PendingFromDeath[client]      = false;
+    g_ForceResupply[client]         = false;
+    g_SpawnTime[client]             = 0.0;
 
     // Update last_seen_at
     if (g_Database != null)
@@ -515,6 +567,10 @@ public void OnClientDisconnect(int client)
     g_PendingLoad[client]           = false;
     g_PendingLoadName[client][0]    = '\0';
     g_PendingLoadCode[client][0]    = '\0';
+    g_PendingZoneTold[client]       = false;
+    g_PendingFromDeath[client]      = false;
+    g_ForceResupply[client]         = false;
+    g_SpawnTime[client]             = 0.0;
 }
 
 // =====================================================
@@ -622,18 +678,43 @@ public Action Timer_AutoLoadLoadout(Handle timer, int userid)
 public void Event_PlayerSpawn(Event event, const char[] name, bool dontBroadcast)
 {
     int client = GetClientOfUserId(event.GetInt("userid"));
-    if (client < 1 || IsFakeClient(client) || !g_PendingLoad[client]) return;
-
-    CreateTimer(PENDING_LOAD_DELAY, Timer_PendingLoad, GetClientUserId(client), TIMER_FLAG_NO_MAPCHANGE);
+    if (client < 1 || IsFakeClient(client)) return;
+    g_SpawnTime[client] = GetGameTime();
 }
 
-public Action Timer_PendingLoad(Handle timer, int userid)
+// Whether the game will hand over a bought kit now: see PFLAG_RESUPPLY.
+bool CanResupplyHere(int client)
 {
-    int client = GetClientOfUserId(userid);
-    if (client < 1 || !IsClientInGame(client) || !g_PendingLoad[client]) return Plugin_Handled;
-    // Died again inside the delay: keep it for the spawn after.
-    if (!IsPlayerAlive(client)) return Plugin_Handled;
+    return (GetEntProp(client, Prop_Send, "m_iPlayerFlags") & (PFLAG_RESUPPLY | PFLAG_SPAWNZONE)) != 0;
+}
 
+// Applies each held load once its player is alive, has been for PENDING_LOAD_DELAY, and can
+// resupply where they stand. A player who died again keeps it for the spawn after; one alive but
+// away from a resupply point is told once and keeps it until they reach one.
+public Action Timer_PendingLoads(Handle timer)
+{
+    float now = GetGameTime();
+    for (int client = 1; client <= MaxClients; client++)
+    {
+        if (!g_PendingLoad[client] || !IsClientInGame(client) || !IsPlayerAlive(client)) continue;
+        if (now - g_SpawnTime[client] < PENDING_LOAD_DELAY) continue;
+        bool force = g_PendingFromDeath[client] && g_hResupply != null;
+        if (!force && !CanResupplyHere(client))
+        {
+            if (!g_PendingZoneTold[client])
+            {
+                g_PendingZoneTold[client] = true;
+                CPrintToChat(client, "{olivedrab}[Loadout]{default} Your loadout will load when you reach a resupply point.");
+            }
+            continue;
+        }
+        ApplyPendingLoad(client, force);
+    }
+    return Plugin_Continue;
+}
+
+void ApplyPendingLoad(int client, bool force)
+{
     char pending[MAX_LOADOUT_NAME + 1];
     char pendingCode[MAX_LOADOUT_CODE_LENGTH + 1];
     strcopy(pending, sizeof(pending), g_PendingLoadName[client]);
@@ -641,6 +722,10 @@ public Action Timer_PendingLoad(Handle timer, int userid)
     g_PendingLoad[client]        = false;
     g_PendingLoadName[client][0] = '\0';
     g_PendingLoadCode[client][0] = '\0';
+    g_PendingZoneTold[client]    = false;
+    g_PendingFromDeath[client]   = false;
+    // Read by ApplyLoadout, which may run later (a named load is fetched from the database first).
+    g_ForceResupply[client]      = force;
 
     LearnPlayerClass(client);
     if (pendingCode[0] != '\0')
@@ -648,17 +733,33 @@ public Action Timer_PendingLoad(Handle timer, int userid)
     else
         LoadPlayerLoadout(client, true, pending);
     g_LastLoadTime[client] = GetGameTime();
-    return Plugin_Handled;
 }
 
 // Called once a manual load has been fetched and checked but the player is not alive to receive it.
 // code is set for a !loadcode, and then name is ignored.
+// Also for a load typed while alive away from a resupply point (issue #145), which is told so and
+// then loads when the player reaches one.
 void QueuePendingLoad(int client, const char[] name, const char[] code)
 {
     g_PendingLoad[client] = true;
     strcopy(g_PendingLoadName[client], sizeof(g_PendingLoadName[]), name);
     strcopy(g_PendingLoadCode[client], sizeof(g_PendingLoadCode[]), code);
+    g_PendingZoneTold[client] = IsPlayerAlive(client);
+    // Typed while dead, or a forced load whose player died before it ran: either way it goes on the
+    // next spawn, wherever that is.
+    g_PendingFromDeath[client] = !IsPlayerAlive(client);
+    g_ForceResupply[client]    = false;
 
+    if (IsPlayerAlive(client))
+    {
+        if (code[0] != '\0')
+            CPrintToChat(client, "{olivedrab}[Loadout]{default} You're not at a resupply point - the loadout code will load when you reach one.");
+        else if (name[0] == '\0')
+            CPrintToChat(client, "{olivedrab}[Loadout]{default} You're not at a resupply point - your class loadout will load when you reach one.");
+        else
+            CPrintToChat(client, "{olivedrab}[Loadout]{default} You're not at a resupply point - {green}%s{default} will load when you reach one.", name);
+        return;
+    }
     if (code[0] != '\0')
         CPrintToChat(client, "{olivedrab}[Loadout]{default} You're dead - the loadout code will load when you respawn.");
     else if (name[0] == '\0')
@@ -2336,6 +2437,16 @@ void ApplyLoadout(int client, LoadoutItem[] items, int count, bool showMessages,
         if (showMessages) QueuePendingLoad(client, name, code);
         return;
     }
+    // Away from a resupply point the game would take the purchases but not hand them over, and the
+    // player would keep their kit: a load they typed waits for one (issue #145). The automatic
+    // loads come at spawn, in the spawn zone.
+    bool force = g_ForceResupply[client];
+    g_ForceResupply[client] = false;
+    if (showMessages && !force && !CanResupplyHere(client))
+    {
+        QueuePendingLoad(client, name, code);
+        return;
+    }
 
     if (!TheaterItem_Ready())
     {
@@ -2514,7 +2625,11 @@ void ApplyLoadout(int client, LoadoutItem[] items, int count, bool showMessages,
         }
     }
 
-    FakeClientCommand(client, "inventory_resupply");
+    // A load typed while dead hands its kit over wherever the player respawned (see g_PendingFromDeath).
+    if (force)
+        SDKCall(g_hResupply, client, true);
+    else
+        FakeClientCommand(client, "inventory_resupply");
 
     // The buy PANEL is not refreshed here, and cannot be from the server. It caches its contents and
     // does not re-read them when the server buys on a player's behalf, so after a load the list keeps
