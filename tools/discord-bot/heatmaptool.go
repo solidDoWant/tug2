@@ -160,20 +160,33 @@ func (ts *Toolset) addHeatmapTool(cfg *Config, servers []string, db statsDB) {
 		"game_mode":    prop("string", "Game mode, e.g. checkpoint or hunt. Default: the mode the map was played in most."),
 		"steam_id":     prop("string", "Only kills, deaths, hits and explosions involving this player (SteamID64 from find_players)."),
 		"weapon":       prop("string", "Only kills and hits with weapons whose name contains this (e.g. m4a1, rpg)."),
+		// An incident (issue #150): exactly the kills an admin is looking into.
+		"round_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"},
+			"description": "Only these rounds (rounds.round_id / v_kills.round_id). With round_ids or kill_ids the map may be omitted: it is the one they were played on."},
+		"kill_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"},
+			"description": "Only these kills (v_kills.kill_id), for an incident such as a player's team kills: find their IDs with query_stats first. Draws only kills, with kill lines unless kill_lines is false."},
+		"kill_kind": enumProp("Only kills of this kind (v_kills.kind), e.g. team_kill. Draws only kills, with kill lines unless kill_lines is false.", heatKillKinds),
 	})
+	// Down to the second here, to pick out an incident.
+	props["since"] = prop("string", "Only from this UTC time, inclusive: YYYY-MM-DD, YYYY-MM-DD HH:MM or YYYY-MM-DD HH:MM:SS. Omit for all time.")
+	props["until"] = prop("string", "Only before this UTC time, exclusive (same formats as since). Defaults to now.")
 	ts.add("map_heatmap",
 		"Draw a map of where things happened in a server's games: heat over the map's floor plan, with its objectives (lettered in play order) "+
 			"and spawn zones (where players resupply). Use it for questions like where people die on a map, where bots kill players from, "+
 			"how fights go at an objective, or comparing two of those. The image is posted below your reply with buttons and menus to switch layers, "+
 			"what the heat shows and the objective phase, so keep the text short: say what stands out using the counts returned "+
 			"(busiest objectives, totals), not the colours or buttons. Maps whose floor plan isn't recorded yet can't be drawn; "+
-			"positions are only recorded since late November 2026.",
-		props, []string{"map"},
+			"positions are only recorded since late November 2026. For an admin investigation of particular kills (a team kill spree, "+
+			"a suspicious kill), pass their kill_ids (or round_ids, a kill_kind and a since/until to the second) to draw just those, with killer-to-victim lines.",
+		props, nil,
 		func(ctx context.Context, tc *toolContext, raw json.RawMessage) (any, error) {
 			var in struct {
 				Server, Map, Show, View, Phase, Weapon string
-				CompareWith                            string `json:"compare_with"`
-				KillLines                              bool   `json:"kill_lines"`
+				CompareWith                            string  `json:"compare_with"`
+				KillLines                              *bool   `json:"kill_lines"`
+				RoundIDs                               []int64 `json:"round_ids"`
+				KillIDs                                []int64 `json:"kill_ids"`
+				KillKind                               string  `json:"kill_kind"`
 				Contours                               bool
 				GameMode                               string `json:"game_mode"`
 				SteamID                                string `json:"steam_id"`
@@ -187,7 +200,23 @@ func (ts *Toolset) addHeatmapTool(cfg *Config, servers []string, db statsDB) {
 				return nil, fmt.Errorf("unknown server %q", in.Server)
 			}
 			schema := cfg.Servers[server].StatsDBSchema
-			st := heatState{Obj: true, Spawn: true, Rings: true, Lines: in.KillLines, Contours: in.Contours, View: viewHeat}
+			if strings.TrimSpace(in.Map) == "" && len(in.RoundIDs) == 0 && len(in.KillIDs) == 0 {
+				return nil, fmt.Errorf("name a map (or give round_ids or kill_ids)")
+			}
+			if in.KillKind != "" && !slices.Contains(heatKillKinds, in.KillKind) {
+				return nil, fmt.Errorf("kill_kind is one of %s", strings.Join(heatKillKinds, ", "))
+			}
+			if len(in.RoundIDs) > 100 || len(in.KillIDs) > 500 {
+				return nil, fmt.Errorf("at most 100 round_ids and 500 kill_ids")
+			}
+			q := heatQuery{Map: in.Map, Mode: strings.TrimSpace(in.GameMode), Weapon: strings.TrimSpace(in.Weapon),
+				Rounds: in.RoundIDs, Kills: in.KillIDs, KillKind: in.KillKind}
+			// Picked kills get their killer-to-victim lines unless asked not to.
+			lines := q.killsOnly()
+			if in.KillLines != nil {
+				lines = *in.KillLines
+			}
+			st := heatState{Obj: true, Spawn: true, Rings: true, Lines: lines, Contours: in.Contours, View: viewHeat}
 			var err error
 			if st.Show, err = parseShow(in.Show, showBotsKilled); err != nil {
 				return nil, err
@@ -201,7 +230,6 @@ func (ts *Toolset) addHeatmapTool(cfg *Config, servers []string, db statsDB) {
 			if st.Phase, err = parsePhase(in.Phase); err != nil {
 				return nil, err
 			}
-			q := heatQuery{Map: in.Map, Mode: strings.TrimSpace(in.GameMode), Weapon: strings.TrimSpace(in.Weapon)}
 			if q.From, q.To, err = heatWindow(in.periodInput, time.Now().UTC()); err != nil {
 				return nil, err
 			}
@@ -216,6 +244,10 @@ func (ts *Toolset) addHeatmapTool(cfg *Config, servers []string, db statsDB) {
 				return nil, err
 			}
 			d.Server = server
+			// With an incident and no show asked for, show the layer that holds its events.
+			if in.Show == "" && (q.killsOnly() || len(q.Rounds) > 0) {
+				st.Show = busiestShow(d, st)
+			}
 			if st.Phase != "" && st.Phase != "!" && !d.Phased {
 				return nil, fmt.Errorf("objective phases are only known in checkpoint, and %s was played in %s", d.Map, d.Mode)
 			}
@@ -227,6 +259,17 @@ func (ts *Toolset) addHeatmapTool(cfg *Config, servers []string, db statsDB) {
 			tc.heatmap = &heatmapReply{ID: id, PNG: img, State: st}
 			return heatSummary(d, st), nil
 		})
+}
+
+// busiestShow is the show with the most of d's events (the first of equals).
+func busiestShow(d *heatData, st heatState) heatShow {
+	best, bestN := st.Show, -1
+	for _, s := range heatShows {
+		if n := len(d.selected(st, s)); n > bestN {
+			best, bestN = s, n
+		}
+	}
+	return best
 }
 
 // heatSummary is what the model gets back: totals and the busiest
