@@ -191,3 +191,29 @@ func TestStartsWithName(t *testing.T) {
 		}
 	}
 }
+
+// cleanMessageText removes the mentions that address the bot, and only those:
+// "@tug-bot" in a player name stays (issue #131).
+func TestCleanMessageText(t *testing.T) {
+	// replaceMentions stands in for discordgo turning mentions into names.
+	replace := func(s string) string {
+		s = strings.ReplaceAll(s, "<@100>", "@SomeUser")
+		s = strings.ReplaceAll(s, "<@&700>", "@Admins")
+		return strings.ReplaceAll(s, "<@900>", "@tug-bot") // must never be reached
+	}
+	for _, c := range []struct{ in, want string }{
+		{"<@900> stats for [TAG]@tug-bot[X]", "stats for [TAG]@tug-bot[X]"},
+		{"<@!900> my stats", "my stats"},
+		{"<@&800> stats for @tug-bot", "stats for @tug-bot"}, // the bot's own role
+		{"@tug-bot stats for [TAG]@tug-bot[X]", "stats for [TAG]@tug-bot[X]"}, // pasted as text
+		{"@TUG-BOT top medics", "top medics"},
+		{"how many kills does <@900> think @tug-bot has", "how many kills does  think @tug-bot has"},
+		{"<@900> compare me with <@100>, ping <@&700>", "compare me with @SomeUser, ping @Admins"},
+		{"@tug-botter stats", "@tug-botter stats"}, // a different name
+		{"<@900>", ""},
+	} {
+		if got := cleanMessageText(c.in, "900", "tug-bot", []string{"800"}, replace); got != c.want {
+			t.Errorf("cleanMessageText(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
