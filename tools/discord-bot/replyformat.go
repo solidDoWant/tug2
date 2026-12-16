@@ -35,30 +35,118 @@ func outsideCode(text string, f func(string) string) string {
 	return strings.Join(parts, "`")
 }
 
-// steamLink matches a markdown link to a Steam profile, with any parentheses
-// around it and the space before them: what the model writes when it links a
-// name itself, e.g. "pl0x ([profile](<https://steamcommunity.com/profiles/...>))".
-var steamLink = regexp.MustCompile(` ?\(?\[([^\]\n]*)\]\(<?https://steamcommunity\.com/profiles/[0-9]+/?>?\)\)?`)
+// steamLinkTail matches the end of a markdown link to a Steam profile, from
+// the "]" closing its label: "](<https://steamcommunity.com/profiles/...>)".
+// The label is found by walking back to the matching "[", since player names
+// can contain square brackets (issue #117).
+var steamLinkTail = regexp.MustCompile(`\]\(<?https://steamcommunity\.com/profiles/[0-9]+/?>?\)`)
 
-// dropModelProfileLinks removes the profile links the model made itself: a
-// link labelled with a player's name becomes their name_md, any other (such
-// as "profile") goes, since the name beside it is linked anyway.
-// name_md's own links, whose label is the bold name, are kept.
+// dropModelProfileLinks fixes the Steam profile links the model made itself.
+// name_md is the only source of truth for a player's link, since the model
+// gets URLs wrong (it has linked one player's name to another's profile):
+//   - a link labelled with a player's name, plain or bold, becomes their
+//     name_md, whatever URL the model gave it;
+//   - a link wrapped around a name_md (or any other link) is unwrapped;
+//   - a link labelled with a bold name the tools never returned is kept;
+//   - any other link (such as "profile") goes, with the parentheses and space
+//     around it, since the name beside it is linked anyway.
 func dropModelProfileLinks(s string, names map[string]string) string {
-	return steamLink.ReplaceAllStringFunc(s, func(m string) string {
-		label := steamLink.FindStringSubmatch(m)[1]
-		if strings.HasPrefix(label, "**") {
-			return m
+	byLabel := make(map[string]string, 2*len(names))
+	isMD := make(map[string]bool, len(names))
+	for name, md := range names {
+		byLabel[name] = md
+		byLabel[escapeMarkdown(name)] = md
+		isMD[md] = true
+	}
+	from := 0
+	for range 1000 { // each pass changes or passes one link; bounded for safety
+		loc := steamLinkTail.FindStringIndex(s[from:])
+		if loc == nil {
+			break
 		}
-		if md, ok := names[label]; ok {
-			lead := ""
-			if strings.HasPrefix(m, " ") {
-				lead = " "
+		closeAt, end := from+loc[0], from+loc[1]
+		// The label starts at the nearest "[" that makes it a known name or
+		// name_md, else at the bracket matching the "]": a name with an
+		// unpaired bracket can't be matched by counting.
+		open := -1
+		for i := closeAt - 1; i >= 0 && s[i] != '\n'; i-- {
+			if s[i] == '[' && (byLabel[boldInner(s[i+1:closeAt])] != "" || isMD[s[i+1:closeAt]]) {
+				open = i
+				break
 			}
-			return lead + md
 		}
-		return ""
-	})
+		if open < 0 {
+			open = matchingOpenBracket(s, closeAt)
+		}
+		if open < 0 {
+			from = end
+			continue
+		}
+		label := s[open+1 : closeAt]
+		var repl string
+		switch md, named := byLabel[boldInner(label)]; {
+		case named:
+			repl = md
+		case isMD[label] || steamLinkTail.MatchString(label):
+			repl = label
+		case strings.HasPrefix(label, "**"):
+			from = end // a bold name the tools never returned: keep
+			continue
+		default:
+			// Not a name: drop it, with the parentheses and space around it.
+			if open > 0 && s[open-1] == '(' && end < len(s) && s[end] == ')' {
+				open--
+				end++
+			}
+			if open > 0 && s[open-1] == ' ' {
+				open--
+			}
+		}
+		if s[open:end] == repl {
+			from = end
+			continue
+		}
+		// Look again from here: an unwrapped label's own link is checked next,
+		// and a replacement may be the label of an outer link.
+		s = s[:open] + repl + s[end:]
+		from = open
+	}
+	return s
+}
+
+// boldInner is label without the ** around it, if it has them.
+func boldInner(label string) string {
+	if b, ok := strings.CutPrefix(label, "**"); ok {
+		if b, ok := strings.CutSuffix(b, "**"); ok {
+			return b
+		}
+	}
+	return label
+}
+
+// matchingOpenBracket returns the index of the "[" that the "]" at closeAt
+// closes, on the same line, counting brackets in between; -1 if none.
+func matchingOpenBracket(s string, closeAt int) int {
+	depth := 0
+	for i := closeAt - 1; i >= 0; i-- {
+		switch s[i] {
+		case '\n':
+			return -1
+		case ']':
+			if i == 0 || s[i-1] != '\\' {
+				depth++
+			}
+		case '[':
+			if i > 0 && s[i-1] == '\\' {
+				continue
+			}
+			if depth == 0 {
+				return i
+			}
+			depth--
+		}
+	}
+	return -1
 }
 
 var tableSeparator = regexp.MustCompile(`^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?$`)
