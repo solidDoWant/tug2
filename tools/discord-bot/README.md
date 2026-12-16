@@ -836,7 +836,7 @@ conservatively.
 ## Logs
 
 Logs are JSON lines on stderr. Every line logged while answering a question
-(`model response`, `tool call`, `renamed thread`, `answered`, and any errors)
+(`question`, `model response`, `tool call`, `query_stats`, `renamed thread`, `answered`, and any errors)
 carries the same three fields, so one request's lines can be pulled out
 together:
 
@@ -845,6 +845,15 @@ together:
 - `thread`: the thread the answer went to. Filter on it to see a whole
   conversation.
 - `user`: the asker's Discord user ID.
+
+`question` holds the asked message's text (`text`, cut at 2000 characters).
+Each `query_stats` call also logs a `query_stats` line, the record tug2#86
+reviews to choose the stats database's indexes: `server`, `outcome` (`ok`,
+`timeout` for the 3 s statement timeout, `error`, or `rejected` when the SQL
+was refused before reaching the database), `duration_ms`, `rows`, `truncated`,
+`sql` and `error`. Postgres's own statistics (`pg_stat_statements`,
+`auto_explain`) only count statements that finish, so the timeouts are only
+here.
 
 A message link is `https://discord.com/channels/<guild>/<thread>/<message>`
 for a follow-up in a thread. For the question that started a thread, the

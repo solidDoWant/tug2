@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"os"
 	"strconv"
 	"strings"
@@ -85,10 +87,15 @@ type fakeStatsDB struct {
 	// heat is what HeatmapData returns per schema.
 	heat      map[string]*heatData
 	schemaErr error
+	// queryErr fails Query.
+	queryErr error
 }
 
 func (f *fakeStatsDB) Query(_ context.Context, schema, sql string) (*QueryResult, error) {
 	f.schema, f.sql = schema, sql
+	if f.queryErr != nil {
+		return nil, f.queryErr
+	}
 	return &QueryResult{Columns: []string{"x"}, Rows: [][]any{{1}}}, nil
 }
 
@@ -164,6 +171,49 @@ func TestQueryStatsTool(t *testing.T) {
 	cfg.StatsDBURL = "postgres:///"
 	if _, ok := NewToolset(cfg, NewStatsClient(cfg.Servers), nil, nil, nil).tools["query_stats"]; ok {
 		t.Error("offered without a database")
+	}
+}
+
+// TestQueryStatsLog checks the line each query_stats call logs (tug2#86): the
+// timeouts especially, which Postgres's own statistics never see.
+func TestQueryStatsLog(t *testing.T) {
+	cfg := &Config{
+		StatsDBURL:  "postgres:///",
+		Servers:     map[string]GameServer{"main": {Name: "main", StatsAPIURL: "http://x", StatsDBSchema: "public"}},
+		ServerOrder: []string{"main"},
+	}
+	db := &fakeStatsDB{}
+	ts := NewToolset(cfg, NewStatsClient(cfg.Servers), nil, nil, db)
+	last := func(input string) map[string]any {
+		t.Helper()
+		var buf bytes.Buffer
+		ctx := withLogger(context.Background(), slog.New(slog.NewJSONHandler(&buf, nil)).With("message", "m1"))
+		ts.Run(ctx, &toolContext{}, "query_stats", json.RawMessage(input))
+		var line map[string]any
+		if err := json.Unmarshal(buf.Bytes(), &line); err != nil {
+			t.Fatalf("%s: log %q: %v", input, buf.String(), err)
+		}
+		return line
+	}
+
+	l := last(`{"sql":"SELECT 1"}`)
+	if l["msg"] != "query_stats" || l["message"] != "m1" || l["server"] != "main" || l["outcome"] != "ok" ||
+		l["rows"] != 1.0 || l["truncated"] != false || l["sql"] != "SELECT 1" || l["error"] != "" {
+		t.Errorf("ok: %v", l)
+	}
+	if _, ok := l["duration_ms"].(float64); !ok {
+		t.Errorf("no duration: %v", l)
+	}
+	db.queryErr = errQueryTimeout
+	if l := last(`{"sql":"SELECT 2"}`); l["outcome"] != "timeout" || l["rows"] != 0.0 || l["error"] != errQueryTimeout.Error() {
+		t.Errorf("timeout: %v", l)
+	}
+	db.queryErr = errors.New(`relation "nope" does not exist`)
+	if l := last(`{"sql":"SELECT 3"}`); l["outcome"] != "error" || l["error"] != db.queryErr.Error() {
+		t.Errorf("error: %v", l)
+	}
+	if l := last(`{"sql":"DROP TABLE x"}`); l["outcome"] != "rejected" || l["sql"] != "DROP TABLE x" {
+		t.Errorf("rejected: %v", l)
 	}
 }
 

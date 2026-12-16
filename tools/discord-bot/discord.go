@@ -348,6 +348,9 @@ func (b *Bot) answer(m *discordgo.Message, threadID string) {
 		threadID = thread.ID
 	}
 	log = log.With("thread", threadID)
+	// The question as asked, so the tool calls logged under this message and
+	// thread can be read against it (tug2#86 reviews query_stats this way).
+	log.Info("question", "text", truncate(b.cleanContent(m), 2000))
 
 	select {
 	case b.busy <- struct{}{}:
