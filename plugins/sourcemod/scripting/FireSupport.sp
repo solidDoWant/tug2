@@ -149,6 +149,13 @@ Handle      gRocketFireSupportInfo[2048];    // DataPack: client, supportType, s
 // Structure: ArrayList of DataPacks containing: client, team, supportType, enemyKills, friendlyKills, roundNumber
 ArrayList   gActiveFireSupport;
 
+// Per session (same index as gActiveFireSupport): shells in flight, and whether the last shell has
+// been launched. The completion message waits for both - every shell launched and none still in the
+// air - so it comes after the last explosion and counts its kills (issue #156).
+ArrayList   gSessionShells;
+#define SESSION_SHELLS_IN_FLIGHT 0
+#define SESSION_SHELLS_ALL_FIRED 1
+
 public void OnPluginStart()
 {
     cGameConfig = LoadGameConfigFile("insurgency.games");
@@ -218,6 +225,7 @@ public void OnPluginStart()
     gActiveRockets       = new ArrayList();
     gActiveSmokeGrenades = new ArrayList();
     gActiveFireSupport   = new ArrayList();
+    gSessionShells       = new ArrayList(2);
     gCurrentRound        = 0;
 
     // Initialize pending fire support and rocket tracking arrays
@@ -296,10 +304,16 @@ public void OnEntityDestroyed(int entity)
     {
         if (gRocketFireSupportInfo[entity] != null)
         {
-            // Rocket destroyed, clean up the associated info
+            // Rocket destroyed (it exploded): clean up the associated info, and finish its session
+            // if it was the last shell in the air.
             DataPack pack = view_as<DataPack>(gRocketFireSupportInfo[entity]);
+            pack.Reset();
+            pack.ReadCell();    // client
+            pack.ReadCell();    // supportType
+            int sessionIndex = pack.ReadCell();
             delete pack;
             gRocketFireSupportInfo[entity] = null;
+            OnSessionShellGone(sessionIndex);
         }
     }
 
@@ -1133,6 +1147,9 @@ public bool CallFireSupport(int client, float ground[3], int supportType, int te
         sessionPack.WriteCell(gCurrentRound);
         gActiveFireSupport.Push(sessionPack);
         int sessionIndex = gActiveFireSupport.Length - 1;
+        int shellState = gSessionShells.Push(0);
+        gSessionShells.Set(shellState, 0, SESSION_SHELLS_IN_FLIGHT);
+        gSessionShells.Set(shellState, 0, SESSION_SHELLS_ALL_FIRED);
 
         // Track stats and notify external systems
         SendStatsCallResult(client, supportType, ground, true, "");
@@ -1384,6 +1401,8 @@ public Action Timer_LaunchMissile(Handle timer, DataPack pack)
             rocketInfo.WriteCell(supportType);
             rocketInfo.WriteCell(sessionIndex);
             gRocketFireSupportInfo[rocket] = view_as<Handle>(rocketInfo);
+            if (sessionIndex >= 0 && sessionIndex < gSessionShells.Length)
+                gSessionShells.Set(sessionIndex, gSessionShells.Get(sessionIndex, SESSION_SHELLS_IN_FLIGHT) + 1, SESSION_SHELLS_IN_FLIGHT);
 
             // Hook smoke spawning if enabled for this support type
             if (gSupportTypes[supportType].spawnSmoke)
@@ -1423,54 +1442,13 @@ public Action Timer_LaunchMissile(Handle timer, DataPack pack)
         }
         else
         {
-            // This was the last shell - display completion message if configured
-            if (!StrEqual(gSupportTypes[supportType].completionMessage, ""))
+            // This was the last shell. The completion message waits until it, and every other shell
+            // still in the air, has exploded (OnSessionShellGone).
+            if (sessionIndex >= 0 && sessionIndex < gSessionShells.Length)
             {
-                // Get the fire support session to retrieve kill count
-                DataPack sessionPack = view_as<DataPack>(gActiveFireSupport.Get(sessionIndex));
-                if (sessionPack != null)
-                {
-                    sessionPack.Reset();
-                    int sessionClient = sessionPack.ReadCell();
-                    int sessionTeam   = sessionPack.ReadCell();
-                    sessionPack.ReadCell();    // sessionType - not needed for completion message
-                    int  enemyKills    = sessionPack.ReadCell();
-                    int  friendlyKills = sessionPack.ReadCell();
-
-                    // Get player name
-                    char playerName[64];
-                    if (ValidateClient(sessionClient))
-                    {
-                        GetClientName(sessionClient, playerName, sizeof(playerName));
-                    }
-                    else
-                    {
-                        strcopy(playerName, sizeof(playerName), "Unknown");
-                    }
-
-                    // Format the completion message
-                    char message[256];
-                    strcopy(message, sizeof(message), gSupportTypes[supportType].completionMessage);
-
-                    // Replace placeholders:
-                    // {1} = enemy kills
-                    // {2} = player name
-                    // {3} = friendly kills
-                    char enemyKillsStr[16];
-                    char friendlyKillsStr[16];
-                    IntToString(enemyKills, enemyKillsStr, sizeof(enemyKillsStr));
-                    IntToString(friendlyKills, friendlyKillsStr, sizeof(friendlyKillsStr));
-                    ReplaceString(message, sizeof(message), "{1}", enemyKillsStr, false);
-                    ReplaceString(message, sizeof(message), "{2}", playerName, false);
-                    ReplaceString(message, sizeof(message), "{3}", friendlyKillsStr, false);
-
-                    // Send message to team
-                    PrintMessageToTeam(sessionTeam, message);
-
-                    // Note: Don't delete or erase the session here!
-                    // Other rockets may still reference this sessionIndex.
-                    // Sessions are cleaned up at round end in CleanupActiveFireSupport()
-                }
+                gSessionShells.Set(sessionIndex, 1, SESSION_SHELLS_ALL_FIRED);
+                if (gSessionShells.Get(sessionIndex, SESSION_SHELLS_IN_FLIGHT) == 0)
+                    ShowCompletionMessage(sessionIndex);
             }
 
             // Clean up the pack
@@ -1483,6 +1461,79 @@ public Action Timer_LaunchMissile(Handle timer, DataPack pack)
         delete pack;
     }
     return Plugin_Handled;
+}
+
+// A shell of the session left the air. The last one of a session whose shells have all been launched
+// shows its completion message.
+void OnSessionShellGone(int sessionIndex)
+{
+    if (sessionIndex < 0 || sessionIndex >= gSessionShells.Length) return;
+    int inFlight = gSessionShells.Get(sessionIndex, SESSION_SHELLS_IN_FLIGHT) - 1;
+    if (inFlight < 0) inFlight = 0;
+    gSessionShells.Set(sessionIndex, inFlight, SESSION_SHELLS_IN_FLIGHT);
+    if (inFlight > 0 || !gSessionShells.Get(sessionIndex, SESSION_SHELLS_ALL_FIRED)) return;
+    // A frame later, so any death the explosion causes after the rocket's removal is counted too.
+    DataPack pack = new DataPack();
+    pack.WriteCell(sessionIndex);
+    pack.WriteCell(gCurrentRound);
+    RequestFrame(Frame_ShowCompletionMessage, pack);
+}
+
+public void Frame_ShowCompletionMessage(DataPack pack)
+{
+    pack.Reset();
+    int sessionIndex = pack.ReadCell();
+    int round        = pack.ReadCell();
+    delete pack;
+    if (round == gCurrentRound) ShowCompletionMessage(sessionIndex);
+}
+
+// Displays the session's completion message, if its support type has one, with its kill counts.
+void ShowCompletionMessage(int sessionIndex)
+{
+    if (sessionIndex < 0 || sessionIndex >= gActiveFireSupport.Length) return;
+    DataPack sessionPack = view_as<DataPack>(gActiveFireSupport.Get(sessionIndex));
+    if (sessionPack == null) return;
+    sessionPack.Reset();
+    int sessionClient = sessionPack.ReadCell();
+    int sessionTeam   = sessionPack.ReadCell();
+    int supportType   = sessionPack.ReadCell();
+    int enemyKills    = sessionPack.ReadCell();
+    int friendlyKills = sessionPack.ReadCell();
+    if (StrEqual(gSupportTypes[supportType].completionMessage, "")) return;
+
+    // Get player name
+    char playerName[64];
+    if (ValidateClient(sessionClient))
+    {
+        GetClientName(sessionClient, playerName, sizeof(playerName));
+    }
+    else
+    {
+        strcopy(playerName, sizeof(playerName), "Unknown");
+    }
+
+    // Format the completion message
+    char message[256];
+    strcopy(message, sizeof(message), gSupportTypes[supportType].completionMessage);
+
+    // Replace placeholders:
+    // {1} = enemy kills
+    // {2} = player name
+    // {3} = friendly kills
+    char enemyKillsStr[16];
+    char friendlyKillsStr[16];
+    IntToString(enemyKills, enemyKillsStr, sizeof(enemyKillsStr));
+    IntToString(friendlyKills, friendlyKillsStr, sizeof(friendlyKillsStr));
+    ReplaceString(message, sizeof(message), "{1}", enemyKillsStr, false);
+    ReplaceString(message, sizeof(message), "{2}", playerName, false);
+    ReplaceString(message, sizeof(message), "{3}", friendlyKillsStr, false);
+
+    // Send message to team
+    PrintMessageToTeam(sessionTeam, message);
+
+    // Note: Don't delete or erase the session here: sessions are cleaned up at round end in
+    // CleanupActiveFireSupport().
 }
 
 public Action Timer_EnableTeamSupport(Handle timer, DataPack pack)
@@ -1714,6 +1765,7 @@ void CleanupActiveFireSupport()
         }
     }
     gActiveFireSupport.Clear();
+    gSessionShells.Clear();
 
     // Timers will self-terminate when they check round number or entity validity
 }
