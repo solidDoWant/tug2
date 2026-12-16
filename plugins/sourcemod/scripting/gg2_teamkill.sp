@@ -253,6 +253,11 @@ public bool PlayerHasAmnesty(int attacker_client)
 // tk_amnesty_min_kptk. Both come from the stats v2 view v_player_lifetime (kills of enemies, team
 // kills given), which covers all of a player's recorded play. Only connected players are looked up,
 // so the old "active within tk_amnesty_time_cutoff" test is always met and is not repeated.
+//
+// Team kills the victim forgave don't count: they are subtracted using v_team_kills, which covers
+// the same history (v2 kills and the old logs before the cutover). A player with no unforgiven team
+// kills - none at all, or all forgiven - passes the ratio, so nobody misses amnesty for never having
+// team killed.
 public void QueryAmnestyPlayers()
 {
     if (g_Database == null) return;
@@ -262,9 +267,10 @@ public void QueryAmnestyPlayers()
 
     char query[3072];
     Format(query, sizeof(query),
-           "SELECT steam_id::text FROM v_player_lifetime "
-         ... "WHERE steam_id = ANY(ARRAY[%s]::bigint[]) AND kills >= %i AND team_kills > 0 "
-         ... "AND (kills::numeric / team_kills) > %i",
+           "SELECT l.steam_id::text FROM v_player_lifetime l "
+         ... "CROSS JOIN LATERAL (SELECT count(*) AS n FROM v_team_kills t WHERE t.attacker_steam_id = l.steam_id AND t.forgiven) f "
+         ... "WHERE l.steam_id = ANY(ARRAY[%s]::bigint[]) AND l.kills >= %i "
+         ... "AND (l.team_kills <= f.n OR l.kills::numeric / (l.team_kills - f.n) > %i)",
            steamIdList, g_cvarAmnestyMinKillCount.IntValue, g_cvarAmnestyMinKPTK.IntValue);
 
     g_Database.Query(OnAmnestyPlayersLoaded, query);
@@ -305,7 +311,9 @@ public void OnAmnestyPlayersLoaded(Database db, DBResultSet results, const char[
 }
 
 // Offenders: at least 500 lifetime kills and a kill/TK ratio under 100, from v_player_lifetime as
-// for amnesty. The old "active in the last 90 days" test is always met by a connected player.
+// for amnesty, and like amnesty counting only team kills the victim didn't forgive. A player needs at
+// least one unforgiven team kill to be an offender. The old "active in the last 90 days" test is
+// always met by a connected player.
 public void QueryOffenderPlayers()
 {
     if (g_Database == null) return;
@@ -315,9 +323,10 @@ public void QueryOffenderPlayers()
 
     char query[3072];
     Format(query, sizeof(query),
-           "SELECT steam_id::text FROM v_player_lifetime "
-         ... "WHERE steam_id = ANY(ARRAY[%s]::bigint[]) AND kills >= 500 AND team_kills > 0 "
-         ... "AND (kills::numeric / team_kills) < 100",
+           "SELECT l.steam_id::text FROM v_player_lifetime l "
+         ... "CROSS JOIN LATERAL (SELECT count(*) AS n FROM v_team_kills t WHERE t.attacker_steam_id = l.steam_id AND t.forgiven) f "
+         ... "WHERE l.steam_id = ANY(ARRAY[%s]::bigint[]) AND l.kills >= 500 AND l.team_kills > f.n "
+         ... "AND l.kills::numeric / (l.team_kills - f.n) < 100",
            steamIdList);
 
     g_Database.Query(OnOffenderPlayersLoaded, query);
