@@ -43,6 +43,7 @@ change. Any row can be rebuilt from the raw tables, and the schema test checks i
 | `map_votes`, `map_vote_options`, `map_vote_ballots` | the end-of-map vote: `CMapVoting::StartVote` / `RegisterVote` / `EndVote` detours and the `MapVoteStart` user message; a vote still open at map end is `cut_short` |
 | `round_perf` | the time between server frames during live play, and the most bots alive |
 | `player_feedback` | `!fb <text>` (once per 30 s per player), with where they stood and looked |
+| `admin_actions` | `OnLogAction`: every line a plugin logs with `LogAction` against a human player (slay, ignite, slap, kick, mute, rename, from a command or the admin menu), with the verb between the two players as the action and what follows as details; `round_id` NULL between rounds. `v_admin_action_deaths` links the deaths they caused (issue #121) |
 | `trace_rounds` | gg2_trace's `Trace_OnRoundStart` / `Trace_OnRoundEnd`; the trace-uploader fills in the object key (see `gg2_trace.md`) |
 
 The forwards it listens to are declared in `include/gg2_stats.inc`. Everything added for issue #113
@@ -157,6 +158,9 @@ These come from reading `server_srv.so`, not from watching a live game:
 - `time_weapon`'s `weapon` and `weapon_deploy`'s `weaponid` being theater weapon ids.
 - The order SourceMod runs `OnMapEnd` and `OnClientDisconnect` at a map change (either order is
   handled, but worth a look in the data).
+- `admin_actions` (issue #121): a `sm_burn`, `sm_slay` and `sm_slap` from the admin menu and as
+  commands, each a row with the right action and details, and the slay and the burn's death in
+  `v_admin_action_deaths`. Core's log and gg2_admin_logger's Discord post must still happen.
 - The theater capture's first run on each server: the `Theater ... read` log line, no name-check
   error, and a `theater_version_id` on the map run. Main is the real test of reading the workshop
   copy through `ImportFromFile` with its `#base` chain.

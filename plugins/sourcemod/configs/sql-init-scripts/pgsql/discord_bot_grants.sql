@@ -58,6 +58,8 @@ DECLARE
         -- mapgen_* views, which are insurgency-mapgen's contract, not the bot's.
         'trace_rounds', 'capture_progress', 'objective_zone_visits', 'bot_stuck_spells', 'bot_spawn_exits',
         'map_votes', 'map_vote_options', 'map_vote_ballots', 'round_perf'
+        -- Issue #121 (stats_17_admin_actions.sql): not admin_actions, whose raw log line repeats names
+        -- and SteamIDs; the bot reads v_admin_actions and v_admin_action_deaths.
     ];
     r record;
 BEGIN

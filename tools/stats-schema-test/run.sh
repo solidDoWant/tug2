@@ -144,12 +144,13 @@ else
         echo "FAIL: discord-bot cannot read localised_names"; exit 1
     fi
     echo "names: ok"
-    # The bot reads the issue #113 tables, but not player feedback or the mapgen_* views.
-    for t in map_votes bot_stuck_spells v_map_preference; do
+    # The bot reads the issue #113 tables, but not player feedback or the mapgen_* views; admin actions
+    # (issue #121) only through the views, not the table with the raw log line.
+    for t in map_votes bot_stuck_spells v_map_preference v_admin_actions v_admin_action_deaths; do
         [ "$(psql "$ADMIN dbname=sourcemod-insurgency-stats" -Atc "SELECT has_table_privilege('discord-bot', '\"insurgency-test\".$t', 'SELECT')")" = t ] \
             || { echo "FAIL: discord-bot cannot read $t"; exit 1; }
     done
-    for t in player_feedback mapgen_hits mapgen_sessions; do
+    for t in player_feedback mapgen_hits mapgen_sessions admin_actions; do
         [ "$(psql "$ADMIN dbname=sourcemod-insurgency-stats" -Atc "SELECT has_table_privilege('discord-bot', '\"insurgency-test\".$t', 'SELECT')")" = f ] \
             || { echo "FAIL: discord-bot can read $t"; exit 1; }
     done

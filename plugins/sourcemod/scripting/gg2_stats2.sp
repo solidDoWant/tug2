@@ -378,7 +378,7 @@ public void OnPluginStart()
     for (int t = 0; t < T_COUNT; t++)
         g_rows[t] = new ArrayList(ByteCountToCells(1536));   // a kill row with two bot classes is the longest
     g_stmts         = new ArrayList(ByteCountToCells(4096));
-    g_plainStmts    = new ArrayList(ByteCountToCells(1024));
+    g_plainStmts    = new ArrayList(ByteCountToCells(3072));   // an admin action's log line, quoted, is the longest
     g_flushPlayers  = new StringMap();
     g_flushWeapons  = new StringMap();
     g_flushBotClasses = new StringMap();
@@ -5213,6 +5213,136 @@ void CutShortVote()
     char stmt[600];
     Format(stmt, sizeof(stmt), " UPDATE map_votes SET result = 'cut_short' WHERE vote_id = %s AND result IS NULL", g_voteKey);
     AddStmt(stmt);
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Admin actions (issue #121): everything a plugin logs with LogAction against a human player - slay,
+// ignite, slap, kick, mute, rename and the rest, from a command or the admin menu. Stock SourceMod logs
+// one line per target, "<admin>" <verb> "<target>" (<details>), so the verb is the action.
+
+// Finds the next %L identity in a log line: name<userid><authid><team>, by convention in quotes. Since a
+// name may contain anything, the three bracketed fields are what is matched. start/end bound it with its
+// quotes. (gg2_admin_logger parses the same way.)
+static bool FindLogIdentity(const char[] msg, int from, int &start, int &end)
+{
+    int len = strlen(msg);
+    for (int i = from; i < len; i++)
+    {
+        if (msg[i] != '<') continue;
+        int p = i + 1, digits = 0;
+        while (p < len && msg[p] >= '0' && msg[p] <= '9')
+        {
+            p++;
+            digits++;
+        }
+        if (digits == 0 || p >= len || msg[p] != '>') continue;
+        p++;
+        int fields = 0;
+        for (; fields < 2; fields++)
+        {
+            if (p >= len || msg[p] != '<') break;
+            p++;
+            while (p < len && msg[p] != '>') p++;
+            if (p >= len) break;
+            p++;
+        }
+        if (fields < 2) continue;
+
+        start = i;
+        for (int q = i - 1; q >= from; q--)
+        {
+            if (msg[q] == '"')
+            {
+                start = q;
+                break;
+            }
+        }
+        end = p;
+        if (start != i && end < len && msg[end] == '"') end++;
+        return true;
+    }
+    return false;
+}
+
+// Cuts s to at most maxBytes on a UTF-8 character boundary.
+static void CutUtf8(char[] s, int maxBytes)
+{
+    if (strlen(s) <= maxBytes) return;
+    int cut = maxBytes;
+    while (cut > 0 && (s[cut] & 0xc0) == 0x80) cut--;
+    s[cut] = '\0';
+}
+
+public Action OnLogAction(Handle source, Identity ident, int client, int target, const char[] message)
+{
+    if (g_disabled || !IsHuman(target) || message[0] == '\0') return Plugin_Continue;
+
+    char plugin[PLATFORM_MAX_PATH];
+    switch (ident)
+    {
+        case Identity_Plugin: GetPluginFilename(source, plugin, sizeof(plugin));
+        case Identity_Extension: strcopy(plugin, sizeof(plugin), "extension");
+        default: strcopy(plugin, sizeof(plugin), "core");
+    }
+    CutUtf8(plugin, 128);
+
+    // The verb between the first two identities, and what follows the second without its parentheses.
+    char action[256], details[512];
+    int s1, e1, s2, e2;
+    if (FindLogIdentity(message, 0, s1, e1) && FindLogIdentity(message, e1, s2, e2))
+    {
+        int n = s2 - e1 + 1;
+        strcopy(action, n < sizeof(action) ? n : sizeof(action), message[e1]);
+        TrimString(action);
+        strcopy(details, sizeof(details), message[e2]);
+        TrimString(details);
+        int dlen = strlen(details);
+        if (dlen >= 2 && details[0] == '(' && details[dlen - 1] == ')')
+        {
+            details[dlen - 1] = '\0';
+            char inner[sizeof(details)];
+            strcopy(inner, sizeof(inner), details[1]);
+            TrimString(inner);
+            strcopy(details, sizeof(details), inner);
+        }
+    }
+    CutUtf8(action, 128);
+    CutUtf8(details, 511);
+    char line[513];
+    strcopy(line, sizeof(line), message);
+    CutUtf8(line, 512);
+
+    char ts[64], admin[24] = "NULL", qplugin[300], qaction[300], qdetails[1100], qline[1100], stmt[3072];
+    Ts(GetEngineTime(), ts, sizeof(ts));
+    if (IsHuman(client))
+    {
+        strcopy(admin, sizeof(admin), g_sid[client]);
+        NotePlayer(g_sid[client]);
+    }
+    NotePlayer(g_sid[target]);
+    Quote(plugin, qplugin, sizeof(qplugin));
+    QuoteOrNull(action, qaction, sizeof(qaction));
+    QuoteOrNull(details, qdetails, sizeof(qdetails));
+    Quote(line, qline, sizeof(qline));
+
+    if (HaveRound() && g_roundHumans)
+    {
+        Format(stmt, sizeof(stmt),
+               " INSERT INTO admin_actions (acted_at, round_id, admin_steam_id, target_steam_id, plugin, action, details, message)"
+             ... " SELECT %s, id, %s, %s, %s, %s, %s, %s FROM r ON CONFLICT DO NOTHING",
+               ts, admin, g_sid[target], qplugin, qaction, qdetails, qline);
+        AddStmt(stmt);
+    }
+    else
+    {
+        Format(stmt, sizeof(stmt),
+               "INSERT INTO admin_actions (acted_at, round_id, admin_steam_id, target_steam_id, plugin, action, details, message)"
+             ... " VALUES (%s, NULL, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
+               ts, admin, g_sid[target], qplugin, qaction, qdetails, qline);
+        AddPlain(stmt);
+    }
+    // Never Plugin_Handled: Core's own log and gg2_admin_logger's Discord post must still happen.
+    return Plugin_Continue;
 }
 
 // ---------------------------------------------------------------------------------------------------
