@@ -677,6 +677,46 @@ func (ts *Toolset) addIssueTools(issues *IssueTracker) {
 				"status": "draft shown to the user with Confirm/Cancel buttons; NOT filed yet",
 			}, nil
 		})
+
+	ts.add("draft_comment",
+		"Draft a comment on an existing GitHub issue that the bot filed from Discord, to add detail, a correction or a new occurrence to it. "+
+			"Issues people opened on GitHub can't be commented on: link those instead so the user can comment there. "+
+			"The draft is shown to the user with Confirm and Cancel buttons; it is only posted if they press Confirm, so never say it has been posted. "+
+			"Read the issue with read_issue first so the comment adds something new instead of repeating it. "+
+			"At most one draft (issue or comment) per reply.",
+		map[string]any{
+			"number": intProp("The issue number, e.g. 42 for #42.", 1, 1000000),
+			"body": prop("string", fmt.Sprintf("Comment in GitHub Markdown (max %d characters): what is new or corrected, with the details the user gave. "+
+				"The comment is public, with the same rules as issues: don't name the reporter (the comment links back to the Discord thread), "+
+				"use placeholders for player names, SteamIDs and profile links unless the issue is about that specific player, write times as UTC, "+
+				"and write any name plainly, never as name_md.", maxIssueBody)),
+		}, []string{"number", "body"},
+		func(ctx context.Context, tc *toolContext, raw json.RawMessage) (any, error) {
+			var in struct {
+				Number int
+				Body   string
+			}
+			if err := decode(raw, &in); err != nil {
+				return nil, err
+			}
+			in.Body = strings.TrimSpace(in.Body)
+			switch {
+			case tc.draft != nil:
+				return nil, errors.New("a draft was already created in this reply")
+			case in.Body == "":
+				return nil, errors.New("body is required")
+			case len([]rune(in.Body)) > maxIssueBody:
+				return nil, fmt.Errorf("body is longer than %d characters", maxIssueBody)
+			}
+			issue, err := issues.CommentTarget(ctx, in.Number)
+			if err != nil {
+				return nil, err
+			}
+			tc.draft = &IssueDraft{Kind: IssueCommentKind, Number: issue.GetNumber(), URL: issue.GetHTMLURL(), Title: truncate(issue.GetTitle(), 256), Body: in.Body}
+			return map[string]any{
+				"status": fmt.Sprintf("comment on issue #%d (%s) shown to the user with Confirm/Cancel buttons; NOT posted yet", issue.GetNumber(), issue.GetState()),
+			}, nil
+		})
 }
 
 // parseToolTime accepts a date ("2026-11-01") or a UTC date and time

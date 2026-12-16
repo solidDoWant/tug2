@@ -23,7 +23,7 @@ func fakeIssueTracker(t *testing.T, mux *http.ServeMux) *IssueTracker {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &IssueTracker{client: client, owner: "example", repo: "repo"}
+	return &IssueTracker{client: client, owner: "example", repo: "repo", login: "example-bot[bot]"}
 }
 
 func issueJSON(number int, extra map[string]any) []byte {

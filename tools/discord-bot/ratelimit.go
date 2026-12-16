@@ -130,10 +130,12 @@ func questionLimitMessage(limit int, wait time.Duration) string {
 		plural(limit, "question"), aboutDuration(wait))
 }
 
-// issueLimitMessage is questionLimitMessage for filed issues.
+// issueLimitMessage is questionLimitMessage for filed issues. Comments on
+// issues count toward the same limit: both are public posts on GitHub.
 func issueLimitMessage(limit int, wait time.Duration) string {
-	return fmt.Sprintf("You've filed %s in the last 24 hours, which is your limit. The limit is per person. You can file another in %s.",
-		plural(limit, "issue"), aboutDuration(wait))
+	return fmt.Sprintf("You've posted %s to GitHub in the last 24 hours (issues and comments count together), which is your limit. "+
+		"The limit is per person. You can post another in %s.",
+		plural(limit, "time"), aboutDuration(wait))
 }
 
 // aboutDuration says roughly how long a wait is, in words.

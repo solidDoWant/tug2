@@ -3,8 +3,8 @@
 A Discord bot that answers questions about the game servers in plain English,
 and helps players file bug reports and feature requests on GitHub. It uses a
 Claude model with a fixed set of tools; the model can only read stats, query
-server state, suggest loadouts, search and read issues, and draft issues. Filing an issue always needs
-the reporter to press **Confirm**.
+server state, suggest loadouts, search and read issues, and draft issues and comments on its own issues.
+Filing an issue or posting a comment always needs the reporter to press **Confirm**.
 
 ## What it does
 
@@ -155,6 +155,16 @@ the reporter to press **Confirm**.
   issue and the bot posts the link as a reply to it. Issues are public, so
   the model is told to replace player names, SteamIDs and profile links with
   placeholders unless the bug is about that player.
+- **Commenting on issues:** to add detail or a correction to an issue,
+  `draft_comment` posts a draft comment with **Confirm and post** and
+  **Cancel** buttons, the same way as issue drafts. Only issues the bot filed
+  itself (authored by the app's `<app slug>[bot]` user) can be commented on;
+  for issues people opened on GitHub the model links the issue instead. Pull
+  requests, locked issues and issues moved to another repository are refused,
+  and the issue is checked again when Confirm is pressed. Comments follow the
+  same public-content rules as issues and end with a link to the Discord
+  thread. Issue and comment drafts share one latest draft per thread, and
+  comments count toward the same per-person limit as filed issues.
 - **Reading issues:** `read_issue` reads an existing issue in `GITHUB_REPO` by
   number: title, state (and why it was closed), labels, author, timestamps,
   link, the body and the comments, so the bot can quote or summarise an
@@ -374,7 +384,7 @@ install it on.
    - Homepage URL: anything, e.g. the repository URL.
    - Webhook: untick **Active**. The bot doesn't need events.
    - Repository permissions: **Issues: Read and write** (read for
-     `search_issues` and `read_issue`, write for filing). Metadata
+     `search_issues` and `read_issue`, write for filing and commenting). Metadata
      (read-only) is selected automatically. Nothing else.
    - Where can it be installed: **Only on this account**.
 2. Note the **App ID**, then **Generate a private key**. This downloads a `.pem`.
@@ -384,8 +394,10 @@ install it on.
 
 Give the bot `GITHUB_APP_ID`, the key (as a mounted file via
 `GITHUB_APP_PRIVATE_KEY_FILE`, or inline in `GITHUB_APP_PRIVATE_KEY`) and
-`GITHUB_REPO`. At startup it finds the app's installation on that repository,
-and refuses to start if the app isn't installed there. It then mints
+`GITHUB_REPO`. At startup it reads the app's slug (its issues are authored by
+`<slug>[bot]`, which decides what it may comment on), finds the app's
+installation on that repository, and refuses to start if the app isn't
+installed there. It then mints
 short-lived installation tokens as needed.
 
 Without the app settings the bot still runs: the issue tools are not offered,
@@ -693,7 +705,7 @@ liveness probe at `/livez` and readiness at `/readyz` on `HEALTH_ADDR`.
 | `GITHUB_BUG_LABEL`              | `bug`              | Extra label for bug reports (empty for none).                                                                       |
 | `GITHUB_FEATURE_LABEL`          | `enhancement`      | Extra label for feature requests (empty for none).                                                                  |
 | `RATE_LIMIT_QUESTIONS_PER_HOUR` | `20`               | Per user; `0` disables.                                                                                             |
-| `RATE_LIMIT_ISSUES_PER_DAY`     | `5`                | Issues each user can file per day; `0` disables.                                                                    |
+| `RATE_LIMIT_ISSUES_PER_DAY`     | `5`                | Issues and comments each user can post per day, counted together; `0` disables.                                     |
 | `MAX_CONCURRENT_QUESTIONS`      | `4`                | Questions answered at once across everyone; others wait. Each user also gets one question at a time.                |
 | `USER_LIMITS` / `_FILE`         | _(empty)_          | Per-user overrides of the two limits above; see [Per-user limits](#per-user-limits).                                |
 | `CHANNEL_DESCRIPTIONS` / `_FILE` | _(empty)_         | Optional descriptions of channels for the model; see [Reading other channels](#reading-other-channels).              |
@@ -883,7 +895,7 @@ per-user detail is in the logs.
 | `discordbot_model_tokens_total`                | counter   | `model`, `type`    | Billed tokens: `input` (uncached), `cache_read`, `cache_write`, `output` (thinking included).            |
 | `discordbot_tool_calls_total`                  | counter   | `tool`, `result`   | `ok`, `error`, `skipped` (not run because of a limit).                                                  |
 | `discordbot_tool_call_duration_seconds`        | histogram | `tool`             |                                                                                                         |
-| `discordbot_issues_total`                      | counter   | `kind`, `action`   | `drafted`, `filed`, `cancelled`, `superseded`, `failed`, `rate_limited`.                                              |
+| `discordbot_issues_total`                      | counter   | `kind`, `action`   | `kind` is `bug`, `feature` or `comment`; `action` is `drafted`, `filed` (posted, for comments), `cancelled`, `superseded`, `failed`, `rate_limited`. |
 | `discordbot_discord_connected`                 | gauge     |                    | 1 while the gateway connection is up.                                                                   |
 | `discordbot_discord_connection_events_total`   | counter   | `event`            | `connect`, `disconnect`, `resume`.                                                                      |
 | `discordbot_info`                              | gauge     | `model`, `effort`, `tokens_per_question`, `issues_enabled` | Always 1; the running configuration.                       |
@@ -918,7 +930,8 @@ API, game server or channel the bot can't reach.
   has to confirm.
 - GitHub access is a GitHub App limited to issues on one repository. Nothing
   is filed as a person. `read_issue` only reads that repository's issues
-  (not pull requests, and not issues transferred elsewhere).
+  (not pull requests, and not issues transferred elsewhere), and
+  `draft_comment` only comments on issues the app filed itself.
 - The model can only read channels where the bot has View Channel and Read
   Message History, so keep the bot out of private channels. Channel text is
   treated as data, like everything else the tools return.

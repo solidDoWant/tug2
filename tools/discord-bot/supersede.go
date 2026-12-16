@@ -28,14 +28,16 @@ type draftMessenger interface {
 	ChannelMessageEditComplex(m *discordgo.MessageEdit, options ...discordgo.RequestOption) (*discordgo.Message, error)
 }
 
-// draftEmbedOf returns the issue draft embed of one of the bot's messages, in
-// any state (pending, cancelled, superseded or filed), or nil.
+// draftEmbedOf returns the issue or comment draft embed of one of the bot's
+// messages, in any state (pending, cancelled, superseded or posted), or nil.
+// Issue and comment drafts share one "latest draft" per thread.
 func draftEmbedOf(m *discordgo.Message, botID string) *discordgo.MessageEmbed {
 	if m == nil || m.Author == nil || m.Author.ID != botID {
 		return nil
 	}
 	for _, e := range m.Embeds {
-		if e.Footer != nil && (strings.HasPrefix(e.Footer.Text, draftFooterPrefix) || strings.HasPrefix(e.Footer.Text, filedFooterPrefix)) {
+		if e.Footer != nil && (draftPrefix(e.Footer.Text) != "" ||
+			strings.HasPrefix(e.Footer.Text, filedFooterPrefix) || strings.HasPrefix(e.Footer.Text, commentedFooterPrefix)) {
 			return e
 		}
 	}
@@ -46,7 +48,11 @@ func draftEmbedOf(m *discordgo.Message, botID string) *discordgo.MessageEmbed {
 // so the thread still shows what it said.
 func supersededEmbed(e *discordgo.MessageEmbed) *discordgo.MessageEmbed {
 	out := *e
-	out.Footer = &discordgo.MessageEmbedFooter{Text: draftFooterPrefix + supersededDraftState}
+	prefix := draftPrefix(e.Footer.Text)
+	if prefix == "" {
+		prefix = draftFooterPrefix
+	}
+	out.Footer = &discordgo.MessageEmbedFooter{Text: prefix + supersededDraftState}
 	return &out
 }
 
@@ -61,7 +67,7 @@ func supersedeDrafts(log *slog.Logger, s draftMessenger, threadID, botID, latest
 	}
 	for _, m := range msgs {
 		e := draftEmbedOf(m, botID)
-		if e == nil || e.Footer.Text != draftFooterPrefix+pendingDraftState || len(m.Components) == 0 {
+		if e == nil || e.Footer.Text != draftPrefix(e.Footer.Text)+pendingDraftState || len(m.Components) == 0 {
 			continue
 		}
 		embeds := []*discordgo.MessageEmbed{supersededEmbed(e)}

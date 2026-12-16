@@ -503,7 +503,7 @@ func TestLimitMessages(t *testing.T) {
 	if want := "You've asked 20 questions in the last hour, which is your limit. The limit is per person, so others can still ask. You can ask again in about 47 minutes."; got != want {
 		t.Errorf("question message = %q", got)
 	}
-	if got := issueLimitMessage(1, 3*time.Hour); !strings.Contains(got, "filed 1 issue in the last 24 hours") || !strings.Contains(got, "about 3 hours") {
+	if got := issueLimitMessage(1, 3*time.Hour); !strings.Contains(got, "posted 1 time to GitHub in the last 24 hours") || !strings.Contains(got, "about 3 hours") {
 		t.Errorf("issue message = %q", got)
 	}
 	if got := resetLimitsReply("42", 3, 0); got != "Reset <@42>'s limits: cleared 3 questions from the last hour and 0 issues from the last 24 hours. Standing limits (USER_LIMITS) are unchanged." {
