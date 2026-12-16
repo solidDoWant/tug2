@@ -326,9 +326,11 @@ END $$;
 ROLLBACK;
 
 -- Issue #147: a kit handed over just after the spawn (a LoadoutSaverSlots load) replaces the spawn's
--- recorded items, as Timer_RerecordSpawnKit queues it: the two deletes by the spawn's key, then
+-- recorded items, as Timer_KitCheck queues it: the deletes by the spawn's key (its kit changes too,
+-- issue #148), then
 -- RecordSpawnKit's inserts with s found by that key. Rolled back.
 BEGIN;
+WITH r AS (SELECT :key AS id) DELETE FROM kit_changes WHERE spawn_id IN (SELECT spawn_id FROM spawns WHERE steam_id = 76561198000000011 AND spawned_at = to_timestamp(1764086400+3611.000));
 WITH r AS (SELECT :key AS id) DELETE FROM spawn_upgrades WHERE spawn_id IN (SELECT spawn_id FROM spawns WHERE steam_id = 76561198000000011 AND spawned_at = to_timestamp(1764086400+3611.000));
 WITH r AS (SELECT :key AS id) DELETE FROM spawn_items WHERE spawn_id IN (SELECT spawn_id FROM spawns WHERE steam_id = 76561198000000011 AND spawned_at = to_timestamp(1764086400+3611.000));
 WITH r AS (SELECT :key AS id) , s AS (SELECT spawn_id FROM spawns WHERE steam_id = 76561198000000011 AND spawned_at = to_timestamp(1764086400+3611.000)) INSERT INTO spawn_items (spawn_id, item_id) SELECT s.spawn_id, i.item_id FROM s, (VALUES ('kevlar_heavy'),('weapon_m9')) v(item) JOIN items i ON i.item_name = v.item ON CONFLICT DO NOTHING;
@@ -341,5 +343,30 @@ BEGIN
            = 'kevlar_heavy,weapon_m9', 'the loaded kit replaced the spawn kit';
     ASSERT (SELECT string_agg(weapon_name || ':' || upgrade_name, ',') FROM v_spawn_upgrades) = 'weapon_m9:optic_aimpoint',
            (SELECT string_agg(weapon_name || ':' || upgrade_name, ',') FROM v_spawn_upgrades);
+END $$;
+ROLLBACK;
+
+-- Issue #148: kit changes after the spawn kit, as LogKitChange writes them (FormatKitChanges), and
+-- stats_kit_at replaying them. The spawn (3611) carries kevlar_heavy and weapon_m4a1 with two
+-- upgrades. At 3620 an M9 with an optic is picked up for the M4 (an upgrade the items table lacks is
+-- skipped), at 3625 a resupply drops the armour. The first change is sent twice. Rolled back.
+BEGIN;
+WITH r AS (SELECT :key AS id) INSERT INTO kit_changes (spawn_id, changed_at, item_id, upgrade_item_id, added, cause) SELECT sp.spawn_id, to_timestamp(1764086400+3620.000), w.item_id, u.item_id, v.added, 'pickup' FROM spawns sp, (VALUES ('weapon_m9',NULL,true),('weapon_m9','optic_aimpoint',true),('weapon_m9','no_such_upgrade',true),('weapon_m4a1',NULL,false),('weapon_m4a1','optic_aimpoint',false),('weapon_m4a1','grip_vertical',false)) v(item, upgrade, added) JOIN items w ON w.item_name = v.item LEFT JOIN items u ON u.item_name = v.upgrade WHERE sp.steam_id = 76561198000000011 AND sp.spawned_at = to_timestamp(1764086400+3611.000) AND (v.upgrade IS NULL) = (u.item_id IS NULL) ON CONFLICT DO NOTHING;
+WITH r AS (SELECT :key AS id) INSERT INTO kit_changes (spawn_id, changed_at, item_id, upgrade_item_id, added, cause) SELECT sp.spawn_id, to_timestamp(1764086400+3620.000), w.item_id, u.item_id, v.added, 'pickup' FROM spawns sp, (VALUES ('weapon_m9',NULL,true),('weapon_m9','optic_aimpoint',true),('weapon_m9','no_such_upgrade',true),('weapon_m4a1',NULL,false),('weapon_m4a1','optic_aimpoint',false),('weapon_m4a1','grip_vertical',false)) v(item, upgrade, added) JOIN items w ON w.item_name = v.item LEFT JOIN items u ON u.item_name = v.upgrade WHERE sp.steam_id = 76561198000000011 AND sp.spawned_at = to_timestamp(1764086400+3611.000) AND (v.upgrade IS NULL) = (u.item_id IS NULL) ON CONFLICT DO NOTHING;
+WITH r AS (SELECT :key AS id) INSERT INTO kit_changes (spawn_id, changed_at, item_id, upgrade_item_id, added, cause) SELECT sp.spawn_id, to_timestamp(1764086400+3625.000), w.item_id, u.item_id, v.added, 'resupply' FROM spawns sp, (VALUES ('kevlar_heavy',NULL,false)) v(item, upgrade, added) JOIN items w ON w.item_name = v.item LEFT JOIN items u ON u.item_name = v.upgrade WHERE sp.steam_id = 76561198000000011 AND sp.spawned_at = to_timestamp(1764086400+3611.000) AND (v.upgrade IS NULL) = (u.item_id IS NULL) ON CONFLICT DO NOTHING;
+DO $$
+DECLARE sid BIGINT := 76561198000000011;
+BEGIN
+    ASSERT (SELECT count(*) FROM kit_changes) = 6, (SELECT count(*) FROM kit_changes);
+    ASSERT (SELECT string_agg(item_name || coalesce(':' || upgrade_name, ''), ',') FROM stats_kit_at(sid, to_timestamp(1764086400+3615.000)))
+           = 'kevlar_heavy,weapon_m4a1,weapon_m4a1:grip_vertical,weapon_m4a1:optic_aimpoint',
+           (SELECT string_agg(item_name || coalesce(':' || upgrade_name, ''), ',') FROM stats_kit_at(sid, to_timestamp(1764086400+3615.000)));
+    ASSERT (SELECT string_agg(item_name || coalesce(':' || upgrade_name, ''), ',') FROM stats_kit_at(sid, to_timestamp(1764086400+3620.000)))
+           = 'kevlar_heavy,weapon_m9,weapon_m9:optic_aimpoint',
+           (SELECT string_agg(item_name || coalesce(':' || upgrade_name, ''), ',') FROM stats_kit_at(sid, to_timestamp(1764086400+3620.000)));
+    ASSERT (SELECT string_agg(item_name || coalesce(':' || upgrade_name, ''), ',') FROM stats_kit_at(sid, to_timestamp(1764086400+3700.000)))
+           = 'weapon_m9,weapon_m9:optic_aimpoint',
+           (SELECT string_agg(item_name || coalesce(':' || upgrade_name, ''), ',') FROM stats_kit_at(sid, to_timestamp(1764086400+3700.000)));
+    ASSERT NOT EXISTS (SELECT 1 FROM stats_kit_at(sid, to_timestamp(1764086400+3600.000))), 'nothing before the first spawn';
 END $$;
 ROLLBACK;

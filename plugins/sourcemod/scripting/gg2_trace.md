@@ -82,6 +82,10 @@ values in the output:
   shell at a time write `[]`.
 - **`damage.weapon`** is the inflictor's class when something other than the attacker dealt the damage
   (`grenade_m67`, `rocket_rpg7`, `obj_weapon_cache`). Otherwise it's the attacker's weapon.
+- **`kit_change`** is written for every resupply that hands over a different kit from the last one
+  written for the life: a kit confirmed in the buy menu, and (since issue #148) one handed over any
+  other way, such as a LoadoutSaverSlots `!loadlo`. A resupply that leaves the kit as it was is a plain
+  `resupply`.
 - **`rack`** is the first draw after a spawn or resupply, which chambers a round. A weapon that was
   picked up was always already loaded.
 - **Fire modes** other than semi, burst and auto (rapid, slow, bolt, pump) are not written; the format

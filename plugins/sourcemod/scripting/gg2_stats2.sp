@@ -168,7 +168,20 @@ bool g_cacheGone[2049];
 // Issue #147: the spawn whose recorded kit a resupply soon after it replaces (see SPAWN_KIT_WINDOW).
 float g_spawnEngineTime[MAXPLAYERS + 1];   // the life's spawn, for SPAWN_KIT_WINDOW
 char  g_spawnTs[MAXPLAYERS + 1][64];       // its spawned_at literal: with the SteamID, the spawn's key
-int   g_spawnKitHash[MAXPLAYERS + 1];      // of the recorded items; 0 = not recorded yet
+// The kit last recorded for the life (the spawn kit, then with each logged change): item names, and
+// "weapon<KIT_SEP>upgrade" for upgrades. null until the spawn's kit is recorded. Issue #148.
+StringMap g_kit[MAXPLAYERS + 1];
+#define KIT_SEP "\t"
+// The engine's marker for an empty upgrade slot: m_upgradeSlots is an 8-bit SendProp.
+#define UPGRADE_NONE 255
+bool  g_inResupply[MAXPLAYERS + 1];        // inside CINSPlayer::Resupply: its equips aren't pickups
+// A kit check waiting to run (Timer_KitCheck): when the first event of it happened, and its cause.
+bool  g_kitCheckPending[MAXPLAYERS + 1];
+float g_kitCheckAt[MAXPLAYERS + 1];
+int   g_kitCheckCause[MAXPLAYERS + 1];
+#define KIT_CAUSE_DROP     1
+#define KIT_CAUSE_PICKUP   2
+#define KIT_CAUSE_RESUPPLY 3
 char  g_hitInflictor[MAXPLAYERS + 1][64];
 int   g_hitInflictorTick[MAXPLAYERS + 1];
 int   g_hitInflictorRef[MAXPLAYERS + 1] = { INVALID_ENT_REFERENCE, ... };   // the entity, for admin flames
@@ -501,6 +514,8 @@ public void OnClientPutInServer(int client)
     g_adminActTick[client]     = -1;
     g_adminFlameRef[client]    = INVALID_ENT_REFERENCE;
     SDKHook(client, SDKHook_OnTakeDamage, OnTakeDamage_HealthBefore);
+    SDKHook(client, SDKHook_WeaponEquipPost, Hook_KitWeaponEquip);
+    SDKHook(client, SDKHook_WeaponDropPost, Hook_KitWeaponDrop);
 }
 
 public Action OnTakeDamage_HealthBefore(int victim, int &attacker, int &inflictor, float &damage, int &damagetype)
@@ -1751,7 +1766,9 @@ public void OnClientDisconnect(int client)
     }
     ResetClientCounters(client);
     g_sid[client][0] = '\0';
-    g_spawnKitHash[client] = 0;
+    delete g_kit[client];
+    g_inResupply[client]      = false;
+    g_kitCheckPending[client] = false;
 }
 
 void ResetClientCounters(int client)
@@ -1866,7 +1883,7 @@ void CloseSpan(int client, float at)
 public void Event_PlayerSpawn(Event event, const char[] name, bool dontBroadcast)
 {
     int client = GetClientOfUserId(event.GetInt("userid"));
-    if (client >= 1 && client <= MaxClients) g_spawnKitHash[client] = 0;
+    if (client >= 1 && client <= MaxClients) delete g_kit[client];
     if (!IsHuman(client) || !HaveRound() || g_roundOver) return;
     if (GetClientTeam(client) < TEAM_SECURITY) return;
     DataPack pack = new DataPack();
@@ -1905,17 +1922,12 @@ public Action Timer_RecordSpawn(Handle timer, DataPack pack)
     return Plugin_Stop;
 }
 
-// Records client's current kit as the spawn's items, after stmt (which defines s, the spawn's id).
-// Does nothing when the kit is the one already recorded for this spawn. With replace, the spawn's
-// recorded items are deleted first, by its key: the spawn row may already be in the database.
-void RecordSpawnKit(int client, char stmt[4096], const char[] ts, bool replace)
+// client's current kit: gear by theater name, weapons by classname, and each weapon's upgrades as
+// "weapon<KIT_SEP>upgrade". Duplicates collapse.
+StringMap ReadKit(int client)
 {
-    char item[96];
-
-    // Items: gear by theater name, weapons by classname. One row each; duplicates collapse.
-    StringMap seen  = new StringMap();
-    char values[3500];
-    values[0] = '\0';
+    StringMap kit = new StringMap();
+    char item[96], upgrade[96], key[200];
     if (TheaterItem_Ready() && HasEntProp(client, Prop_Send, "m_EquippedGear"))
     {
         int n = GetEntPropArraySize(client, Prop_Send, "m_EquippedGear");
@@ -1923,51 +1935,93 @@ void RecordSpawnKit(int client, char stmt[4096], const char[] ts, bool replace)
         {
             int id = GetEntProp(client, Prop_Send, "m_EquippedGear", 4, i);
             if (id <= 0 || !TheaterItem_Name(TheaterCategory_Gear, id, item, sizeof(item))) continue;
-            AppendItem(seen, item, values, sizeof(values));
+            kit.SetValue(item, true);
         }
     }
-    // Each weapon's upgrades (attachments), as (weapon, upgrade) pairs: their own statements, since a
-    // full loadout's would not fit this one's buffer slot (see AddSpawnUpgrades).
-    ArrayList upgradeWeapons = new ArrayList(ByteCountToCells(96)), upgrades = new ArrayList(ByteCountToCells(96));
     int count = GetEntPropArraySize(client, Prop_Send, "m_hMyWeapons");
     for (int i = 0; i < count; i++)
     {
         int weapon = GetEntPropEnt(client, Prop_Send, "m_hMyWeapons", i);
         if (weapon <= 0 || !IsValidEntity(weapon)) continue;
         GetEntityClassname(weapon, item, sizeof(item));
-        AppendItem(seen, item, values, sizeof(values));
-        if (TheaterItem_Ready() && HasEntProp(weapon, Prop_Send, "m_upgradeSlots"))
-            CollectUpgrades(weapon, item, upgradeWeapons, upgrades);
+        if (item[0] == '\0') continue;
+        kit.SetValue(item, true);
+        if (!TheaterItem_Ready() || !HasEntProp(weapon, Prop_Send, "m_upgradeSlots")) continue;
+        int n = GetEntPropArraySize(weapon, Prop_Send, "m_upgradeSlots");
+        for (int u = 0; u < n; u++)
+        {
+            int id = GetEntProp(weapon, Prop_Send, "m_upgradeSlots", 4, u);
+            if (id <= 0 || id == UPGRADE_NONE) continue;
+            if (!TheaterItem_Name(TheaterCategory_Upgrade, id, upgrade, sizeof(upgrade))) continue;
+            Format(key, sizeof(key), "%s%s%s", item, KIT_SEP, upgrade);
+            kit.SetValue(key, true);
+        }
     }
-    delete seen;
+    return kit;
+}
 
-    char pair[200];
-    int hash = KitHash(0, values);
-    for (int i = 0; i < upgrades.Length; i++)
+// Whether every key of a is in b.
+bool KitWithin(StringMap a, StringMap b)
+{
+    StringMapSnapshot snap = a.Snapshot();
+    char key[200];
+    bool dummy, within = true;
+    for (int i = 0; i < snap.Length && within; i++)
     {
-        upgradeWeapons.GetString(i, pair, sizeof(pair));
-        hash = KitHash(hash, pair);
-        upgrades.GetString(i, pair, sizeof(pair));
-        hash = KitHash(hash, pair);
+        snap.GetKey(i, key, sizeof(key));
+        within = b.GetValue(key, dummy);
     }
-    if (hash == 0) hash = 1;
-    if (hash == g_spawnKitHash[client])
+    delete snap;
+    return within;
+}
+
+// Records client's current kit as the spawn's items, after stmt (which defines s, the spawn's id).
+// Does nothing when the kit is the one already recorded for this spawn. With replace, the spawn's
+// recorded items, upgrades and kit changes are deleted first, by its key: the spawn row may already be
+// in the database. The kit becomes the life's recorded kit, which later changes are logged against.
+void RecordSpawnKit(int client, char stmt[4096], const char[] ts, bool replace)
+{
+    StringMap kit = ReadKit(client);
+    if (g_kit[client] != null && kit.Size == g_kit[client].Size && KitWithin(kit, g_kit[client]))
     {
-        delete upgradeWeapons;
-        delete upgrades;
+        delete kit;
         return;
     }
-    g_spawnKitHash[client] = hash;
+
+    char values[3500], key[200], q[200];
+    values[0] = '\0';
+    ArrayList upgradeWeapons = new ArrayList(ByteCountToCells(96)), upgrades = new ArrayList(ByteCountToCells(96));
+    StringMapSnapshot snap = kit.Snapshot();
+    for (int i = 0; i < snap.Length; i++)
+    {
+        snap.GetKey(i, key, sizeof(key));
+        int sep = StrContains(key, KIT_SEP);
+        if (sep != -1)
+        {
+            key[sep] = '\0';
+            upgradeWeapons.PushString(key);
+            upgrades.PushString(key[sep + 1]);
+            continue;
+        }
+        g_flushItems.SetValue(key, true);
+        Quote(key, q, sizeof(q));
+        Format(values, sizeof(values), "%s%s(%s)", values, values[0] == '\0' ? "" : ",", q);
+    }
+    delete snap;
+    delete g_kit[client];
+    g_kit[client] = kit;
+
     if (replace)
     {
         // Upgrades first, for their foreign key to the items.
         char del[300];
-        Format(del, sizeof(del), "DELETE FROM spawn_upgrades WHERE spawn_id IN (SELECT spawn_id FROM spawns WHERE steam_id = %s AND spawned_at = %s)",
-               g_sid[client], ts);
-        AddStmt(del);
-        Format(del, sizeof(del), "DELETE FROM spawn_items WHERE spawn_id IN (SELECT spawn_id FROM spawns WHERE steam_id = %s AND spawned_at = %s)",
-               g_sid[client], ts);
-        AddStmt(del);
+        char tables[][] = { "kit_changes", "spawn_upgrades", "spawn_items" };
+        for (int t = 0; t < sizeof(tables); t++)
+        {
+            Format(del, sizeof(del), "DELETE FROM %s WHERE spawn_id IN (SELECT spawn_id FROM spawns WHERE steam_id = %s AND spawned_at = %s)",
+                   tables[t], g_sid[client], ts);
+            AddStmt(del);
+        }
     }
 
     NotePlayer(g_sid[client]);
@@ -1986,60 +2040,150 @@ void RecordSpawnKit(int client, char stmt[4096], const char[] ts, bool replace)
     delete upgrades;
 }
 
-// FNV-1a over s, continuing from h (0 to start).
-int KitHash(int h, const char[] s)
+// Kit changes during a life (issue #148). Each resupply, pickup and drop schedules a check a moment
+// later (the game finishes handing out or taking away first); the check logs the difference from the
+// recorded kit, if any. Events within one check are one change, with the strongest cause.
+void QueueKitCheck(int client, int cause)
 {
-    if (h == 0) h = 0x811C9DC5;
-    for (int i = 0; s[i] != '\0'; i++)
+    if (client < 1 || client > MaxClients || g_kit[client] == null) return;
+    if (g_kitCheckPending[client])
     {
-        h ^= s[i] & 0xFF;
-        h *= 0x01000193;
+        if (cause > g_kitCheckCause[client]) g_kitCheckCause[client] = cause;
+        return;
     }
-    h ^= 0x1F;   // separates consecutive strings
-    h *= 0x01000193;
-    return h;
+    g_kitCheckPending[client] = true;
+    g_kitCheckAt[client]      = GetEngineTime();
+    g_kitCheckCause[client]   = cause;
+    CreateTimer(0.1, Timer_KitCheck, GetClientUserId(client), TIMER_FLAG_NO_MAPCHANGE);
 }
 
-// CINSPlayer::Resupply(bool) post: see SPAWN_KIT_WINDOW. The kit is read a moment later, as at spawn.
-public MRESReturn Detour_ResupplyPost(int client, DHookParam p)
+public MRESReturn Detour_ResupplyPre(int client, DHookParam p)
 {
-    if (client < 1 || client > MaxClients || g_spawnKitHash[client] == 0) return MRES_Ignored;
-    if (GetEngineTime() - g_spawnEngineTime[client] > SPAWN_KIT_WINDOW) return MRES_Ignored;
-    CreateTimer(0.1, Timer_RerecordSpawnKit, GetClientUserId(client), TIMER_FLAG_NO_MAPCHANGE);
+    if (client >= 1 && client <= MaxClients) g_inResupply[client] = true;
     return MRES_Ignored;
 }
 
-public Action Timer_RerecordSpawnKit(Handle timer, int userid)
+// CINSPlayer::Resupply(bool) post. Within SPAWN_KIT_WINDOW of the spawn it replaces the spawn's kit.
+public MRESReturn Detour_ResupplyPost(int client, DHookParam p)
+{
+    if (client < 1 || client > MaxClients) return MRES_Ignored;
+    g_inResupply[client] = false;
+    QueueKitCheck(client, KIT_CAUSE_RESUPPLY);
+    return MRES_Ignored;
+}
+
+// Weapons the game hands out or takes away in a resupply are the resupply's, not pickups or drops.
+// A death's drops come with the player dead, which the check skips.
+public void Hook_KitWeaponEquip(int client, int weapon)
+{
+    if (!g_inResupply[client]) QueueKitCheck(client, KIT_CAUSE_PICKUP);
+}
+public void Hook_KitWeaponDrop(int client, int weapon)
+{
+    if (!g_inResupply[client]) QueueKitCheck(client, KIT_CAUSE_DROP);
+}
+
+public Action Timer_KitCheck(Handle timer, int userid)
 {
     int client = GetClientOfUserId(userid);
-    if (!IsHuman(client) || !IsPlayerAlive(client) || !HaveRound() || g_spawnKitHash[client] == 0) return Plugin_Stop;
-    // All of a replacement or none of it: the deletes must not run without the inserts.
-    if (g_disabled || g_bufferedRows + 8 >= MAX_BUFFERED) return Plugin_Stop;
+    if (client < 1) return Plugin_Stop;
+    g_kitCheckPending[client] = false;
+    if (!IsHuman(client) || !IsPlayerAlive(client) || !HaveRound() || g_kit[client] == null) return Plugin_Stop;
 
-    char stmt[4096];
-    Format(stmt, sizeof(stmt), ", s AS (SELECT spawn_id FROM spawns WHERE steam_id = %s AND spawned_at = %s) ",
-           g_sid[client], g_spawnTs[client]);
-    RecordSpawnKit(client, stmt, g_spawnTs[client], true);
+    if (g_kitCheckCause[client] == KIT_CAUSE_RESUPPLY && g_kitCheckAt[client] - g_spawnEngineTime[client] <= SPAWN_KIT_WINDOW)
+    {
+        // All of a replacement or none of it: the deletes must not run without the inserts.
+        if (g_disabled || g_bufferedRows + 8 >= MAX_BUFFERED) return Plugin_Stop;
+        char stmt[4096];
+        Format(stmt, sizeof(stmt), ", s AS (SELECT spawn_id FROM spawns WHERE steam_id = %s AND spawned_at = %s) ",
+               g_sid[client], g_spawnTs[client]);
+        RecordSpawnKit(client, stmt, g_spawnTs[client], true);
+        return Plugin_Stop;
+    }
+    LogKitChange(client);
     return Plugin_Stop;
 }
 
-// The engine's marker for an empty upgrade slot: m_upgradeSlots is an 8-bit SendProp.
-#define UPGRADE_NONE 255
-
-// Appends weapon's upgrades, named by the theater, to upgrades, and its classname to weapons beside
-// each (two parallel lists).
-void CollectUpgrades(int weapon, const char[] weaponName, ArrayList weapons, ArrayList upgrades)
+// Logs the difference between client's kit and the recorded one as kit_changes rows, and makes the
+// current kit the recorded one. Nothing when they are the same.
+void LogKitChange(int client)
 {
-    char upgrade[96];
-    int n = GetEntPropArraySize(weapon, Prop_Send, "m_upgradeSlots");
-    for (int u = 0; u < n; u++)
+    StringMap kit = ReadKit(client);
+    ArrayList tuples = new ArrayList(ByteCountToCells(420));
+    AddKitDiff(kit, g_kit[client], true, tuples);
+    AddKitDiff(g_kit[client], kit, false, tuples);
+    if (tuples.Length == 0 || g_disabled || g_bufferedRows + tuples.Length >= MAX_BUFFERED)
     {
-        int id = GetEntProp(weapon, Prop_Send, "m_upgradeSlots", 4, u);
-        if (id <= 0 || id == UPGRADE_NONE) continue;
-        if (!TheaterItem_Name(TheaterCategory_Upgrade, id, upgrade, sizeof(upgrade))) continue;
-        weapons.PushString(weaponName);
-        upgrades.PushString(upgrade);
+        // A change that can't be buffered stays in the next check's difference.
+        delete kit;
+        delete tuples;
+        return;
     }
+
+    char ts[64], cause[16], values[3000], tuple[420], stmt[4000];
+    Ts(g_kitCheckAt[client], ts, sizeof(ts));
+    strcopy(cause, sizeof(cause), g_kitCheckCause[client] == KIT_CAUSE_RESUPPLY ? "resupply" : g_kitCheckCause[client] == KIT_CAUSE_PICKUP ? "pickup" : "drop");
+    values[0] = '\0';
+    for (int i = 0; i < tuples.Length; i++)
+    {
+        tuples.GetString(i, tuple, sizeof(tuple));
+        if (values[0] != '\0' && strlen(values) + strlen(tuple) + 2 >= sizeof(values))
+        {
+            FormatKitChanges(stmt, sizeof(stmt), g_sid[client], g_spawnTs[client], ts, cause, values);
+            AddStmt(stmt);
+            values[0] = '\0';
+        }
+        if (values[0] != '\0') StrCat(values, sizeof(values), ",");
+        StrCat(values, sizeof(values), tuple);
+    }
+    FormatKitChanges(stmt, sizeof(stmt), g_sid[client], g_spawnTs[client], ts, cause, values);
+    AddStmt(stmt);
+    NotePlayer(g_sid[client]);
+    delete tuples;
+    delete g_kit[client];
+    g_kit[client] = kit;
+}
+
+// Adds a (item, upgrade, added) VALUES tuple to tuples for each key of a that b lacks.
+void AddKitDiff(StringMap a, StringMap b, bool added, ArrayList tuples)
+{
+    StringMapSnapshot snap = a.Snapshot();
+    char key[200], qi[200], qu[200], tuple[420];
+    bool dummy;
+    for (int i = 0; i < snap.Length; i++)
+    {
+        snap.GetKey(i, key, sizeof(key));
+        if (b.GetValue(key, dummy)) continue;
+        int sep = StrContains(key, KIT_SEP);
+        if (sep != -1)
+        {
+            key[sep] = '\0';
+            g_flushItems.SetValue(key[sep + 1], true);
+            Quote(key[sep + 1], qu, sizeof(qu));
+        }
+        else
+        {
+            strcopy(qu, sizeof(qu), "NULL");
+        }
+        g_flushItems.SetValue(key, true);
+        Quote(key, qi, sizeof(qi));
+        Format(tuple, sizeof(tuple), "(%s,%s,%s)", qi, qu, added ? "true" : "false");
+        tuples.PushString(tuple);
+    }
+    delete snap;
+}
+
+// One statement inserting a life's kit changes; it continues the "WITH r AS (...)" the flush puts in
+// front. An upgrade whose name the items table lacks is skipped rather than recorded as the weapon.
+void FormatKitChanges(char[] stmt, int maxlen, const char[] sid, const char[] spawnTs, const char[] ts, const char[] cause, const char[] values)
+{
+    Format(stmt, maxlen,
+           "INSERT INTO kit_changes (spawn_id, changed_at, item_id, upgrade_item_id, added, cause) "
+         ... "SELECT sp.spawn_id, %s, w.item_id, u.item_id, v.added, '%s' FROM spawns sp, (VALUES %s) v(item, upgrade, added) "
+         ... "JOIN items w ON w.item_name = v.item LEFT JOIN items u ON u.item_name = v.upgrade "
+         ... "WHERE sp.steam_id = %s AND sp.spawned_at = %s AND (v.upgrade IS NULL) = (u.item_id IS NULL) "
+         ... "ON CONFLICT DO NOTHING",
+           ts, cause, values, sid, spawnTs);
 }
 
 // Queues the spawn's upgrades, found by its key (steam_id, spawned_at) since they run as statements of
@@ -2083,19 +2227,6 @@ void FormatSpawnUpgrades(char[] stmt, int maxlen, const char[] sid, const char[]
          ... "AND EXISTS (SELECT 1 FROM spawn_items si WHERE si.spawn_id = sp.spawn_id AND si.item_id = w.item_id) "
          ... "ON CONFLICT DO NOTHING",
            values, sid, ts);
-}
-
-void AppendItem(StringMap seen, const char[] item, char[] values, int maxlen)
-{
-    if (item[0] == '\0') return;
-    bool dummy;
-    if (seen.GetValue(item, dummy)) return;
-    seen.SetValue(item, true);
-    g_flushItems.SetValue(item, true);
-    char q[200];
-    Quote(item, q, sizeof(q));
-    if (values[0] != '\0') StrCat(values, maxlen, ",");
-    Format(values, maxlen, "%s(%s)", values, q);
 }
 
 // ===================================================================================================
@@ -4816,11 +4947,12 @@ void StartTracking()
     // Same declaration as gg2_trace's, which detours it too.
     Address resupply = conf.GetMemSig("CINSPlayer::Resupply");
     if (resupply == Address_Null)
-        LogError("[STATS2] CINSPlayer::Resupply not found in gamedata tug2.games: a kit loaded just after a spawn is not recorded");
+        LogError("[STATS2] CINSPlayer::Resupply not found in gamedata tug2.games: kit changes after the spawn are not recorded");
     else
     {
         d = new DynamicDetour(resupply, CallConv_THISCALL, ReturnType_Void, ThisPointer_CBaseEntity);
         d.AddParam(HookParamType_Bool);
+        d.Enable(Hook_Pre, Detour_ResupplyPre);
         d.Enable(Hook_Post, Detour_ResupplyPost);
     }
     if ((d = VoteDetour(conf, "CMapVoting::StartVote")) != null)
