@@ -43,6 +43,8 @@ change. Any row can be rebuilt from the raw tables, and the schema test checks i
 | `map_votes`, `map_vote_options`, `map_vote_ballots` | the end-of-map vote: `CMapVoting::StartVote` / `RegisterVote` / `EndVote` detours and the `MapVoteStart` user message; a vote still open at map end is `cut_short` |
 | `round_perf` | the time between server frames during live play, and the most bots alive |
 | `player_feedback` | `!fb <text>` (once per 30 s per player), with where they stood and looked |
+| `admin_actions` | `OnLogAction`: every line a plugin logs with `LogAction` against a human player (slay, ignite, slap, kick, mute, rename, from a command or the admin menu), with the verb between the two players as the action and what follows as details; `round_id` NULL between rounds (issue #121) |
+| `admin_action_deaths` | `player_death`: a death in the same tick as an action on the player (slay and slap kill inside the call that logs them), or one whose killing blow's inflictor is the `entityflame` an ignite created in its tick (`OnEntityCreated` + `m_hEffectEntity`). TimeBomb and FireBomb deaths aren't linked |
 | `trace_rounds` | gg2_trace's `Trace_OnRoundStart` / `Trace_OnRoundEnd`; the trace-uploader fills in the object key (see `gg2_trace.md`) |
 
 The forwards it listens to are declared in `include/gg2_stats.inc`. Everything added for issue #113
@@ -157,6 +159,11 @@ These come from reading `server_srv.so`, not from watching a live game:
 - `time_weapon`'s `weapon` and `weapon_deploy`'s `weaponid` being theater weapon ids.
 - The order SourceMod runs `OnMapEnd` and `OnClientDisconnect` at a map change (either order is
   handled, but worth a look in the data).
+- `admin_actions` (issue #121) with a person: the rows and their links, and that Core's log and
+  gg2_admin_logger's Discord post still happen. The engine side was confirmed with bots on test
+  (2026-12-16): `sm_slay` and `sm_slap` deaths fire in the action's tick, `sm_burn` makes its flame in
+  its tick and that flame is the inflictor of the burning death, a second `sm_burn` reuses the first
+  flame, and players `gg2_burn` set alight by spreading fire aren't linked.
 - The theater capture's first run on each server: the `Theater ... read` log line, no name-check
   error, and a `theater_version_id` on the map run. Main is the real test of reading the workshop
   copy through `ImportFromFile` with its `#base` chain.
