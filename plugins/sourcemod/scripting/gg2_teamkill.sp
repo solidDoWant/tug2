@@ -31,6 +31,9 @@ ConVar   g_cvarBanTime;
 // Amnesty criteria CVars
 ConVar   g_cvarAmnestyMinKPTK;         // Minimum kills-per-TK ratio for amnesty
 ConVar   g_cvarAmnestyMinKillCount;    // Minimum total kills required for amnesty
+// Known offender criteria CVars
+ConVar   g_cvarOffenderMinKillCount;   // Minimum total kills to be a known offender
+ConVar   g_cvarOffenderMaxKPTK;        // Kills-per-TK ratio under which a player is a known offender
 // Stores the timestamps (Unix epoch seconds) of the last 3 teamkills for each player.
 // Array contents: [player index][0-2] = timestamp of each TK, with older entries shifting left when full
 int      g_PlayerTKTimestamps[MAXPLAYERS + 1][3];
@@ -61,6 +64,15 @@ public void OnPluginStart()
     g_cvarBanTime             = CreateConVar("tk_ban_basetime", "60", "Base ban time (min)", FCVAR_PROTECTED);
     g_cvarAmnestyMinKPTK      = CreateConVar("tk_amnesty_min_kptk", "250", "Minimum kills-per-TK ratio for amnesty", FCVAR_PROTECTED);
     g_cvarAmnestyMinKillCount = CreateConVar("tk_amnesty_min_kills", "1000", "Minimum total kills required for amnesty", FCVAR_PROTECTED);
+    g_cvarOffenderMinKillCount = CreateConVar("tk_offender_min_kills", "500", "Minimum total kills to be a known TK offender", FCVAR_PROTECTED);
+    g_cvarOffenderMaxKPTK      = CreateConVar("tk_offender_max_kptk", "100", "Kills-per-TK ratio under which a player is a known TK offender", FCVAR_PROTECTED);
+    // The rules live in the stats DB (v_team_kill_status), which reads these from team_kill_settings:
+    // a change is written there and the lists refreshed (issue #127).
+    g_cvarBanTime.AddChangeHook(OnSettingChanged);
+    g_cvarAmnestyMinKPTK.AddChangeHook(OnSettingChanged);
+    g_cvarAmnestyMinKillCount.AddChangeHook(OnSettingChanged);
+    g_cvarOffenderMinKillCount.AddChangeHook(OnSettingChanged);
+    g_cvarOffenderMaxKPTK.AddChangeHook(OnSettingChanged);
     // Kept so existing configs that set it still load; amnesty is only ever checked for connected
     // players, who always pass an activity cutoff (see QueryAmnestyPlayers).
     CreateConVar("tk_amnesty_time_cutoff", "7776000", "Unused since stats v2 (issue #44): only connected players are checked, and they are always recent", FCVAR_PROTECTED);
@@ -96,8 +108,47 @@ public void OnDatabaseConnected(Database db, const char[] error, any data)
 
     g_Database = db;
     LogMessage("[GG2 TEAMKILL] Successfully connected to database");
+    WriteSettings();
     QueryAmnestyPlayers();
     QueryOffenderPlayers();
+}
+
+public void OnSettingChanged(ConVar convar, const char[] oldValue, const char[] newValue)
+{
+    WriteSettings();
+    QueryAmnestyPlayers();
+    QueryOffenderPlayers();
+}
+
+// Writes the settings the rules depend on into team_kill_settings (stats_18_team_kill_rules.sql),
+// replacing whatever an older version wrote, so v_team_kill_status - which decides amnesty and
+// offenders below - and the Discord bot that explains them both see this server's own values.
+// Queued before the amnesty and offender queries on the same connection, so they run after it.
+void WriteSettings()
+{
+    if (g_Database == null) return;
+    char query[2048];
+    Format(query, sizeof(query),
+           "WITH s (setting, value, description) AS (VALUES "
+         ... "('amnesty_min_kills', %d, 'Lifetime kills of enemies needed for TK amnesty (tk_amnesty_min_kills).'), "
+         ... "('amnesty_min_kills_per_tk', %d, 'With unforgiven team kills, amnesty also needs more kills than this per unforgiven team kill (tk_amnesty_min_kptk).'), "
+         ... "('offender_min_kills', %d, 'Lifetime kills of enemies from which a player can be a known TK offender (tk_offender_min_kills).'), "
+         ... "('offender_max_kills_per_tk', %d, 'A known TK offender has fewer kills than this per unforgiven team kill (tk_offender_max_kptk).'), "
+         ... "('autoban_team_kills', 3, 'Team kills within autoban_window_minutes that auto-ban a player without amnesty. Fixed.'), "
+         ... "('autoban_window_minutes', %d, 'The auto-ban window in minutes. Fixed.'), "
+         ... "('ban_minutes', %d, 'How long the auto-ban lasts, in minutes (tk_ban_basetime).')), "
+         ... "d AS (DELETE FROM team_kill_settings WHERE setting NOT IN (SELECT setting FROM s)) "
+         ... "INSERT INTO team_kill_settings (setting, value, description, updated_at) SELECT setting, value, description, now() FROM s "
+         ... "ON CONFLICT (setting) DO UPDATE SET value = EXCLUDED.value, description = EXCLUDED.description, updated_at = EXCLUDED.updated_at",
+           g_cvarAmnestyMinKillCount.IntValue, g_cvarAmnestyMinKPTK.IntValue,
+           g_cvarOffenderMinKillCount.IntValue, g_cvarOffenderMaxKPTK.IntValue,
+           (g_TKTimeWindowSeconds + 59) / 60, g_cvarBanTime.IntValue);
+    g_Database.Query(OnSettingsWritten, query);
+}
+
+public void OnSettingsWritten(Database db, DBResultSet results, const char[] error, any data)
+{
+    HandleQueryError(results, error, "write team kill settings");
 }
 
 // Attempt to reconnect to the database
@@ -120,6 +171,7 @@ public void OnDatabaseReconnected(Database db, const char[] error, any data)
 
     g_Database = db;
     LogMessage("[GG2 TEAMKILL] Successfully reconnected to database");
+    WriteSettings();
     QueryAmnestyPlayers();
     QueryOffenderPlayers();
 }
@@ -250,14 +302,11 @@ public bool PlayerHasAmnesty(int attacker_client)
 }
 
 // Amnesty: at least tk_amnesty_min_kills lifetime kills and a kill/TK ratio above
-// tk_amnesty_min_kptk. Both come from the stats v2 view v_player_lifetime (kills of enemies, team
-// kills given), which covers all of a player's recorded play. Only connected players are looked up,
-// so the old "active within tk_amnesty_time_cutoff" test is always met and is not repeated.
-//
-// Team kills the victim forgave don't count: they are subtracted using v_team_kills, which covers
-// the same history (v2 kills and the old logs before the cutover). A player with no unforgiven team
-// kills - none at all, or all forgiven - passes the ratio, so nobody misses amnesty for never having
-// team killed.
+// tk_amnesty_min_kptk, counting only team kills the victim didn't forgive; a player with no
+// unforgiven team kills passes the ratio. The rule is v_team_kill_status.has_amnesty in the stats DB
+// (stats_18_team_kill_rules.sql), with the thresholds WriteSettings put there, so the Discord bot
+// explains exactly what is enforced (issue #127). Only connected players are looked up, so the old
+// "active within tk_amnesty_time_cutoff" test is always met and is not repeated.
 public void QueryAmnestyPlayers()
 {
     if (g_Database == null) return;
@@ -267,11 +316,8 @@ public void QueryAmnestyPlayers()
 
     char query[3072];
     Format(query, sizeof(query),
-           "SELECT l.steam_id::text FROM v_player_lifetime l "
-         ... "CROSS JOIN LATERAL (SELECT count(*) AS n FROM v_team_kills t WHERE t.attacker_steam_id = l.steam_id AND t.forgiven) f "
-         ... "WHERE l.steam_id = ANY(ARRAY[%s]::bigint[]) AND l.kills >= %i "
-         ... "AND (l.team_kills <= f.n OR l.kills::numeric / (l.team_kills - f.n) > %i)",
-           steamIdList, g_cvarAmnestyMinKillCount.IntValue, g_cvarAmnestyMinKPTK.IntValue);
+           "SELECT steam_id::text FROM v_team_kill_status WHERE steam_id = ANY(ARRAY[%s]::bigint[]) AND has_amnesty",
+           steamIdList);
 
     g_Database.Query(OnAmnestyPlayersLoaded, query);
 }
@@ -310,10 +356,10 @@ public void OnAmnestyPlayersLoaded(Database db, DBResultSet results, const char[
     }
 }
 
-// Offenders: at least 500 lifetime kills and a kill/TK ratio under 100, from v_player_lifetime as
-// for amnesty, and like amnesty counting only team kills the victim didn't forgive. A player needs at
-// least one unforgiven team kill to be an offender. The old "active in the last 90 days" test is
-// always met by a connected player.
+// Offenders: at least tk_offender_min_kills lifetime kills and a kill/TK ratio under
+// tk_offender_max_kptk, like amnesty counting only team kills the victim didn't forgive, so at least
+// one unforgiven team kill. The rule is v_team_kill_status.is_offender, as for amnesty. The old
+// "active in the last 90 days" test is always met by a connected player.
 public void QueryOffenderPlayers()
 {
     if (g_Database == null) return;
@@ -323,10 +369,7 @@ public void QueryOffenderPlayers()
 
     char query[3072];
     Format(query, sizeof(query),
-           "SELECT l.steam_id::text FROM v_player_lifetime l "
-         ... "CROSS JOIN LATERAL (SELECT count(*) AS n FROM v_team_kills t WHERE t.attacker_steam_id = l.steam_id AND t.forgiven) f "
-         ... "WHERE l.steam_id = ANY(ARRAY[%s]::bigint[]) AND l.kills >= 500 AND l.team_kills > f.n "
-         ... "AND l.kills::numeric / (l.team_kills - f.n) < 100",
+           "SELECT steam_id::text FROM v_team_kill_status WHERE steam_id = ANY(ARRAY[%s]::bigint[]) AND is_offender",
            steamIdList);
 
     g_Database.Query(OnOffenderPlayersLoaded, query);

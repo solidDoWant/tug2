@@ -94,22 +94,48 @@ BEGIN
 END $$;
 
 -- gg2_teamkill's amnesty and offender lookups as it formats them (QueryAmnestyPlayers,
--- QueryOffenderPlayers), with the thresholds as parameters (the offender ones are fixed at 500 kills
--- and 100 kills per TK in the plugin). Team kills the victim forgave don't count in either.
-CREATE FUNCTION pg_temp.amnesty(min_kills int, min_kptk int) RETURNS text[] LANGUAGE sql AS $$
-    SELECT array_agg(l.steam_id::text ORDER BY l.steam_id) FROM v_player_lifetime l
-    CROSS JOIN LATERAL (SELECT count(*) AS n FROM v_team_kills t WHERE t.attacker_steam_id = l.steam_id AND t.forgiven) f
-    WHERE l.steam_id = ANY(ARRAY[76561198000000011,76561198000000012]::bigint[]) AND l.kills >= min_kills
-    AND (l.team_kills <= f.n OR l.kills::numeric / (l.team_kills - f.n) > min_kptk) $$;
-CREATE FUNCTION pg_temp.offender(min_kills int, max_kptk int) RETURNS text[] LANGUAGE sql AS $$
-    SELECT array_agg(l.steam_id::text ORDER BY l.steam_id) FROM v_player_lifetime l
-    CROSS JOIN LATERAL (SELECT count(*) AS n FROM v_team_kills t WHERE t.attacker_steam_id = l.steam_id AND t.forgiven) f
-    WHERE l.steam_id = ANY(ARRAY[76561198000000011,76561198000000012]::bigint[]) AND l.kills >= min_kills AND l.team_kills > f.n
-    AND l.kills::numeric / (l.team_kills - f.n) < max_kptk $$;
+-- QueryOffenderPlayers): both read v_team_kill_status (issue #127), with the thresholds its
+-- WriteSettings statement puts in team_kill_settings, run here as the plugin formats it, with the
+-- thresholds as parameters. Team kills the victim forgave don't count in either.
+CREATE FUNCTION pg_temp.settings(a_kills int, a_kptk int, o_kills int, o_kptk int) RETURNS void LANGUAGE plpgsql AS $f$
+BEGIN
+    EXECUTE format($q$WITH s (setting, value, description) AS (VALUES ('amnesty_min_kills', %s, 'Lifetime kills of enemies needed for TK amnesty (tk_amnesty_min_kills).'), ('amnesty_min_kills_per_tk', %s, 'With unforgiven team kills, amnesty also needs more kills than this per unforgiven team kill (tk_amnesty_min_kptk).'), ('offender_min_kills', %s, 'Lifetime kills of enemies from which a player can be a known TK offender (tk_offender_min_kills).'), ('offender_max_kills_per_tk', %s, 'A known TK offender has fewer kills than this per unforgiven team kill (tk_offender_max_kptk).'), ('autoban_team_kills', 3, 'Team kills within autoban_window_minutes that auto-ban a player without amnesty. Fixed.'), ('autoban_window_minutes', 10, 'The auto-ban window in minutes. Fixed.'), ('ban_minutes', 60, 'How long the auto-ban lasts, in minutes (tk_ban_basetime).')), d AS (DELETE FROM team_kill_settings WHERE setting NOT IN (SELECT setting FROM s)) INSERT INTO team_kill_settings (setting, value, description, updated_at) SELECT setting, value, description, now() FROM s ON CONFLICT (setting) DO UPDATE SET value = EXCLUDED.value, description = EXCLUDED.description, updated_at = EXCLUDED.updated_at$q$,
+                   a_kills, a_kptk, o_kills, o_kptk);
+END $f$;
+CREATE FUNCTION pg_temp.amnesty(min_kills int, min_kptk int) RETURNS text[] LANGUAGE plpgsql AS $f$
+DECLARE r text[];
+BEGIN
+    PERFORM pg_temp.settings(min_kills, min_kptk, 500, 100);
+    SELECT array_agg(steam_id ORDER BY steam_id) INTO r FROM (
+        SELECT steam_id::text FROM v_team_kill_status WHERE steam_id = ANY(ARRAY[76561198000000011,76561198000000012]::bigint[]) AND has_amnesty) x;
+    RETURN r;
+END $f$;
+CREATE FUNCTION pg_temp.offender(min_kills int, max_kptk int) RETURNS text[] LANGUAGE plpgsql AS $f$
+DECLARE r text[];
+BEGIN
+    PERFORM pg_temp.settings(1000, 250, min_kills, max_kptk);
+    SELECT array_agg(steam_id ORDER BY steam_id) INTO r FROM (
+        SELECT steam_id::text FROM v_team_kill_status WHERE steam_id = ANY(ARRAY[76561198000000011,76561198000000012]::bigint[]) AND is_offender) x;
+    RETURN r;
+END $f$;
+
+-- Before the plugin has written its settings, nobody is decided either way.
+DO $$ BEGIN
+    ASSERT (SELECT bool_and(has_amnesty IS NULL AND is_offender IS NULL) FROM v_team_kill_status), 'no settings yet';
+END $$;
 
 DO $$ BEGIN
     ASSERT pg_temp.amnesty(1, 0) = ARRAY['76561198000000011'], 'amnesty lookup';
     ASSERT pg_temp.offender(500, 100) IS NULL, 'offender lookup';
+END $$;
+
+-- Rewriting the settings replaces them all: one an older plugin wrote is dropped, and each is kept once.
+INSERT INTO team_kill_settings VALUES ('retired_setting', 1, 'From an older plugin.', now());
+SELECT pg_temp.settings(1000, 250, 500, 100);
+DO $$ BEGIN
+    ASSERT (SELECT string_agg(setting || '=' || value, ',' ORDER BY setting) FROM team_kill_settings)
+           = 'amnesty_min_kills=1000,amnesty_min_kills_per_tk=250,autoban_team_kills=3,autoban_window_minutes=10,ban_minutes=60,offender_max_kills_per_tk=100,offender_min_kills=500',
+           (SELECT string_agg(setting || '=' || value, ',' ORDER BY setting) FROM team_kill_settings);
 END $$;
 
 -- Starts player 11 at 10 kills and 3 team kills (copies of their one of each; the flush above forgave
