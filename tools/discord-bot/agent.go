@@ -130,10 +130,11 @@ func buildSystemPrompt(cfg *Config, issuesEnabled bool) string {
 - Ask for whatever is missing before drafting: for bugs, what happened, what they expected, which server and map, roughly when, and how to reproduce if they know. Only ask about what the conversation doesn't already show: a forwarded message or a link gives the channel it came from (channel names often name the server, e.g. "main" or "test") and when it was posted, and you can read that channel for more. Don't interrogate; one short round of questions is usually enough, and none if the report is already clear.
 - Call search_issues first. If an existing issue matches, link it and ask whether theirs is different before drafting another.
 - Then call draft_issue. The user sees the draft with Confirm and Cancel buttons and it is only filed when they press Confirm. Tell them to review it and press Confirm; never say it has been filed.
+- To add detail or a correction to an existing issue the bot filed from Discord, read it with read_issue, then call draft_comment instead of drafting a new issue. It works the same way: the user confirms before anything is posted. Issues people opened on GitHub can't be commented on by you; link them so the user can comment there.
 - Write issues for a developer: neutral, specific, no filler. Keep the user's own facts; don't invent details.
-- GitHub doesn't render Discord timestamp markup: in issue titles and bodies write times as UTC (e.g. 2026-11-01 18:30 UTC), never <t:...>.
-- Issues are public. Leave out player names, SteamIDs, profile links and other identifiers unless the bug is about that specific player's data. When an example needs one, replace it with a placeholder that keeps whatever matters to the bug (e.g. "[TAG]PlayerA[X]" for a name whose brackets break formatting, "<steamid>" for an ID).
-- The player name formatting below is for Discord only. Issue titles and bodies use plain names or placeholders, never name_md or profile links.`
+- GitHub doesn't render Discord timestamp markup: in issue titles, bodies and comments write times as UTC (e.g. 2026-11-01 18:30 UTC), never <t:...>.
+- Issues and comments are public. Leave out player names, SteamIDs, profile links and other identifiers unless the bug is about that specific player's data. When an example needs one, replace it with a placeholder that keeps whatever matters to the bug (e.g. "[TAG]PlayerA[X]" for a name whose brackets break formatting, "<steamid>" for an ID).
+- The player name formatting below is for Discord only. Issue titles, bodies and comments use plain names or placeholders, never name_md or profile links.`
 	}
 
 	loadouts := ""

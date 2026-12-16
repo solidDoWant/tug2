@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -612,6 +613,11 @@ func botMessageText(m *discordgo.Message) string {
 			fmt.Fprintf(&text, "\n[Issue draft %q: %s]", e.Title, strings.TrimPrefix(e.Footer.Text, draftFooterPrefix))
 		case strings.HasPrefix(e.Footer.Text, filedFooterPrefix):
 			fmt.Fprintf(&text, "\n[Issue %q: filed as %s]", e.Title, e.URL)
+		case strings.HasPrefix(e.Footer.Text, commentDraftFooterPrefix):
+			fmt.Fprintf(&text, "\n[Comment draft on issue #%d %q: %s]", issueNumberFromURL(e.URL), e.Title,
+				strings.TrimPrefix(e.Footer.Text, commentDraftFooterPrefix))
+		case strings.HasPrefix(e.Footer.Text, commentedFooterPrefix):
+			fmt.Fprintf(&text, "\n[Comment on issue %s %q: posted as %s]", strings.TrimPrefix(e.Footer.Text, commentedFooterPrefix), e.Title, e.URL)
 		}
 	}
 	return strings.TrimSpace(text.String())
@@ -680,23 +686,64 @@ func splitMessage(text string, max int) []string {
 // --- issue drafts ------------------------------------------------------------
 
 // The draft lives in the message's embed (title = issue title, description =
-// body), so confirming needs no server-side state and survives restarts.
+// body), so confirming needs no server-side state and survives restarts. A
+// comment draft's title is the issue's, linked to it, and its number is read
+// back from that link.
 const (
-	draftFooterPrefix = "Issue draft · "
-	filedFooterPrefix = "Filed on GitHub · "
-	confirmPrefix     = "issue_confirm"
-	cancelPrefix      = "issue_cancel"
+	draftFooterPrefix        = "Issue draft · "
+	filedFooterPrefix        = "Filed on GitHub · "
+	commentDraftFooterPrefix = "Comment draft · "
+	commentedFooterPrefix    = "Commented on GitHub · "
+	confirmPrefix            = "issue_confirm"
+	cancelPrefix             = "issue_cancel"
 )
 
+// draftPrefix is the footer prefix of a draft (issue or comment) in any
+// state but filed, or "".
+func draftPrefix(footer string) string {
+	for _, p := range []string{draftFooterPrefix, commentDraftFooterPrefix} {
+		if strings.HasPrefix(footer, p) {
+			return p
+		}
+	}
+	return ""
+}
+
+// issueNumberFromURL is 116 for an issue URL ending in /issues/116, else 0.
+func issueNumberFromURL(url string) int {
+	_, n, ok := strings.Cut(url, "/issues/")
+	if !ok {
+		return 0
+	}
+	number, err := strconv.Atoi(n)
+	if err != nil || number <= 0 {
+		return 0
+	}
+	return number
+}
+
 func kindLabel(kind IssueKind) string {
-	if kind == IssueFeature {
+	switch kind {
+	case IssueFeature:
 		return "Feature request"
+	case IssueCommentKind:
+		return "Comment"
 	}
 	return "Bug report"
 }
 
 // draftEmbed renders a draft in a state such as "awaiting confirmation".
 func draftEmbed(d IssueDraft, state string) *discordgo.MessageEmbed {
+	if d.Kind == IssueCommentKind {
+		return &discordgo.MessageEmbed{
+			Author:      &discordgo.MessageEmbedAuthor{Name: fmt.Sprintf("Comment on issue #%d", d.Number)},
+			Title:       d.Title,
+			URL:         d.URL,
+			Description: d.Body,
+			Color:       0x8b949e, // GitHub's muted grey
+			Footer:      &discordgo.MessageEmbedFooter{Text: commentDraftFooterPrefix + state},
+		}
+	}
 	color := 0xd73a4a // GitHub's bug red
 	if d.Kind == IssueFeature {
 		color = 0xa2eeef
@@ -731,9 +778,13 @@ func draftLabels(embed *discordgo.MessageEmbed) []string {
 
 // draftButtons carry the kind and the reporter's ID, so only they can act.
 func draftButtons(kind IssueKind, userID string, disabled bool) []discordgo.MessageComponent {
+	confirm := "Confirm and file"
+	if kind == IssueCommentKind {
+		confirm = "Confirm and post"
+	}
 	return []discordgo.MessageComponent{discordgo.ActionsRow{Components: []discordgo.MessageComponent{
 		discordgo.Button{
-			Label: "Confirm and file", Style: discordgo.SuccessButton, Disabled: disabled,
+			Label: confirm, Style: discordgo.SuccessButton, Disabled: disabled,
 			CustomID: fmt.Sprintf("%s:%s:%s", confirmPrefix, kind, userID),
 		},
 		discordgo.Button{
@@ -780,6 +831,13 @@ func (b *Bot) onInteraction(s *discordgo.Session, i *discordgo.InteractionCreate
 	}
 	embed := i.Message.Embeds[0]
 	draft := IssueDraft{Kind: IssueKind(kind), Title: embed.Title, Body: embed.Description, Labels: draftLabels(embed)}
+	if draft.Kind == IssueCommentKind {
+		draft.Number, draft.URL = issueNumberFromURL(embed.URL), embed.URL
+		if draft.Number == 0 {
+			b.ephemeral(i, "This draft is missing the issue it comments on.")
+			return
+		}
+	}
 
 	if action == cancelPrefix {
 		b.metrics.Issue(draft.Kind, "cancelled")
@@ -830,38 +888,47 @@ func (b *Bot) onInteraction(s *discordgo.Session, i *discordgo.InteractionCreate
 	defer cancel()
 	// Drafts are only posted in threads, so this links the whole conversation.
 	link := fmt.Sprintf("https://discord.com/channels/%s/%s", i.GuildID, i.ChannelID)
-	issueURL, err := b.issues.Create(ctx, draft, link)
+	post, announce, what := b.issues.Create, filedMessage, "filed issue"
+	if draft.Kind == IssueCommentKind {
+		post, announce, what = b.issues.Comment, func(url string) string { return commentedMessage(draft.Number, url) }, "posted comment"
+	}
+	postedURL, err := post(ctx, draft, link)
 	if err != nil {
-		slog.Error("filing issue", "user", user.ID, "err", err)
+		slog.Error("posting to GitHub", "kind", draft.Kind, "issue", draft.Number, "user", user.ID, "err", err)
 		b.metrics.Issue(draft.Kind, "failed")
 		b.limits.RefundIssue(user.ID)
 		enabled := draftButtons(draft.Kind, ownerID, false)
 		_, _ = s.InteractionResponseEdit(i.Interaction, &discordgo.WebhookEdit{Components: &enabled})
 		_, _ = s.FollowupMessageCreate(i.Interaction, true, &discordgo.WebhookParams{
-			Content: "Filing failed; please try again in a bit.", Flags: discordgo.MessageFlagsEphemeral,
+			Content: "Posting to GitHub failed; please try again in a bit.", Flags: discordgo.MessageFlagsEphemeral,
 		})
 		return
 	}
-	slog.Info("filed issue", "user", user.ID, "url", issueURL)
+	slog.Info(what, "kind", draft.Kind, "issue", draft.Number, "user", user.ID, "url", postedURL)
 	b.metrics.Issue(draft.Kind, "filed")
-	b.editDraft(i, filedEmbed(draft, issueURL))
+	b.editDraft(i, filedEmbed(draft, postedURL))
 
 	// Announce it separately too, as a reply to the draft, so the link is easy
-	// to find and the model sees in the history that it was filed.
+	// to find and the model sees in the history that it was posted.
 	if _, err := s.ChannelMessageSendComplex(i.ChannelID, &discordgo.MessageSend{
-		Content:         filedMessage(issueURL),
+		Content:         announce(postedURL),
 		Reference:       &discordgo.MessageReference{MessageID: i.Message.ID, ChannelID: i.ChannelID, GuildID: i.GuildID},
 		AllowedMentions: noMentions,
 	}); err != nil {
-		slog.Error("announcing filed issue", "url", issueURL, "err", err)
+		slog.Error("announcing GitHub post", "url", postedURL, "err", err)
 	}
 }
 
-// filedEmbed is a filed issue: the title links to it and the footer says so.
-// An embed footer can't hold a link, so the URL goes on the title.
+// filedEmbed is a filed issue or posted comment: the title links to it and
+// the footer says so. An embed footer can't hold a link, so the URL goes on
+// the title.
 func filedEmbed(d IssueDraft, url string) *discordgo.MessageEmbed {
 	e := draftEmbed(d, "")
 	e.URL = url
+	if d.Kind == IssueCommentKind {
+		e.Footer.Text = fmt.Sprintf("%s#%d", commentedFooterPrefix, d.Number)
+		return e
+	}
 	e.Footer.Text = filedFooterPrefix + issueRef(url)
 	return e
 }
@@ -876,6 +943,10 @@ func issueRef(url string) string {
 
 func filedMessage(url string) string {
 	return fmt.Sprintf("Filed as issue %s: %s", issueRef(url), url)
+}
+
+func commentedMessage(number int, url string) string {
+	return fmt.Sprintf("Commented on issue #%d: %s", number, url)
 }
 
 // updateDraft responds to the click by rewriting the draft message in place.

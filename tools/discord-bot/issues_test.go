@@ -35,6 +35,12 @@ func TestIssueTrackerGitHubApp(t *testing.T) {
 		mu.Unlock()
 		w.Write([]byte(`{"id": 77}`))
 	})
+	mux.HandleFunc("GET /app", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		authSeen["app"] = r.Header.Get("Authorization")
+		mu.Unlock()
+		w.Write([]byte(`{"id": 12345, "slug": "example-bot"}`))
+	})
 	mux.HandleFunc("POST /app/installations/77/access_tokens", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusCreated)
 		w.Write([]byte(`{"token": "installation-token", "expires_at": "2099-01-01T00:00:00Z"}`))
@@ -116,6 +122,12 @@ func TestIssueTrackerGitHubApp(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
+	if tracker.login != "example-bot[bot]" {
+		t.Errorf("login = %q, want the app slug's bot user", tracker.login)
+	}
+	if !strings.HasPrefix(authSeen["app"], "Bearer ") {
+		t.Errorf("the app lookup must use the app JWT, got %q", authSeen["app"])
+	}
 	if !strings.HasPrefix(authSeen["installation"], "Bearer ") {
 		t.Errorf("installation lookup must use the app JWT, got %q", authSeen["installation"])
 	}
