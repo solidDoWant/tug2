@@ -1,8 +1,8 @@
 // gg2_stats2 - stats v2 recorder (issue #44).
 //
 // Records raw game facts into the stats v2 tables: the match timeline (build, boot, map runs,
-// rounds, survival levels, counterattacks), who was on which team and class when, every death with a
-// human on either side, objectives, revives, heals, fire support calls, loadouts at spawn, and the
+// rounds, survival levels, counterattacks), who was on which team and class when, every death of a human
+// or a bot, objectives, revives, heals, fire support calls, loadouts at spawn, and the
 // per-round counters that are too many to keep one row each (shots, hits, damage, ...). Totals are never
 // stored: the views in stats_05..07.sql derive them. See stats_01_schema.sql for the tables.
 //
@@ -2025,7 +2025,9 @@ public Action Event_PlayerDeath(Event event, const char[] name, bool dontBroadca
     if (victim < 1 || !IsClientInGame(victim)) return Plugin_Continue;
     bool victimHuman   = IsHuman(victim);
     bool attackerHuman = IsHuman(attacker);
-    if (!victimHuman && !attackerHuman) return Plugin_Continue;    // bot vs bot
+    // Every death is recorded, a bot's with no human on either side too (a slay, a fall, fire, another
+    // bot: issue #123), so bot deaths add up. Those rows count for no player: v_kills gives them a kind
+    // that no per-player stat reads for them, and the heatmap draws them on their own.
     // A human not yet authenticated has neither a SteamID nor a bot name: no row can name them.
     if (!victimHuman && !IsFakeClient(victim)) return Plugin_Continue;
 

@@ -48,7 +48,9 @@ CREATE TABLE IF NOT EXISTS spawn_upgrades (
     FOREIGN KEY (spawn_id, weapon_item_id) REFERENCES spawn_items
 );
 
--- Every player_death with a human on either side. Each side's team is as the game had it at the death
+-- Every player_death: a human's, and a bot's whatever killed it (a player, the world, an admin's slay,
+-- itself, another bot). Bot deaths with no human on either side were left out until issue #123, so
+-- older rounds have only those with a human. Each side's team is as the game had it at the death
 -- (humans and bots alike), so a kill's kind needs nothing but its own row.
 CREATE TABLE IF NOT EXISTS kills (
     kill_id            BIGSERIAL PRIMARY KEY,

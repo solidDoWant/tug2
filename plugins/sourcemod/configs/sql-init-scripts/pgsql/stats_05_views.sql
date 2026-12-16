@@ -19,7 +19,7 @@ SELECT k.*,
        vc.class_template AS victim_bot_class, ac.class_template AS attacker_bot_class,
        (r.live_at IS NOT NULL AND k.killed_at >= r.live_at
             AND (r.ended_at IS NULL OR k.killed_at <= r.ended_at)) AS during_live,
-       stats_kill_kind(k.attacker_steam_id, k.attacker_bot_name, k.victim_steam_id, k.attacker_team, k.victim_team) AS kind
+       stats_death_kind(k.attacker_steam_id, k.attacker_bot_name, k.victim_steam_id, k.victim_bot_name, k.attacker_team, k.victim_team) AS kind
 FROM kills k
 JOIN rounds r USING (round_id)
 LEFT JOIN bot_classes vc ON vc.bot_class_id = k.victim_bot_class_id

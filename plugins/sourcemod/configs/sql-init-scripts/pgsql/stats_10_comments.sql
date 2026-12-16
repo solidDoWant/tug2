@@ -4,7 +4,7 @@
 -- =====================================================
 
 COMMENT ON VIEW v_cutover IS 'When v2 recording began on this server (its first map run). Old history is used before it.';
-COMMENT ON VIEW v_kills IS 'kills plus each side''s team and the kind of death. Use this, not kills, for counting.';
+COMMENT ON VIEW v_kills IS 'kills plus each side''s team and the kind of death. Use this, not kills, for counting. It has bots'' deaths with no human on either side too (kind world, suicide for a slay, or team_kill by another bot; since 2026-12): for bots killed by players add attacker_steam_id IS NOT NULL.';
 COMMENT ON VIEW v_hits IS 'hits plus the bots'' class names, whether the round was live, and the kind of hit. Hits that did not kill; a killing blow is its v_kills row (kills.damage). Use this, not hits, for counting.';
 COMMENT ON COLUMN v_hits.kind IS 'enemy, team_kill (a hit on a teammate), suicide (own damage) or world (fall, fire, ...).';
 COMMENT ON VIEW v_killstreaks IS 'Best killstreak per player in v2 data: enemy kills between deaths, carried across rounds.';

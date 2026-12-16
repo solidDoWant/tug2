@@ -69,6 +69,7 @@ func (s *Store) GetMap(ctx context.Context, mapName string, positions int) (*Map
 		FROM v_kills k
 		WHERE k.round_id IN (SELECT r.round_id FROM rounds r JOIN map_runs m USING (map_run_id) WHERE m.map_name = $1)
 		  AND num_nonnulls(k.victim_x, k.attacker_x) > 0
+		  AND num_nonnulls(k.victim_steam_id, k.attacker_steam_id) > 0
 		ORDER BY k.killed_at DESC, k.kill_id DESC LIMIT $2`, mapName, positions)
 	if err != nil {
 		return nil, err

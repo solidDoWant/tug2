@@ -149,7 +149,8 @@ func (ts *Toolset) addHeatmapTool(cfg *Config, servers []string, db statsDB) {
 		"map":    prop("string", "The map, by name or part of it (e.g. ministry, mountain_lake)."),
 		"show": enumProp("What the heat shows: bots_killed (where players killed bots, at the bot), player_deaths (where players died), "+
 			"players_killing_from (where players stood when killing bots), bots_killing_from (where bots stood when killing players: dangerous angles), "+
-			"damage_taken (players' deaths plus hits they survived), explosions (where grenades and rockets went off). Default bots_killed.", shows),
+			"damage_taken (players' deaths plus hits they survived), explosions (where grenades and rockets went off), bots_died_other (where bots died with no player involved: "+
+			"admin slays, falls, fire, other bots; recorded since December 2026). Default bots_killed.", shows),
 		"view": enumProp("heat (default); compare: two heats side by side (show and compare_with); difference: where players die more or less than "+
 			"their share of the map's kills (needs a few hundred player deaths to mean much).", views),
 		"compare_with": enumProp("The right-hand panel of view=compare. Default player_deaths (bots_killed when show is player_deaths).", shows),

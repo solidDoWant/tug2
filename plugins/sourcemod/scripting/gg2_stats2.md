@@ -24,7 +24,7 @@ change. Any row can be rebuilt from the raw tables, and the schema test checks i
 | `sessions`, `name_changes` | first admin check per SteamID, `player_disconnect`, `player_changename`. Names are kept without bm2_respawn's class tags (`[ADMIN]`, `[MEDIC]`, `[SGT]`, `[MG]`), so a tag change isn't a name change |
 | `player_spans` | `player_team`, `player_pick_squad`, round start/end, disconnects |
 | `spawns`, `spawn_items` | `player_spawn` + 0.5 s: gear by theater name, weapons by classname |
-| `kills`, `team_kill_forgives` | `player_death` (each side's team, positions, assister, deathflags, last hitgroup, killer's stance and aim), and the killing blow's damage from its `player_hurt`; `TeamKill_OnForgiven` |
+| `kills`, `team_kill_forgives` | every `player_death`, bots' included (each side's team, positions, assister, deathflags, last hitgroup, killer's stance and aim), and the killing blow's damage from its `player_hurt`; `TeamKill_OnForgiven` |
 | `hits` | every other `player_hurt` with a human on either side: both sides, positions, weapon, hitgroup, damage, health left, damage bits, attacker's stance and aim |
 | `objective_events`, `objective_participants` | `controlpoint_captured` / `_neutralized` (cappers), `object_destroyed`, plus a cache's own damage hook for caches the game credits to nobody (a bomber's IED) |
 | `revives`, `revive_helpers`, `heals`, `heal_holds` | bm2_respawn's `Stats_OnRevive`, `Stats_OnHealTick`, `Stats_OnHealHold` |

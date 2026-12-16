@@ -53,7 +53,7 @@ LEFT JOIN map_runs mr ON mr.map_run_id = r.map_run_id;
 CREATE OR REPLACE VIEW v_admin_action_deaths AS
 SELECT d.admin_action_id, d.kill_id, k.round_id, k.killed_at, a.acted_at, d.cause,
        a.admin_steam_id, a.target_steam_id AS victim_steam_id, a.action, a.details, k.weapon_name,
-       stats_kill_kind(k.attacker_steam_id, k.attacker_bot_name, k.victim_steam_id, k.attacker_team, k.victim_team) AS kind
+       stats_death_kind(k.attacker_steam_id, k.attacker_bot_name, k.victim_steam_id, k.victim_bot_name, k.attacker_team, k.victim_team) AS kind
 FROM admin_action_deaths d
 JOIN admin_actions a USING (admin_action_id)
 JOIN kills k USING (kill_id);
