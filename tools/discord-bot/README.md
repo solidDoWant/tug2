@@ -696,7 +696,9 @@ same incident filters (kill IDs, a kill kind, a player, a weapon):
 - **Size and cost:** 15 fps at the heatmap's size. A 20-minute round takes
   about 2 s and comes out around 1 MB. A video over 9.5 MB is encoded again
   at lower quality, then refused (Discord's limit for bots on a server
-  without boosts is 10 MB). One video is made at a time, with a 90 s limit.
+  without boosts is 10 MB). One video is made at a time, with a 90 s limit,
+  on 4 encoder threads. Encoding takes about 110 MB on top of the bot's
+  usual memory, so the pod's memory limit has to allow for it.
 - **Encoding:** FFmpeg 9.0 with libx264, through
   [go-astiav](https://github.com/asticode/go-astiav), built from source in
   the Dockerfile with only the x264 encoder, the MP4 muxer and swscale, and

@@ -33,14 +33,15 @@ func (m *memFile) Write(p []byte) (int, error) {
 }
 
 func (m *memFile) Seek(offset int64, whence int) (int64, error) {
-	switch whence & 0xFFFF {
+	if whence&0x10000 != 0 { // AVSEEK_SIZE: the size, without moving
+		return int64(len(m.b)), nil
+	}
+	switch whence &^ 0x20000 { // without AVSEEK_FORCE
 	case io.SeekStart:
 	case io.SeekCurrent:
 		offset += m.pos
 	case io.SeekEnd:
 		offset += int64(len(m.b))
-	case 0x10000: // AVSEEK_SIZE: the size, without moving
-		return int64(len(m.b)), nil
 	default:
 		return 0, fmt.Errorf("unsupported seek whence %d", whence)
 	}
@@ -61,23 +62,44 @@ func encodeMP4(w, h, fps, crf int, frames func(yield func(*image.RGBA) error) er
 	if codec == nil {
 		return nil, errors.New("libx264 is not built in")
 	}
+	// Freed in reverse: the muxer before its output, the encoder last.
+	var cleanup []func()
+	defer func() {
+		for i := len(cleanup) - 1; i >= 0; i-- {
+			cleanup[i]()
+		}
+	}()
 	cc := astiav.AllocCodecContext(codec)
 	if cc == nil {
 		return nil, errors.New("allocating the encoder failed")
 	}
-	defer cc.Free()
+	cleanup = append(cleanup, cc.Free)
 	cc.SetWidth(w)
 	cc.SetHeight(h)
 	cc.SetPixelFormat(astiav.PixelFormatYuv420P)
 	cc.SetTimeBase(astiav.NewRational(1, fps))
 	cc.SetFramerate(astiav.NewRational(fps, 1))
 	cc.SetGopSize(fps * 2) // a keyframe every 2 s, for seeking
+	// swscale converts RGB with BT.601 coefficients into limited range; say
+	// so, or players guess (BT.709 for HD) and shift the colours.
+	cc.SetColorRange(astiav.ColorRangeMpeg)
+	cc.SetColorSpace(astiav.ColorSpaceSmpte170M)
+	cc.SetColorPrimaries(astiav.ColorPrimariesSmpte170M)
+	cc.SetColorTransferCharacteristic(astiav.ColorTransferCharacteristicSmpte170M)
+	// A few threads: the bot shares its node, and a round takes seconds anyway.
+	cc.SetThreadCount(playbackThreads)
 
+	out := &memFile{}
+	ioc, err := astiav.AllocIOContext(1<<16, true, nil, out.Seek, out.Write)
+	if err != nil {
+		return nil, fmt.Errorf("allocating the output: %w", err)
+	}
+	cleanup = append(cleanup, ioc.Free)
 	fc, err := astiav.AllocOutputFormatContext(nil, "mp4", "")
 	if err != nil {
 		return nil, fmt.Errorf("allocating the muxer: %w", err)
 	}
-	defer fc.Free()
+	cleanup = append(cleanup, fc.Free)
 	if fc.OutputFormat().Flags().Has(astiav.IOFormatFlagGlobalheader) {
 		cc.SetFlags(cc.Flags().Add(astiav.CodecContextFlagGlobalHeader))
 	}
@@ -98,12 +120,6 @@ func encodeMP4(w, h, fps, crf int, frames func(yield func(*image.RGBA) error) er
 	}
 	st.SetTimeBase(cc.TimeBase())
 
-	out := &memFile{}
-	ioc, err := astiav.AllocIOContext(1<<16, true, nil, out.Seek, out.Write)
-	if err != nil {
-		return nil, fmt.Errorf("allocating the output: %w", err)
-	}
-	defer ioc.Free()
 	fc.SetPb(ioc)
 	if err := fc.WriteHeader(nil); err != nil {
 		return nil, fmt.Errorf("writing the header: %w", err)

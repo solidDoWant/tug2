@@ -35,8 +35,10 @@ RUN curl -fsSLo ffmpeg.tar.xz https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSIO
 
 FROM ffmpeg AS build
 
+# FFmpeg's static .pc files list x264 and the system libraries in Libs, so
+# plain pkg-config links everything (cgo only takes PKG_CONFIG's first word,
+# so --static can't be passed that way).
 ENV PKG_CONFIG_PATH=/opt/ffmpeg/lib/pkgconfig \
-    PKG_CONFIG="pkg-config --static" \
     CGO_ENABLED=1
 
 WORKDIR /src

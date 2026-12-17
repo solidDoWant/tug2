@@ -71,6 +71,10 @@ func TestPlanPlayback(t *testing.T) {
 	if _, err := planPlayback(d, 1); err == nil {
 		t.Error("a 20-minute video at 1x was accepted")
 	}
+	// A tiny speed must not overflow the frame count into an accepted plan.
+	if _, err := planPlayback(d, 1e-20); err == nil {
+		t.Error("speed 1e-20 was accepted")
+	}
 	if _, err := planPlayback(testHeatData(0), 0); err == nil {
 		t.Error("nothing to play was accepted")
 	}
@@ -79,6 +83,18 @@ func TestPlanPlayback(t *testing.T) {
 	at := func(sec float64) string { return playbackPhase(d, p, p.events[0].At+sec) }
 	if at(10) != "attacking A" || at(400) != "attacking B" || at(650) != "counterattack on B" {
 		t.Errorf("phases %q, %q, %q", at(10), at(400), at(650))
+	}
+	// Between two rounds the label stays with the round that just ended.
+	d2 := playbackTestData()
+	last := d2.Events[len(d2.Events)-1].At
+	d2.Events = append(d2.Events, heatEvent{Round: 8, At: last + 300, Kind: evBotKilled, Phase: -1})
+	d2.Phases[8] = &roundPhases{}
+	p2, err := planPlayback(d2, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := playbackPhase(d2, p2, last+100); got != "attacking B" {
+		t.Errorf("between rounds: %q", got)
 	}
 }
 
@@ -145,7 +161,13 @@ func TestPlaybackTool(t *testing.T) {
 		t.Errorf("query %+v", q)
 	}
 	enc2, _ := json.Marshal(out)
-	for _, want := range []string{`"deaths":80`, `"speed":15`, `"video_seconds":80`} {
+	if !db.heatQuery.NoHits {
+		t.Error("playback loaded hits")
+	}
+	if _, err := ts.Run(context.Background(), tc, "map_playback", json.RawMessage(`{"round_ids":[7]}`)); err == nil {
+		t.Error("a second video in one answer was accepted")
+	}
+	for _, want := range []string{`"deaths":80`, `"speed":15`, `"video_seconds":80`, `"from_unix":`, `"to_unix":`} {
 		if !strings.Contains(string(enc2), want) {
 			t.Errorf("summary lacks %s: %s", want, enc2)
 		}
@@ -157,7 +179,7 @@ func TestPlaybackTool(t *testing.T) {
 		t.Errorf("window query %+v", q)
 	}
 	for _, bad := range []string{`{}`, `{"map":"x"}`, `{"since":"2026-12-07","until":"2026-12-08"}`,
-		`{"map":"x","since":"2026-12-07 00:00","until":"2026-12-07 04:00"}`, `{"round_ids":[7],"speed":-1}`,
+		`{"map":"x","since":"2026-12-07 00:00","until":"2026-12-07 04:00"}`, `{"round_ids":[7],"speed":-1}`, `{"round_ids":[7],"speed":0.5}`, `{"round_ids":[7],"speed":1e-20}`,
 		`{"round_ids":[7],"kill_kind":"friendly"}`, `{"round_ids":[1,2,3,4,5,6,7,8,9,10,11]}`} {
 		if _, err := ts.Run(context.Background(), &toolContext{}, "map_playback", json.RawMessage(bad)); err == nil {
 			t.Errorf("%s accepted", bad)

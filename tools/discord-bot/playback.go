@@ -36,6 +36,10 @@ const (
 	// Discord's attachment limit for bots on a server without boosts is 10 MiB.
 	playbackMaxBytes = 9_500_000
 	playbackDeadline = 90 * time.Second
+	// x264's threads: enough for a round in a few seconds.
+	playbackThreads = 4
+	// The longest video, at a speed the model picked.
+	playbackMaxFrames = int(playbackMaxVideo*playbackFPS) * 2
 )
 
 // playbackSpeeds are the speeds offered, slowest first: the first that fits
@@ -91,9 +95,11 @@ func planPlayback(d *heatData, speed float64) (*playbackPlan, error) {
 		}
 	}
 	p.speed = speed
-	p.frames = int(math.Ceil(span/speed*playbackFPS)) + 1
-	if max := int(playbackMaxVideo*playbackFPS) * 2; p.frames > max {
+	// Compared as floats: a tiny speed would overflow an int.
+	if frames := math.Ceil(span/speed*playbackFPS) + 1; frames > float64(playbackMaxFrames) {
 		return nil, fmt.Errorf("at %gx that would be a %.0f s video; ask for a shorter window or a faster speed", speed, span/speed)
+	} else {
+		p.frames = int(frames)
 	}
 	return p, nil
 }
@@ -248,14 +254,15 @@ func drawPlaybackFrames(ctx context.Context, d *heatData, plan *playbackPlan, la
 }
 
 // playbackPhase is what the attackers were doing at t, in a checkpoint round:
-// the round is the one of the nearest event.
+// the round is the one of the last event at or before t (the first event's,
+// before it).
 func playbackPhase(d *heatData, plan *playbackPlan, t float64) string {
 	if d.Phases == nil {
 		return ""
 	}
-	i := sort.Search(len(plan.events), func(i int) bool { return plan.events[i].At >= t })
-	if i == len(plan.events) {
-		i--
+	i := sort.Search(len(plan.events), func(i int) bool { return plan.events[i].At > t }) - 1
+	if i < 0 {
+		i = 0
 	}
 	cp, counter := d.Phases[plan.events[i].Round].phaseAt(t)
 	switch {
@@ -355,17 +362,17 @@ func (ts *Toolset) addPlaybackTool(cfg *Config, servers []string, db statsDB) {
 	props := map[string]any{
 		"server": enumProp("Which game server. Default "+servers[0]+".", servers),
 		"round_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"},
-			"description": "The round to play back (rounds.round_id / v_kills.round_id); several consecutive rounds of one map play one after another. Give this or since and until."},
+			"description": "The round to play back (rounds.round_id / v_kills.round_id). Several rounds must be of one map; they play as one timeline, including the time between them, so give consecutive ones. Give this or since and until."},
 		"map":       prop("string", "The map, by name or part of it. Needed with since/until; with round_ids it is the one they were played on."),
 		"since":     prop("string", "Start of a window to play back, UTC: YYYY-MM-DD HH:MM or YYYY-MM-DD HH:MM:SS. At most 3 hours before until."),
 		"until":     prop("string", "End of the window, UTC, exclusive (same formats as since)."),
 		"game_mode": prop("string", "Game mode, e.g. checkpoint. Default: the mode the map was played in most in the window."),
 		"steam_id":  prop("string", "Only kills, deaths and explosions involving this player (SteamID64 from find_players)."),
-		"weapon":    prop("string", "Only kills with weapons whose name contains this."),
+		"weapon":    prop("string", "Only kills and explosions whose weapon or explosive name contains this (so a gun's name leaves no explosions)."),
 		"kill_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"},
-			"description": "Only these kills (v_kills.kill_id), e.g. one player's team kills in the round."},
-		"kill_kind": enumProp("Only kills of this kind (v_kills.kind), e.g. team_kill.", heatKillKinds),
-		"speed":     prop("number", "Playback speed (game seconds per video second). Default: the slowest that fits the span into 90 seconds of video."),
+			"description": "Only these kills (v_kills.kill_id), e.g. one player's team kills in the round. Draws only those kills: no explosions or other deaths."},
+		"kill_kind": enumProp("Only kills of this kind (v_kills.kind), e.g. team_kill. Draws only those kills: no explosions or other deaths.", heatKillKinds),
+		"speed":     prop("number", "Playback speed, 1 to 600 (game seconds per video second). Default: the slowest that fits the span into 90 seconds of video; at most 180 seconds of video."),
 	}
 	ts.add("map_playback",
 		"Make a video of a round (or a window of up to 3 hours) on one map: each kill (with a killer-to-victim line), bot death and explosion "+
@@ -397,11 +404,14 @@ func (ts *Toolset) addPlaybackTool(cfg *Config, servers []string, db statsDB) {
 			if len(in.RoundIDs) > 10 || len(in.KillIDs) > 500 {
 				return nil, fmt.Errorf("at most 10 round_ids and 500 kill_ids")
 			}
-			if in.Speed < 0 || in.Speed > 600 {
+			if in.Speed != 0 && (in.Speed < 1 || in.Speed > 600) {
 				return nil, fmt.Errorf("speed is between 1 and 600")
 			}
+			if tc.playback != nil {
+				return nil, fmt.Errorf("one video per answer, and one has already been made")
+			}
 			q := heatQuery{Map: in.Map, Mode: strings.TrimSpace(in.GameMode), Weapon: strings.TrimSpace(in.Weapon),
-				Rounds: in.RoundIDs, Kills: in.KillIDs, KillKind: in.KillKind, From: time.Unix(0, 0).UTC(), To: time.Now().UTC().Add(time.Hour)}
+				Rounds: in.RoundIDs, Kills: in.KillIDs, KillKind: in.KillKind, NoHits: true, From: time.Unix(0, 0).UTC(), To: time.Now().UTC().Add(time.Hour)}
 			var err error
 			switch {
 			case len(in.RoundIDs) > 0 || len(in.KillIDs) > 0:
@@ -438,14 +448,18 @@ func (ts *Toolset) addPlaybackTool(cfg *Config, servers []string, db statsDB) {
 			if err != nil {
 				return nil, err
 			}
-			ctx, cancel := context.WithTimeout(ctx, playbackDeadline)
-			defer cancel()
+			wait := time.NewTimer(playbackDeadline)
+			defer wait.Stop()
 			select {
 			case playbackSem <- struct{}{}:
 				defer func() { <-playbackSem }()
-			case <-ctx.Done():
+			case <-wait.C:
 				return nil, fmt.Errorf("another video is being made; try again in a minute")
+			case <-ctx.Done():
+				return nil, ctx.Err()
 			}
+			ctx, cancel := context.WithTimeout(ctx, playbackDeadline)
+			defer cancel()
 			start := time.Now()
 			mp4, err := renderPlayback(ctx, d, plan, playbackEncoder)
 			if err != nil {
@@ -462,6 +476,8 @@ func (ts *Toolset) addPlaybackTool(cfg *Config, servers []string, db statsDB) {
 				"explosions":    plan.exps,
 				"from":          time.Unix(int64(plan.start), 0).UTC().Format(time.RFC3339),
 				"to":            time.Unix(int64(plan.end), 0).UTC().Format(time.RFC3339),
+				"from_unix":     int64(plan.start),
+				"to_unix":       int64(plan.end),
 				"speed":         plan.speed,
 				"video_seconds": math.Round(span / plan.speed),
 				"video":         "Posted below your reply. Don't describe its colours.",

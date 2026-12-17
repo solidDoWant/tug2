@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -19,6 +20,7 @@ func TestEncodePlayback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Log("resident before:", vmStatus("VmRSS:"))
 	start := time.Now()
 	out, err := renderPlayback(context.Background(), d, p, encodeMP4)
 	if err != nil {
@@ -35,9 +37,21 @@ func TestEncodePlayback(t *testing.T) {
 	if len(out) > playbackMaxBytes {
 		t.Errorf("%d bytes, over the limit", len(out))
 	}
+	// Peak memory, FFmpeg's included (the bot's pod has a limit).
+	t.Log("peak resident:", vmStatus("VmHWM:"))
 	if name := os.Getenv("PLAYBACK_TEST_OUT"); name != "" {
 		if err := os.WriteFile(name, out, 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
+}
+
+func vmStatus(key string) string {
+	status, _ := os.ReadFile("/proc/self/status")
+	for _, line := range strings.Split(string(status), "\n") {
+		if strings.HasPrefix(line, key) {
+			return strings.TrimSpace(strings.TrimPrefix(line, key))
+		}
+	}
+	return "?"
 }

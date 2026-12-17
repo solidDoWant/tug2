@@ -125,6 +125,8 @@ type heatQuery struct {
 	Rounds   []int64
 	Kills    []int64
 	KillKind string
+	// NoHits leaves out hits that didn't kill (playback doesn't draw them).
+	NoHits bool
 }
 
 // killsOnly is set when the query picks kills (by ID or kind), so the other
@@ -447,7 +449,7 @@ func loadHeatData(ctx context.Context, tx pgx.Tx, q heatQuery) (*heatData, error
 		d.Events = append(d.Events, other...)
 	}
 
-	if haveHits && !q.killsOnly() {
+	if haveHits && !q.killsOnly() && !q.NoHits {
 		rows, err = tx.Query(ctx, `SELECT h.round_id, extract(epoch FROM h.hit_at)::float8, h.victim_x, h.victim_y, h.victim_z,
 				h.attacker_x, h.attacker_y, h.attacker_z, h.attacker_steam_id IS NOT NULL
 			FROM hits h `+scope+` AND h.hit_at >= $3 AND h.hit_at < $4 AND h.victim_steam_id IS NOT NULL AND h.victim_x IS NOT NULL
