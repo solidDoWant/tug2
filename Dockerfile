@@ -1619,6 +1619,18 @@ ENV CASECACHE_EXCLUDE=/insurgency/scripts/theaters:/insurgency/models
 # is what lets the content image be republished without rebuilding or redeploying this one.
 COPY --from=sourcemod-plugins-gg2-fastdl --chown=0:0 /insurgency /opt/insurgency-server/insurgency/
 
+# What gg2_fastdl writes at runtime, as the server's user: the hashed theater files (scripts/theaters),
+# the fastdl models (models/, created here so its hashed subdirectories can be made under it) and the
+# manifest cache in configs/, which is otherwise root-owned. Made writable here on purpose. Before,
+# the first two only worked because COPY carries the build checkout's directory modes, and a
+# checkout with 0777 directories made them world-writable; a build from a checkout with 0755
+# directories (test 0.0.64-dev) left the plugin unable to store anything.
+USER 0:0
+RUN mkdir -p /opt/insurgency-server/insurgency/models && \
+    chown 1000:1000 /opt/insurgency-server/insurgency/models /opt/insurgency-server/insurgency/scripts/theaters && \
+    install -o 1000 -g 1000 -m 644 /dev/null /opt/insurgency-server/insurgency/addons/sourcemod/configs/fastdl_manifest_cache.txt
+USER 1000:1000
+
 # Which build this is, for gg2_stats2's server_builds/server_boots (issue #44). Last, so a new commit
 # only changes this one small layer.
 COPY --from=build-info --chown=0:0 /out/ /opt/insurgency-server/insurgency/
