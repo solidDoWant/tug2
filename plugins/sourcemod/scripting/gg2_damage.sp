@@ -203,10 +203,18 @@ public Action OnTakeDamage(int victim, int& attacker, int& inflictor, float& dam
     char weapon[32];
     GetClientWeapon(attacker, weapon, sizeof(weapon));
 
+    // The two rules below key off the weapon the attacker is holding NOW, so they must only touch a
+    // hit that weapon actually dealt. Without this, artillery, grenade and fire damage credited to a
+    // player who had since switched to a bolt-action, knife or defib was rewritten to 1024 (or to the
+    // defib cap) - teammates died to single shells at the edge of a barrage, and to cache-fire ticks
+    // seconds after the cache fell (issues #152, #149, #143).
+    bool heldWeaponHit = IsHeldWeaponHit(attacker, inflictor, damagetype);
+
     // Friendly defib hits are capped so they cannot finish off a teammate who has just been
     // revived - see gg_defib_team_damage. Checked before CalculateTeamDamage because that function
     // exempts defib, and before IsOneShotKillWeapon because that would otherwise raise it to 1024.
-    if (StrEqual(weapon, "weapon_defib", false)
+    if (heldWeaponHit
+        && StrEqual(weapon, "weapon_defib", false)
         && IsValidPlayer(victim)
         && GetClientTeam(victim) == GetClientTeam(attacker))
     {
@@ -247,13 +255,27 @@ public Action OnTakeDamage(int victim, int& attacker, int& inflictor, float& dam
         return Plugin_Changed;
     }
 
-    if (IsOneShotKillWeapon(weapon))
+    if (heldWeaponHit && IsOneShotKillWeapon(weapon))
     {
         damage = 1024.0;
         return Plugin_Changed;
     }
 
     return Plugin_Continue;
+}
+
+// True when this hit came from the weapon in the attacker's hands: a bullet or a melee/paddle swing
+// (DMG_SLASH), dealt directly by the attacker. Gunfire and melee arrive with the attacker (or, in
+// some engine paths, the weapon) as the inflictor; grenades, rockets, artillery shells, fire and
+// cache blasts have their own entity as the inflictor and blast/burn damage bits.
+bool IsHeldWeaponHit(int attacker, int inflictor, int damagetype)
+{
+    if ((damagetype & (DMG_BULLET | DMG_SLASH)) == 0) return false;
+    if ((damagetype & (DMG_BLAST | DMG_BURN)) != 0) return false;
+    if (inflictor == attacker) return true;
+
+    int active = GetEntPropEnt(attacker, Prop_Send, "m_hActiveWeapon");
+    return active != -1 && inflictor == active;
 }
 
 float CalculateScaledIEDDamage(int victim, int inflictor, float baseDamage, int damagetype)
