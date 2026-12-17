@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"strconv"
@@ -68,6 +69,11 @@ type Config struct {
 	// LoadoutDBURL is the read-only connection string for the loadoutsaver
 	// database (get_saved_loadouts). Empty disables the tool.
 	LoadoutDBURL string
+
+	// TraceBucket reads the round traces for map_playback's movement, from
+	// TRACE_S3_ENDPOINT, TRACE_S3_BUCKET, TRACE_S3_REGION and the bucket's
+	// AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY. Nil without an endpoint.
+	TraceBucket *traceBucket
 
 	// Servers is keyed by GameServer.Name; ServerOrder keeps the configured
 	// order for prompts and tool enums, and its first entry is the default.
@@ -292,6 +298,19 @@ func ParseConfig() (*Config, error) {
 		if len(servers) > 0 && len(c.ServerOrder) == 0 {
 			errs = append(errs, errors.New("SERVERS: no usable servers"))
 		}
+	}
+
+	if endpoint := getEnv("TRACE_S3_ENDPOINT", ""); endpoint != "" {
+		b := &traceBucket{Endpoint: endpoint, Bucket: getEnv("TRACE_S3_BUCKET", "tug2-traces"), Region: getEnv("TRACE_S3_REGION", "us-east-1"),
+			AccessKey: getEnv("AWS_ACCESS_KEY_ID", ""), SecretKey: getEnv("AWS_SECRET_ACCESS_KEY", ""),
+			Client: &http.Client{Timeout: traceLoadDeadline}}
+		if u, err := url.Parse(endpoint); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			errs = append(errs, fmt.Errorf("TRACE_S3_ENDPOINT: %q is not scheme://host[:port]", endpoint))
+		}
+		if b.AccessKey == "" || b.SecretKey == "" {
+			errs = append(errs, errors.New("TRACE_S3_ENDPOINT needs AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY (the trace bucket's credentials)"))
+		}
+		c.TraceBucket = b
 	}
 
 	if err := errors.Join(errs...); err != nil {
