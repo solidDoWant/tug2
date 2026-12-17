@@ -619,10 +619,9 @@ public Action Event_RoundStart(Event event, const char[] name, bool dontBroadcas
 
 public Action Event_PlayerDeath(Event event, const char[] name, bool dontBroadcast)
 {
-    // Ignore kills via objectives
     char weapon[32];
     GetEventString(event, "weapon", weapon, sizeof(weapon));
-    if ((StrContains(weapon, "cache", false) != -1) || (!ShouldLogWeapon(weapon))) return Plugin_Continue;
+    if (!ShouldLogWeapon(weapon)) return Plugin_Continue;
 
     // Ignore bot and non-existent victims
     int victim = GetClientOfUserId(event.GetInt("userid"));
@@ -635,9 +634,13 @@ public Action Event_PlayerDeath(Event event, const char[] name, bool dontBroadca
     // Ignore suicides and world damage
     if (victim == attacker) return Plugin_Continue;
 
-    // Ignore burn damage from non-flamethrower sources
-    int bIsBurnDamage = GetEventInt(event, "damagebits") & DMG_BURN;
-    if (bIsBurnDamage && !StrEqual("weapon_flamethrower", weapon)) return Plugin_Continue;
+    // A weapons cache's blast (obj_weapon_cache) and fire other than the flamethrower's (Molotov,
+    // napalm, AN-M14, incendiary rounds) are posted like any team kill but never count toward the
+    // auto-ban: the person who blew the cache or threw the fire rarely chose who walked into it.
+    // These used to be skipped entirely, so they never reached the Discord log either (issue #144).
+    bool isCache    = StrContains(weapon, "cache", false) != -1;
+    bool isFire     = (GetEventInt(event, "damagebits") & DMG_BURN) != 0 && !StrEqual("weapon_flamethrower", weapon);
+    bool notCounted = isCache || isFire;
 
     // Ignore if either player is on the INS team
     int attackerTeam = GetClientTeam(attacker);
@@ -663,7 +666,28 @@ public Action Event_PlayerDeath(Event event, const char[] name, bool dontBroadca
 
     // The display name, not the classname: "M67" rather than "grenade_m67". See weaponnames.inc.
     char weapon_name[64];
-    WeaponNames_Get(weapon, weapon_name, sizeof(weapon_name));
+    if (isCache)
+        strcopy(weapon_name, sizeof(weapon_name), "Weapons cache");
+    else
+        WeaponNames_Get(weapon, weapon_name, sizeof(weapon_name));
+
+    if (notCounted)
+    {
+        // Nothing to count, so like an amnesty TK there is no timestamp for !forgive to pop - but
+        // the forgive is still recorded, and forgiven team kills don't count against amnesty.
+        g_PlayerLastAttacker[victim]        = attacker;
+        g_PlayerLastAttackerAmnesty[victim] = true;
+
+        char nc_attacker[64];
+        Format(nc_attacker, sizeof(nc_attacker), "%N", attacker);
+        CPrintToChat(victim, "%T", "teamkill_not_counted", victim, nc_attacker);
+
+        char d_message[512];
+        Format(d_message, sizeof(d_message), "__***TK'd***__ %s (%s) (NOT COUNTED: %s)", victim_link, weapon_name, isCache ? "cache" : "fire");
+        send_to_discord(attacker, d_message);
+
+        return Plugin_Continue;
+    }
 
     if (PlayerHasAmnesty(attacker))
     {
