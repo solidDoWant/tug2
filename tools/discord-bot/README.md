@@ -688,8 +688,24 @@ same incident filters (kill IDs, a kill kind, a player, a weapon):
   involved, and explosion (labelled with the explosive), appearing when it
   happened and fading over 2.5 s of video. A clock gives the game time, the
   speed and, in checkpoint, the objective under attack or the counterattack.
-  Hits aren't drawn. Player movement isn't recorded in the stats database, so
-  it isn't drawn either.
+  Hits aren't drawn.
+- **Movement:** everyone alive is drawn as a moving dot (players cyan and a
+  little bigger, bots orange), from the round's trace in the private trace
+  bucket (`gg2_trace`, issue #113): people sampled 32 times a second, bots 4.
+  Traces carry no names, so the dots are anonymous. Only rounds whose trace
+  has been uploaded have movement, at most 10 rounds per video, and
+  `movement: false` leaves it out. With movement the video covers the whole
+  round, not just from its first kill to its last; for picked kills
+  (`kill_ids`, `kill_kind`) it stays around them.
+- **Lining the trace up:** a trace's `started_at` is only to the second, so
+  each trace's kills are matched to the database's (where the victim's life
+  ended, within 5 s and 1.5 m), and the median difference gives the offset.
+  On recorded rounds the middle half of the matches agree within 16 ms. A
+  trace with no kills to match uses `started_at`.
+- **Reading a trace:** a GET signed with SigV4 (`traces.go`, the uploader's
+  signer), streamed through gzip and a JSON decoder that keeps only each
+  sample's x and y. The largest trace so far (6.9 MB gzipped, a 28-minute
+  round with 12 players) reads in 0.5 s and keeps 4.5 MB of positions.
 - **Speed:** the slowest of 1x, 2x, 3x, 5x, 10x, ... 240x that fits the span
   into 90 s of video (a 20-minute round plays at 15x), or the model's choice
   up to 180 s of video.
@@ -707,6 +723,19 @@ same incident filters (kill IDs, a kill kind, a player, a weapon):
   Discord can show the seek bar before the whole file loads. The cgo code is
   behind the `astiav` build tag: a plain `go build` or `go test` needs no
   FFmpeg, and the bot built that way doesn't offer the tool.
+
+Movement needs the trace bucket's settings:
+
+| Variable | |
+| --- | --- |
+| `TRACE_S3_ENDPOINT` | The object gateway, `scheme://host[:port]`. Unset: no movement. |
+| `TRACE_S3_BUCKET` | Default `tug2-traces`. |
+| `TRACE_S3_REGION` | Default `us-east-1` (for the signature). |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | The bucket claim's credentials (its Secret, `tug2-traces`). |
+
+`TestPlaybackLive` plays a recorded round end to end against a real stats
+database and bucket (see the test for its variables); with `-tags astiav`, in
+the test image, it encodes the video too.
 
 ## Deployment: run exactly one replica
 

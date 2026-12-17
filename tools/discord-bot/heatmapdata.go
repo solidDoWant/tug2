@@ -109,6 +109,9 @@ type heatData struct {
 	// Phases is each round's completed objectives and counterattacks
 	// (checkpoint only), for playback's "attacking" label.
 	Phases objectiveRounds
+	// Traces is each round's uploaded trace, when the query asked (rounds
+	// without one are left out).
+	Traces map[int64]traceObject
 }
 
 // heatQuery selects the events of one map.
@@ -127,6 +130,18 @@ type heatQuery struct {
 	KillKind string
 	// NoHits leaves out hits that didn't kill (playback doesn't draw them).
 	NoHits bool
+	// Traces asks for the rounds' uploaded trace objects (playback's
+	// movement), for at most maxTraceRounds rounds.
+	Traces bool
+}
+
+// maxTraceRounds is the most rounds whose traces playback reads.
+const maxTraceRounds = 10
+
+// traceObject is one round's trace in the trace bucket.
+type traceObject struct {
+	Key   string
+	Bytes int64
 }
 
 // killsOnly is set when the query picks kills (by ID or kind), so the other
@@ -601,6 +616,32 @@ func loadHeatData(ctx context.Context, tx pgx.Tx, q heatQuery) (*heatData, error
 	} else {
 		for i := range d.Events {
 			d.Events[i].Phase = -1
+		}
+	}
+
+	// The rounds' traces: the rounds asked for, else those with events.
+	if q.Traces {
+		ids := append([]int64(nil), q.Rounds...)
+		if len(ids) == 0 {
+			for id := range roundIDs {
+				ids = append(ids, id)
+			}
+		}
+		if len(ids) > 0 && len(ids) <= maxTraceRounds {
+			rows, err = tx.Query(ctx, `SELECT round_id, json_key, json_bytes FROM trace_rounds
+				WHERE round_id = ANY($1) AND json_key IS NOT NULL`, ids)
+			if err != nil {
+				return nil, err
+			}
+			d.Traces = map[int64]traceObject{}
+			var round int64
+			var o traceObject
+			if _, err := pgx.ForEachRow(rows, []any{&round, &o.Key, &o.Bytes}, func() error {
+				d.Traces[round] = o
+				return nil
+			}); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return d, nil

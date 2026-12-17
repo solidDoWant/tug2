@@ -16,7 +16,7 @@ import (
 // PLAYBACK_TEST_OUT to a file name to keep the video.
 func TestEncodePlayback(t *testing.T) {
 	d := playbackTestData()
-	p, err := planPlayback(d, 0)
+	p, err := planPlayback(d, 0, nil, true)
 	if err != nil {
 		t.Fatal(err)
 	}

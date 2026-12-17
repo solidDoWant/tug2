@@ -53,7 +53,7 @@ func playbackTestData() *heatData {
 
 func TestPlanPlayback(t *testing.T) {
 	d := playbackTestData()
-	p, err := planPlayback(d, 0)
+	p, err := planPlayback(d, 0, nil, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,17 +65,17 @@ func TestPlanPlayback(t *testing.T) {
 	if p.speed != 15 || p.frames != int((p.end-p.start)/15*playbackFPS)+1 {
 		t.Errorf("speed %g, frames %d", p.speed, p.frames)
 	}
-	if p, _ := planPlayback(d, 10); p == nil || p.speed != 10 {
+	if p, _ := planPlayback(d, 10, nil, true); p == nil || p.speed != 10 {
 		t.Errorf("asked-for speed ignored: %g", p.speed)
 	}
-	if _, err := planPlayback(d, 1); err == nil {
+	if _, err := planPlayback(d, 1, nil, true); err == nil {
 		t.Error("a 20-minute video at 1x was accepted")
 	}
 	// A tiny speed must not overflow the frame count into an accepted plan.
-	if _, err := planPlayback(d, 1e-20); err == nil {
+	if _, err := planPlayback(d, 1e-20, nil, true); err == nil {
 		t.Error("speed 1e-20 was accepted")
 	}
-	if _, err := planPlayback(testHeatData(0), 0); err == nil {
+	if _, err := planPlayback(testHeatData(0), 0, nil, true); err == nil {
 		t.Error("nothing to play was accepted")
 	}
 
@@ -89,7 +89,7 @@ func TestPlanPlayback(t *testing.T) {
 	last := d2.Events[len(d2.Events)-1].At
 	d2.Events = append(d2.Events, heatEvent{Round: 8, At: last + 300, Kind: evBotKilled, Phase: -1})
 	d2.Phases[8] = &roundPhases{}
-	p2, err := planPlayback(d2, 0)
+	p2, err := planPlayback(d2, 0, nil, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +100,7 @@ func TestPlanPlayback(t *testing.T) {
 
 func TestRenderPlayback(t *testing.T) {
 	d := playbackTestData()
-	p, _ := planPlayback(d, 0)
+	p, _ := planPlayback(d, 0, nil, true)
 	enc := &fakeEncoder{}
 	out, err := renderPlayback(context.Background(), d, p, enc.encode)
 	if err != nil || len(out) != 1000 {

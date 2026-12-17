@@ -59,6 +59,9 @@ type Toolset struct {
 
 	// heatmaps keeps map_heatmap's data for the buttons on its images.
 	heatmaps *heatStore
+	// traces reads the round traces for map_playback's movement; nil
+	// without a trace bucket.
+	traces *traceBucket
 }
 
 func prop(typ, description string) map[string]any {
@@ -105,7 +108,7 @@ func sortedKeys[V any](m map[string]V) []string {
 // NewToolset wires the tools to their backends. issues, channels and db may be
 // nil, in which case their tools are not offered at all.
 func NewToolset(cfg *Config, stats *StatsClient, issues *IssueTracker, channels channelSource, db statsDB) *Toolset {
-	ts := &Toolset{tools: map[string]tool{}, heatmaps: newHeatStore()}
+	ts := &Toolset{tools: map[string]tool{}, heatmaps: newHeatStore(), traces: cfg.TraceBucket}
 
 	statsServers := cfg.statsServers()
 	if len(statsServers) > 0 {

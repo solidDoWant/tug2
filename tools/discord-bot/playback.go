@@ -36,6 +36,8 @@ const (
 	// Discord's attachment limit for bots on a server without boosts is 10 MiB.
 	playbackMaxBytes = 9_500_000
 	playbackDeadline = 90 * time.Second
+	// Reading the round traces, all of them.
+	traceLoadDeadline = 45 * time.Second
 	// x264's threads: enough for a round in a few seconds.
 	playbackThreads = 4
 	// The longest video, at a speed the model picked.
@@ -50,6 +52,9 @@ var playbackSpeeds = []float64{1, 2, 3, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180,
 // every core for several seconds.
 var playbackSem = make(chan struct{}, 1)
 
+// errNoVideo is encodeMP4's error in a build without FFmpeg.
+var errNoVideo = errors.New("this build of the bot can't encode video")
+
 // playbackEncoder encodes the frames; tests swap it for a fake.
 var playbackEncoder = encodeMP4
 
@@ -61,12 +66,17 @@ type playbackPlan struct {
 	speed        float64
 	frames       int
 	deaths, exps int
+	// movement is everyone's position from the round traces, or nil.
+	movement *playbackMovement
 }
 
 // planPlayback picks the events a video shows (kills, bots' other deaths and
 // explosions; not hits) and its speed.
-func planPlayback(d *heatData, speed float64) (*playbackPlan, error) {
-	p := &playbackPlan{}
+//
+// With movement, and widen (not an incident of picked kills), the video covers
+// the whole of the traces within d's window, not just its events.
+func planPlayback(d *heatData, speed float64, mv *playbackMovement, widen bool) (*playbackPlan, error) {
+	p := &playbackPlan{movement: mv}
 	for i := range d.Events {
 		e := &d.Events[i]
 		switch e.Kind {
@@ -79,11 +89,21 @@ func planPlayback(d *heatData, speed float64) (*playbackPlan, error) {
 		}
 		p.events = append(p.events, e)
 	}
-	if len(p.events) == 0 {
-		return nil, errors.New("nothing to play back: no kills or explosions are recorded for that round, window and filter")
-	}
 	sort.SliceStable(p.events, func(i, j int) bool { return p.events[i].At < p.events[j].At })
-	p.start, p.end = p.events[0].At-3, p.events[len(p.events)-1].At+3
+	p.start, p.end = math.Inf(1), math.Inf(-1)
+	if len(p.events) > 0 {
+		p.start, p.end = p.events[0].At-3, p.events[len(p.events)-1].At+3
+	}
+	if lo, hi, ok := mv.span(); ok && (widen || len(p.events) == 0) {
+		lo = math.Max(lo, float64(d.From.Unix()))
+		hi = math.Min(hi, float64(d.To.Unix()))
+		if lo < hi {
+			p.start, p.end = math.Min(p.start, lo), math.Max(p.end, hi)
+		}
+	}
+	if math.IsInf(p.start, 0) {
+		return nil, errors.New("nothing to play back: no kills, explosions or movement are recorded for that round, window and filter")
+	}
 	span := p.end - p.start
 	if speed <= 0 {
 		speed = playbackSpeeds[len(playbackSpeeds)-1]
@@ -131,6 +151,11 @@ func layoutPlayback(d *heatData, plan *playbackPlan) (*playbackLayout, error) {
 		}),
 		swatchItem("Explosion", func(c *canvas, x, y int) { burst(c, float64(x), float64(y), 6, 1) }),
 		swatchItem("Bot died, no player involved", func(c *canvas, x, y int) { c.ring(float64(x), float64(y), cMuted) }),
+	}
+	if plan.movement != nil && len(plan.movement.rounds) > 0 {
+		items = append(items,
+			swatchItem("Player", func(c *canvas, x, y int) { mover(c, float64(x), float64(y), cCyan, true) }),
+			swatchItem("Bot", func(c *canvas, x, y int) { mover(c, float64(x), float64(y), cOrange, false) }))
 	}
 	if len(d.Objectives) > 0 {
 		items = append(items, swatchItem("Objective", func(c *canvas, x, y int) { c.badge(ft.zone, x, y, false, "A", 8) }))
@@ -200,6 +225,21 @@ func drawPlaybackFrames(ctx context.Context, d *heatData, plan *playbackPlan, la
 		}
 		t := plan.start + float64(f)*plan.speed/playbackFPS
 		copy(frame.Pix, lay.bg.Pix)
+		if plan.movement != nil {
+			// Bots first, so players stay on top.
+			for _, bots := range []bool{true, false} {
+				plan.movement.positions(t, func(x, y float32, bot bool) {
+					if bot == bots {
+						col := cCyan
+						if bot {
+							col = cOrange
+						}
+						px, py := p.px(x, y)
+						mover(c, px, py, col, !bot)
+					}
+				})
+			}
+		}
 		for lo < len(plan.events) && plan.events[lo].At < t-fade {
 			lo++
 		}
@@ -327,6 +367,27 @@ func lineA(c *canvas, x0, y0, x1, y1 float64, from, to color.RGBA, a float64) {
 	}
 }
 
+// mover is someone alive, from the round traces: a small filled dot with a
+// dark edge, smaller than a kill's ring; a player's a little bigger than a
+// bot's.
+func mover(c *canvas, cx, cy float64, col color.RGBA, player bool) {
+	r0 := 2.4
+	if player {
+		r0 = 3.2
+	}
+	for dy := -5; dy <= 5; dy++ {
+		for dx := -5; dx <= 5; dx++ {
+			r := math.Hypot(float64(dx), float64(dy))
+			switch {
+			case r <= r0:
+				c.blend(int(cx)+dx, int(cy)+dy, col, 0.95)
+			case r <= r0+1.2:
+				c.blend(int(cx)+dx, int(cy)+dy, cBg, 0.7)
+			}
+		}
+	}
+}
+
 // burst is an explosion: a filled core and a ring of radius r.
 func burst(c *canvas, cx, cy, r, a float64) {
 	hot := color.RGBA{255, 214, 92, 255}
@@ -372,6 +433,7 @@ func (ts *Toolset) addPlaybackTool(cfg *Config, servers []string, db statsDB) {
 		"kill_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"},
 			"description": "Only these kills (v_kills.kill_id), e.g. one player's team kills in the round. Draws only those kills: no explosions or other deaths."},
 		"kill_kind": enumProp("Only kills of this kind (v_kills.kind), e.g. team_kill. Draws only those kills: no explosions or other deaths.", heatKillKinds),
+		"movement":  prop("boolean", "Draw everyone's movement from the round traces, as moving dots (players cyan, bots orange; anonymous: traces carry no names). Default true; only for rounds whose trace has been uploaded, and at most 10 rounds."),
 		"speed":     prop("number", "Playback speed, 1 to 600 (game seconds per video second). Default: the slowest that fits the span into 90 seconds of video; at most 180 seconds of video."),
 	}
 	ts.add("map_playback",
@@ -390,6 +452,7 @@ func (ts *Toolset) addPlaybackTool(cfg *Config, servers []string, db statsDB) {
 				GameMode                          string  `json:"game_mode"`
 				SteamID                           string  `json:"steam_id"`
 				Speed                             float64
+				Movement                          *bool
 			}
 			if err := decode(raw, &in); err != nil {
 				return nil, err
@@ -411,7 +474,8 @@ func (ts *Toolset) addPlaybackTool(cfg *Config, servers []string, db statsDB) {
 				return nil, fmt.Errorf("one video per answer, and one has already been made")
 			}
 			q := heatQuery{Map: in.Map, Mode: strings.TrimSpace(in.GameMode), Weapon: strings.TrimSpace(in.Weapon),
-				Rounds: in.RoundIDs, Kills: in.KillIDs, KillKind: in.KillKind, NoHits: true, From: time.Unix(0, 0).UTC(), To: time.Now().UTC().Add(time.Hour)}
+				Rounds: in.RoundIDs, Kills: in.KillIDs, KillKind: in.KillKind, NoHits: true,
+				Traces: ts.traces != nil && (in.Movement == nil || *in.Movement), From: time.Unix(0, 0).UTC(), To: time.Now().UTC().Add(time.Hour)}
 			var err error
 			switch {
 			case len(in.RoundIDs) > 0 || len(in.KillIDs) > 0:
@@ -444,7 +508,27 @@ func (ts *Toolset) addPlaybackTool(cfg *Config, servers []string, db statsDB) {
 				return nil, err
 			}
 			d.Server = server
-			plan, err := planPlayback(d, in.Speed)
+			var mv *playbackMovement
+			movementNote := ""
+			switch {
+			case !q.Traces:
+			case len(d.Traces) == 0:
+				movementNote = "no uploaded trace for these rounds (or over 10 rounds), so no movement"
+			default:
+				events := make([]*heatEvent, len(d.Events))
+				for i := range d.Events {
+					events[i] = &d.Events[i]
+				}
+				lctx, cancel := context.WithTimeout(ctx, traceLoadDeadline)
+				mv, err = loadMovement(lctx, ts.traces, d, events)
+				cancel()
+				if err != nil {
+					logger(ctx).Warn("playback: no movement", "err", err)
+					movementNote = "the round traces couldn't be read, so no movement"
+					mv = nil
+				}
+			}
+			plan, err := planPlayback(d, in.Speed, mv, !q.killsOnly())
 			if err != nil {
 				return nil, err
 			}
@@ -468,7 +552,7 @@ func (ts *Toolset) addPlaybackTool(cfg *Config, servers []string, db statsDB) {
 			logger(ctx).Info("playback rendered", "map", d.Map, "frames", plan.frames, "bytes", len(mp4), "took", time.Since(start).Round(time.Millisecond))
 			tc.playback = &playbackReply{MP4: mp4, Name: d.Map + "-playback.mp4"}
 			span := plan.end - plan.start
-			return map[string]any{
+			result := map[string]any{
 				"map":           d.Map,
 				"game_mode":     d.Mode,
 				"rounds":        d.Rounds,
@@ -481,6 +565,15 @@ func (ts *Toolset) addPlaybackTool(cfg *Config, servers []string, db statsDB) {
 				"speed":         plan.speed,
 				"video_seconds": math.Round(span / plan.speed),
 				"video":         "Posted below your reply. Don't describe its colours.",
-			}, nil
+			}
+			if mv != nil {
+				result["movement_rounds"] = len(mv.rounds)
+				if mv.exact < len(mv.rounds) {
+					result["movement_note"] = "some rounds' movement is only lined up to the second (no kills to match it by)"
+				}
+			} else if movementNote != "" {
+				result["movement_note"] = movementNote
+			}
+			return result, nil
 		})
 }
