@@ -4452,10 +4452,30 @@ void AddLocalisationFile(const char[] path)
     g_locFileSeen.SetValue(lower, true);
     if (!FileExists(path, true))
     {
-        LogMessage("[STATS2] Localisation file %s not found: its names are not recorded", path);
+        // A theater's own localisation is served to clients from a content-hashed path
+        // (resource/ui/twp_loc_<hash>/...) the server never has. The image ships the same file
+        // unhashed in resource/ui, already read above, so that one is not missing anything.
+        if (!LocalisationFileNameRead(lower))
+            LogMessage("[STATS2] Localisation file %s not found: its names are not recorded", path);
         return;
     }
     g_locFiles.PushString(path);
+}
+
+// Whether a file with the same name as lowerPath (lower case, '/' separators) is already queued.
+bool LocalisationFileNameRead(const char[] lowerPath)
+{
+    int cut = FindCharInString(lowerPath, '/', true);
+    char other[PLATFORM_MAX_PATH];
+    for (int i = 0; i < g_locFiles.Length; i++)
+    {
+        g_locFiles.GetString(i, other, sizeof(other));
+        StringToLower(other);
+        ReplaceString(other, sizeof(other), "\\", "/");
+        int otherCut = FindCharInString(other, '/', true);
+        if (StrEqual(other[otherCut + 1], lowerPath[cut + 1])) return true;
+    }
+    return false;
 }
 
 void AddLocalisationDir(const char[] dir)
