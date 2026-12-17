@@ -133,6 +133,10 @@ int         gCurrentRound;           // Current round number, incremented on eac
 // Stores DataPacks indexed by grenade entity index
 // Fire support triggers when grenade detonates (grenade_detonate event)
 Handle      gPendingFireSupport[2048];    // Max entities = 2048
+// Creation order of grenade projectiles, by entity index: a higher number is a newer grenade. Entity
+// indices can't tell which is newer, because the engine reuses freed slots (issue #146).
+int         gGrenadeCreatedSerial[2048];
+int         gGrenadeSerialCounter;
 
 // Fire support target offset
 // Raises the target point above ground level to ensure proper sky tracing and avoid ground clipping
@@ -276,6 +280,12 @@ public void OnMapStart()
             gPendingFireSupport[i] = null;
         }
     }
+}
+
+public void OnEntityCreated(int entity, const char[] classname)
+{
+    if (entity > 0 && entity < sizeof(gGrenadeCreatedSerial) && StrContains(classname, "grenade_", false) == 0)
+        gGrenadeCreatedSerial[entity] = ++gGrenadeSerialCounter;
 }
 
 public void OnEntityDestroyed(int entity)
@@ -748,24 +758,29 @@ public Action Timer_FindThrownGrenade(Handle timer, DataPack pack)
     int team          = pack.ReadCell();
     int supportType   = pack.ReadCell();
 
-    // Find the grenade THIS throw created: the highest-index grenade owned by this client that does
-    // not already have fire support pending.
+    // Find the grenade THIS throw created: the newest marker of this support type owned by this
+    // client that does not already have fire support pending.
     //
-    // This used to scan ascending and take the first match, on the assumption that a client only ever
-    // has one grenade in flight. With two - which a player carrying an HE and a WP marker can easily
-    // manage - the lowest index is the OLDER grenade, so the support got registered against the wrong
-    // one: the throw that was just made detonated with nothing attached, and the earlier grenade's
-    // pending handle was overwritten and leaked.
+    // This used to take the highest-index grenade of ANY type, assuming entity indices are handed
+    // out ascending. They aren't: the engine reuses freed slots, so a new marker can get a lower
+    // index than an older grenade the player still has in the world - a plain smoke still burning,
+    // a Molotov, an earlier marker's smoke. The strike was then attached to that older grenade,
+    // which never detonated again: the marker landed as a plain smoke with no strike and no message,
+    // the player's cooldown had already started, and the call was only refunded (as
+    // "marker_destroyed") whenever the old grenade was finally removed, often at round end
+    // (issue #146). Now only the support type's own projectile counts (grenade_m18_us for m18_us),
+    // and the newest is found by creation order rather than by index.
     //
-    // Entity indices are handed out ascending, so the newest live entity has the highest index.
-    // Skipping entities that already have a pending entry keeps a second throw from stealing the
-    // first one's registration when indices are reused.
+    // An earlier version scanned ascending and took the first match, which picked the OLDER of two
+    // grenades in flight; skipping entities that already have a pending entry still keeps a second
+    // throw from stealing the first one's registration.
     int grenadeEntity = -1;
+    int newest        = 0;
     int maxEntities   = GetMaxEntities();
     if (maxEntities > sizeof(gPendingFireSupport))
         maxEntities = sizeof(gPendingFireSupport);
 
-    for (int entity = maxEntities - 1; entity > MaxClients; entity--)
+    for (int entity = MaxClients + 1; entity < maxEntities; entity++)
     {
         if (!IsValidEntity(entity))
             continue;
@@ -773,8 +788,9 @@ public Action Timer_FindThrownGrenade(Handle timer, DataPack pack)
         char classname[64];
         GetEntityClassname(entity, classname, sizeof(classname));
 
-        // Check if this is a grenade projectile
-        if (StrContains(classname, "grenade_", false) != 0)
+        // A grenade projectile of this support type's marker
+        if (StrContains(classname, "grenade_", false) != 0
+            || StrContains(classname, gSupportTypes[supportType].weapon, false) == -1)
             continue;
 
         // Check if this grenade's owner is our client
@@ -786,8 +802,11 @@ public Action Timer_FindThrownGrenade(Handle timer, DataPack pack)
         if (gPendingFireSupport[entity] != null)
             continue;
 
+        if (gGrenadeCreatedSerial[entity] <= newest)
+            continue;
+
+        newest        = gGrenadeCreatedSerial[entity];
         grenadeEntity = entity;
-        break;
     }
 
     if (grenadeEntity == -1)
