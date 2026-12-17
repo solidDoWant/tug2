@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -686,6 +688,32 @@ func (b *Bot) sendAnswer(log *slog.Logger, threadID, userID string, ans Answer) 
 	}
 	if ans.Heatmap != nil {
 		b.sendHeatmap(log, threadID, userID, ans.Heatmap)
+	}
+	if ans.Playback != nil {
+		b.sendPlayback(log, threadID, ans.Playback)
+	}
+}
+
+// uploadClient is for large attachments: discordgo's default client gives a
+// request 20 s, which a 10 MB video on a slow uplink can outlast.
+var uploadClient = &http.Client{Timeout: 2 * time.Minute}
+
+// sendPlayback posts map_playback's video, or says it couldn't: the reply
+// above it already says it is below.
+func (b *Bot) sendPlayback(log *slog.Logger, threadID string, p *playbackReply) {
+	_, err := b.session.ChannelMessageSendComplex(threadID, &discordgo.MessageSend{
+		Files:           []*discordgo.File{{Name: p.Name, ContentType: "video/mp4", Reader: bytes.NewReader(p.MP4)}},
+		AllowedMentions: noMentions,
+	}, discordgo.WithClient(uploadClient))
+	if err == nil {
+		return
+	}
+	log.Error("sending playback", "err", err, "bytes", len(p.MP4))
+	if _, err := b.session.ChannelMessageSendComplex(threadID, &discordgo.MessageSend{
+		Content:         "_(The video didn't upload. Ask me for it again.)_",
+		AllowedMentions: noMentions,
+	}); err != nil {
+		log.Error("sending playback failure note", "err", err)
 	}
 }
 

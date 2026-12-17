@@ -29,6 +29,10 @@ vet: ## Run go vet against code.
 test: fmt vet ## Run tests.
 	go test ./...
 
+.PHONY: test-video
+test-video: ## Run map_playback's tests with FFmpeg (in Docker: the test stage of the Dockerfile).
+	docker buildx build --target test --load -t $(BINARY_NAME)-test .
+
 .PHONY: run
 run: fmt vet ## Run the tool.
 	go run ./... $(ARGS)
