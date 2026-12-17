@@ -315,25 +315,49 @@ void strip_unmatched_brackets(const char[] name, char[] output, int maxlen)
     output[j] = '\0';
 }
 
-// Backslash-escapes the characters Discord treats as markdown, so a player name shows as typed.
+// Makes a player name show as typed in Discord.
 //
-// Clan tags put brackets in a lot of names ("[MEDIC] [TAG]Name[X]"), and inside a masked link an
-// unmatched "]" ends the link text early: Discord then shows part of the name as plain text with
-// stray brackets and links only the tail. That read as "garbled characters" in the relay (issue
-// #5), though the non-ASCII letters themselves were fine.
+// Outside link text (bots, players with no Steam ID): backslash-escapes the characters Discord treats
+// as markdown. Discord drops the backslash before any ASCII punctuation there, so escaping more than
+// strictly needed shows nothing extra.
 //
-// Escaping brackets doesn't help inside link text: Discord keeps the backslash there ("\[SGT\]").
-// So in_link leaves brackets alone, and gen_steam_link_named first drops any without a partner
-// (strip_unmatched_brackets). Outside link text Discord drops the backslash before any ASCII
-// punctuation, so escaping more than strictly needed shows nothing extra.
+// Inside masked link text (in_link) Discord keeps every backslash: escaping "*" made "[*WM*]Name"
+// show as "[\*WM\*]Name", and escaping brackets showed "\[SGT\]". It also leaves *, ~, |, ` and
+// brackets alone there - but it still turns _text_ into italics. So in link text:
+//   - "_" becomes U+02CD (MODIFIER LETTER LOW MACRON), which looks like a slightly smaller
+//     underscore. Nothing else tried keeps a name like "_WM_" from going italic: "\_" shows the
+//     backslash, and zero-width spaces around the underscores only stop it mid-word (tested in
+//     Discord, 2026-12-17).
+//   - Everything else is copied as is. Clan tags put brackets in a lot of names ("[MEDIC]
+//     [TAG]Name[X]"), and an unmatched "]" ends the link text early, which read as "garbled
+//     characters" in the relay (issue #5), so gen_steam_link_named first drops any bracket without a
+//     partner (strip_unmatched_brackets).
 // Multi-byte UTF-8 is never touched: every byte is >= 0x80.
 void escape_discord_markdown(const char[] input, char[] output, int maxlen, bool in_link)
 {
     int j = 0;
+    if (in_link)
+    {
+        for (int i = 0; input[i] != '\0'; i++)
+        {
+            bool under = input[i] == '_';
+            if (j + (under ? 2 : 1) >= maxlen)
+                break;
+            if (under)
+            {
+                output[j++] = 0xCB;    // U+02CD in UTF-8
+                output[j++] = 0x8D;
+            }
+            else
+                output[j++] = input[i];
+        }
+        output[j] = '\0';
+        return;
+    }
+
     for (int i = 0; input[i] != '\0'; i++)
     {
-        bool special = FindCharInString("\\*_~`|[]()<>#-", input[i]) != -1
-                    && !(in_link && (input[i] == '[' || input[i] == ']'));
+        bool special = FindCharInString("\\*_~`|[]()<>#-", input[i]) != -1;
         if (j + (special ? 2 : 1) >= maxlen)
             break;
         if (special)
