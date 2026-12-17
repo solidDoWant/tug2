@@ -68,6 +68,18 @@
     "pt_p"      "{red}[TEAMKILL] {common}Digite {blue}'/perdoar' {common} no chat para perdoar seu assassino de equipe. Caso contrário, eles podem ser banidos."
     "tr"        "{red}[TEAMKILL] {common}Takım arkadaşınızın sizi öldürmesini affetmek için sohbete {blue}'/affetmek' {common} yazın. Aksi takdirde, yasaklanabilirler!"
   }
+  "teamkill_not_counted"
+  {
+    "#format"   "{1:s}"
+    "en"        "{red}[TEAMKILL] {common}You were killed by {1}'s cache explosion or fire. It doesn't count toward a ban. Type {blue}'/forgive' {common}in chat to forgive them anyway."
+    "ua"        "{red}[TEAMKILL] {common}Вас вбив вибух схованки або вогонь гравця {1}. Це не враховується для бану. Напишіть {blue}'/forgive' {common}в чаті, щоб все одно пробачити його."
+    "jp"        "{red}[TEAMKILL] {common}{1}によるキャッシュの爆発または火炎でキルされました。これはBANの対象になりません。それでも許す場合は、チャットで{blue}'/forgive' {common}と入力してください。"
+    "chi"       "{red}[TEAMKILL] {common}你被{1}造成的物资箱爆炸或火焰击杀。这不计入封禁。如仍想原谅，请在聊天栏中输入{blue}'/forgive'{common}。"
+    "ru"        "{red}[TEAMKILL] {common}Вас убил взрыв тайника или огонь игрока {1}. Это не учитывается для бана. Напишите {blue}'/forgive' {common}в чате, чтобы всё равно простить его."
+    "es"        "{red}[TEAMKILL] {common}Te mató la explosión del alijo o el fuego de {1}. No cuenta para un baneo. Escribe {blue}'/perdonar' {common}en el chat para perdonarlo de todos modos."
+    "pt_p"      "{red}[TEAMKILL] {common}Você foi morto pela explosão do esconderijo ou pelo fogo de {1}. Isso não conta para banimento. Digite {blue}'/perdoar' {common}no chat para perdoá-lo mesmo assim."
+    "tr"        "{red}[TEAMKILL] {common}{1} tarafından oluşturulan sığınak patlaması veya ateş sizi öldürdü. Bu yasaklamaya sayılmaz. Yine de affetmek için sohbete {blue}'/affetmek' {common}yazın."
+  }
   "teamkill_be_careful"
   {
     "#format"   "{1:i},{2:i}"
