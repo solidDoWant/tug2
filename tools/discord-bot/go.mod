@@ -3,7 +3,7 @@ module github.com/solidDoWant/tug2/tools/discord-bot
 go 1.27.4
 
 require (
-	github.com/anthropics/anthropic-sdk-go/v2 v2.21.0
+	github.com/anthropics/anthropic-sdk-go/v2 v2.23.0
 	github.com/asticode/go-astiav v0.43.0
 	github.com/bradleyfalzon/ghinstallation/v2 v2.19.0
 	github.com/bwmarrin/discordgo v0.29.0
