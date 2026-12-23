@@ -15,8 +15,8 @@ ARG METAMOD_VERSION=1.12.0.1231
 ARG METAMOD_DIGEST=12605ab107b2dbf0c3820b48c37b0e5fc0dde92acbb8d7282e6a92d06aa36a74
 # Keep in sync with .devcontainer/Dockerfile (Renovate updates both in one PR).
 # renovate: datasource=custom.alliedmodders depName=alliedmodders/sourcemod versioning=loose
-ARG SOURCEMOD_VERSION=1.12.0.7265
-ARG SOURCEMOD_DIGEST=10e91e2baf0417eb8ee1d2a378f2fc7e4375741fb823773f89f80ce85b277e49
+ARG SOURCEMOD_VERSION=1.12.0.7268
+ARG SOURCEMOD_DIGEST=cddbf9f07df9d25d11359ea81694c3b823e9a83d67bbbb3270fb40bfcf43d9ff
 
 # Third-party plugin sources fetched from GitHub by commit.
 # renovate: datasource=git-refs depName=NullifidianSF/insurgency_public branch=main
