@@ -391,6 +391,15 @@
 				"library"	"server"
 				"linux"		"@_ZN10CMapVoting7EndVoteEi"
 			}
+
+			// Whether a gun has a light fitted (bot_flashlights): the test that the game's
+			// CINSWeapon::ItemPostFrame uses before it switches a light off again. It asks the gun and
+			// its attachments for the flashlight ability, so no upgrade ids are needed.
+			"CINSWeapon::HasFlashlight"
+			{
+				"library"	"server"
+				"linux"		"@_ZNK10CINSWeapon13HasFlashlightEv"
+			}
 		}
 
 		// Both of these are VIRTUAL, and must be called as such. Calling the concrete

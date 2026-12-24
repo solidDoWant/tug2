@@ -1,5 +1,8 @@
 // Same as https://raw.githubusercontent.com/NullifidianSF/insurgency_public/e6eb683a6ba407b5bba29b74817e0c0bcb9d6a0c/addons/sourcemod/scripting/bot_flashlight.sp
-// but modified to add a convar to set the percentage of bots that get flashlights
+// but modified to add a convar to set the percentage of bots that get flashlights, and to only
+// switch on lights that are fitted. A light switched on for a gun without one stops the gun from
+// firing: the game switches it off again in CINSWeapon::ItemPostFrame and drops the attack of that
+// frame, the sound hook below switches it back on, and so on every frame.
 #pragma semicolon 1
 #pragma newdecls required
 
@@ -11,18 +14,21 @@ int    ga_iWepWithFlashlightRef[MAXPLAYERS + 1] = { INVALID_ENT_REFERENCE, ... }
 bool   g_bBotHasFlashlight[MAXPLAYERS + 1]      = { false, ... };
 
 ConVar g_cvFlashlightPercent;
+Handle g_hHasFlashlight = null;    // CINSWeapon::HasFlashlight()
 
 public Plugin myinfo =
 {
     name        = "Make bots use flashlights (Random)",
     author      = "Nullifidian, sdw",
     description = "Make a random percentage of bots use flashlights",
-    version     = "1.1",
+    version     = "1.2",
     url         = ""
 };
 
 public void OnPluginStart()
 {
+    PrepareHasFlashlight();
+
     HookEvent("weapon_deploy", Event_WeaponDeploy);
     HookEvent("player_spawn", Event_PlayerSpawn);
     AddNormalSoundHook(NormalSoundHook);
@@ -36,6 +42,29 @@ public void OnPluginStart()
         true, 1.0);
 
     AutoExecConfig(true, "plugin.bot_flashlights");
+}
+
+// Without this call no light is switched on, which is safe: a light on a gun that has none
+// stops it from firing.
+void PrepareHasFlashlight()
+{
+    GameData conf = new GameData("tug2.games");
+    if (conf == null)
+    {
+        LogError("Missing gamedata \"tug2.games\" - bot flashlights unavailable");
+        return;
+    }
+
+    StartPrepSDKCall(SDKCall_Entity);
+    if (PrepSDKCall_SetFromConf(conf, SDKConf_Signature, "CINSWeapon::HasFlashlight"))
+    {
+        PrepSDKCall_SetReturnInfo(SDKType_Bool, SDKPass_Plain);
+        g_hHasFlashlight = EndPrepSDKCall();
+    }
+    delete conf;
+
+    if (g_hHasFlashlight == null)
+        LogError("CINSWeapon::HasFlashlight unavailable - bot flashlights unavailable");
 }
 
 public void OnClientDisconnect(int client)
@@ -54,6 +83,10 @@ public Action Event_PlayerSpawn(Event event, const char[] name, bool dontBroadca
     float roll                  = GetURandomFloat();
     g_bBotHasFlashlight[client] = (roll < percent);
 
+    // The spawn's weapon_deploy comes before this event, and before the loadout's upgrades are
+    // fitted to the gun: look at the gun again one frame later.
+    RequestFrame(Frame_LightAfterSpawn, event.GetInt("userid"));
+
     return Plugin_Continue;
 }
 
@@ -62,24 +95,34 @@ public Action Event_WeaponDeploy(Event event, char[] name, bool dontBroadcast)
     int client = GetClientOfUserId(event.GetInt("userid"));
     if (client < 1 || !IsClientInGame(client) || !IsFakeClient(client)) return Plugin_Continue;
 
+    LightActiveWeapon(client);
+
+    return Plugin_Continue;
+}
+
+void Frame_LightAfterSpawn(int userid)
+{
+    int client = GetClientOfUserId(userid);
+    if (client < 1 || !IsClientInGame(client) || !IsPlayerAlive(client)) return;
+
+    LightActiveWeapon(client);
+}
+
+// Switches on the light of the bot's active weapon, if the bot was assigned a flashlight and the
+// weapon has one fitted.
+void LightActiveWeapon(int client)
+{
+    ga_iWepWithFlashlightRef[client] = INVALID_ENT_REFERENCE;
+
     // Check if this bot was assigned a flashlight
-    if (!g_bBotHasFlashlight[client])
-    {
-        ga_iWepWithFlashlightRef[client] = INVALID_ENT_REFERENCE;
-        return Plugin_Continue;
-    }
+    if (!g_bBotHasFlashlight[client]) return;
 
     int activeWeapon = GetEntPropEnt(client, Prop_Send, "m_hActiveWeapon");
-    if (activeWeapon < 1 || !IsValidEntity(activeWeapon) || !HasEntProp(activeWeapon, Prop_Send, "m_bFlashlightOn"))
-    {
-        ga_iWepWithFlashlightRef[client] = INVALID_ENT_REFERENCE;
-        return Plugin_Continue;
-    }
+    if (activeWeapon < 1 || !IsValidEntity(activeWeapon) || !HasEntProp(activeWeapon, Prop_Send, "m_bFlashlightOn")) return;
+    if (g_hHasFlashlight == null || !SDKCall(g_hHasFlashlight, activeWeapon)) return;
 
     ga_iWepWithFlashlightRef[client] = EntIndexToEntRef(activeWeapon);
     TurnOnFlashlight(client);
-
-    return Plugin_Continue;
 }
 
 void TurnOnFlashlight(int client)
