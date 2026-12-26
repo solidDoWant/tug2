@@ -11,6 +11,7 @@ set -eu
 SRC="${SRC:-/src}"                 # fastdl/src
 THEATERS="${THEATERS:-/theaters}"  # server config .../scripts/theaters
 STUBS="${STUBS:-/stubs}"           # fastdl/map_asset_stubs/materials
+SERVER_GAME="${SERVER_GAME:-/server-game}" # server config .../insurgency
 OUT="${OUT:-/fastdl}"
 WORK="${WORK:-/work}"
 TOOLS="${TOOLS:-$(dirname "$0")}"
@@ -278,10 +279,17 @@ fi
 # Deliberately not hashed: the client downloads a map from maps/<map>.bsp, a path set by the map's
 # name. Like every fixed path here it is write-once per client, so a changed map ships under a new
 # name. These are insurgency-mapgen playtest maps; Workshop maps never come through fastdl.
+#
+# The server also has clients download each map's .nav and .txt. Those are copied from the server's
+# own config tree, so there is one copy of each and it is the one the server runs.
 if [ -d "$SRC/maps" ] && [ -n "$(find "$SRC/maps" -maxdepth 1 -name '*.bsp' -print -quit)" ]; then
   say "generated maps"
   mkdir -p "$OUT/maps"
   cp -a "$SRC"/maps/*.bsp "$OUT/maps/"
+  for f in "$SERVER_GAME"/maps/mg_*.nav "$SERVER_GAME"/maps/mg_*.txt; do
+    [ -e "$f" ] || continue
+    cp -a "$f" "$OUT/maps/"
+  done
   echo "   -> maps/ (unhashed, path fixed by map name)"
 fi
 
@@ -340,3 +348,8 @@ cd - > /dev/null
 
 echo "   theater: $(cat "$WORK/theater-name" 2>/dev/null || echo '(none)')"
 echo "   files:   $(wc -l < "$OUT/downloadables.txt")"
+
+# ---------------------------------------------------------------- 10. generated map check
+# A missing file is only a 404 a joining client waits on, so fail the build instead of publishing.
+say "generated map check"
+sh "$TOOLS/check_maps.sh" "$OUT" "$SERVER_GAME"

@@ -106,6 +106,10 @@ ARG FASTDL_SERVER=test
 
 COPY fastdl/src /src
 COPY ["server config/${FASTDL_SERVER}/opt/insurgency-server/insurgency/scripts/theaters", "/theaters"]
+# Generated maps' .nav and .txt are copied from the server's own maps; with its mapcycle they also say
+# which maps the build's last check must find.
+COPY ["server config/${FASTDL_SERVER}/opt/insurgency-server/insurgency/maps", "/server-game/maps"]
+COPY ["server config/${FASTDL_SERVER}/opt/insurgency-server/insurgency/mapcycle.txt", "/server-game/mapcycle.txt"]
 
 # Placeholders for materials custom maps reference but never packed - a failed VMT lookup is not
 # cached, so the client retries every frame and the framerate collapses. Shared across servers, and
