@@ -143,6 +143,20 @@ The VTF codec is hand-rolled because there was nothing to vendor: VTFEdit and `v
 Windows-only, and `no_vtf` decodes but does not encode. Mipmaps use a 2x2 box filter - conventional
 for mipmaps, and no ringing on the hard edges these textures have.
 
+## Generated maps
+
+insurgency-mapgen maps (`mg_*`) are not Workshop items, so clients get all of them from here, at
+fixed unhashed paths: write-once per client, so a changed map ships under a new name. A new map needs:
+
+| File | Where it goes |
+|---|---|
+| `maps/<map>.bsp` | `src/maps/`, and the server's `insurgency/maps/` |
+| `maps/<map>.nav`, `maps/<map>.txt` | the server's `insurgency/maps/` only; the build copies them |
+| `resource/overviews/<map>.txt`, `materials/overviews/<map>.vmt` and `.vtf` | `src/overviews/` |
+
+The build ends with `tools/check_maps.sh`, which fails if any of these is missing for a map in the
+server's `mapcycle.txt` or `maps/`, or if the two BSP copies differ.
+
 ## Map vote images
 
 The end-of-round vote panel shows a picture of each candidate map. `client.so` looks for, in order:
