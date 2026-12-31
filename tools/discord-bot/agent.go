@@ -8,8 +8,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-
-	"github.com/anthropics/anthropic-sdk-go/v2"
 )
 
 // Turn is one message of the Discord conversation, oldest first.
@@ -57,27 +55,25 @@ type Answer struct {
 
 // Agent answers questions with the model and the toolset.
 type Agent struct {
-	client  anthropic.Client
+	llm     llmClient
 	cfg     *Config
 	tools   *Toolset
-	system  []anthropic.TextBlockParam
+	system  string
 	metrics *Metrics
 }
 
-func NewAgent(cfg *Config, tools *Toolset, issuesEnabled bool, metrics *Metrics) *Agent {
+func NewAgent(cfg *Config, tools *Toolset, issuesEnabled bool, metrics *Metrics) (*Agent, error) {
+	llm, err := newLLMClient(cfg)
+	if err != nil {
+		return nil, err
+	}
 	return &Agent{
-		// The default client reads its credentials from the environment: an
-		// API key, or workload identity federation (see Config.AnthropicAuth).
-		client:  anthropic.NewClient(),
+		llm:     llm,
 		cfg:     cfg,
 		tools:   tools,
 		metrics: metrics,
-		system: []anthropic.TextBlockParam{{
-			Text: buildSystemPrompt(cfg, issuesEnabled),
-			// Cache the tools + system prompt; they never change at runtime.
-			CacheControl: anthropic.NewCacheControlEphemeralParam(),
-		}},
-	}
+		system:  buildSystemPrompt(cfg, issuesEnabled),
+	}, nil
 }
 
 // CheckAccess makes one cheap, unbilled request (a model lookup) to prove the
@@ -85,10 +81,7 @@ func NewAgent(cfg *Config, tools *Toolset, issuesEnabled bool, metrics *Metrics)
 // the configured model exists, so a misconfiguration fails at startup rather
 // than on the first question.
 func (a *Agent) CheckAccess(ctx context.Context) error {
-	if _, err := a.client.Models.Get(ctx, a.cfg.Model, anthropic.ModelGetParams{}); err != nil {
-		return fmt.Errorf("checking Claude API access for model %q: %w", a.cfg.Model, err)
-	}
-	return nil
+	return a.llm.CheckAccess(ctx)
 }
 
 // buildSystemPrompt is fixed for the life of the process, so it stays cacheable.
@@ -219,8 +212,7 @@ func usageLimitsPrompt(cfg *Config, issuesEnabled bool) string {
 // Answer runs the model over the conversation until it stops calling tools.
 // guildID is the Discord server the question came from, for message links.
 func (a *Agent) Answer(ctx context.Context, guildID string, history []Turn) (Answer, error) {
-	messages := buildMessages(history)
-	if len(messages) == 0 {
+	if len(mergeHistory(history)) == 0 {
 		return Answer{}, errors.New("no user message to answer")
 	}
 
@@ -231,19 +223,7 @@ func (a *Agent) Answer(ctx context.Context, guildID string, history []Turn) (Ans
 			break
 		}
 	}
-	params := anthropic.MessageNewParams{
-		Model:        anthropic.Model(a.cfg.Model),
-		MaxTokens:    a.cfg.MaxTokens,
-		System:       a.system,
-		Tools:        a.tools.Params(),
-		OutputConfig: anthropic.OutputConfigParam{Effort: anthropic.OutputConfigEffort(a.cfg.Effort)},
-		// Automatic caching: a breakpoint on the last block of every request,
-		// so each tool round reads the conversation so far from the cache, and
-		// a follow-up in the thread reads the shared history. The explicit
-		// marker on the system prompt keeps a read point for tools + system
-		// whatever happens in the messages. 5-minute TTL; reads refresh it.
-		CacheControl: anthropic.NewCacheControlEphemeralParam(),
-	}
+	chat := a.llm.NewChat(a.system, a.tools.Defs(), history)
 
 	// spent counts the tokens processed for this question across all rounds,
 	// weighted by what they cost: input, cache writes and output in full, cache
@@ -256,37 +236,32 @@ func (a *Agent) Answer(ctx context.Context, guildID string, history []Turn) (Ans
 	limit := "" // the per-question limit reached, if any
 
 	for round := 0; ; round++ {
-		params.Messages = messages
 		start := time.Now()
-		resp, err := a.client.Messages.New(ctx, params)
+		resp, err := chat.Send(ctx)
 		if err != nil {
 			a.metrics.ModelRequest(a.cfg.Model, time.Since(start), nil, err)
 			return Answer{Tokens: spent}, fmt.Errorf("calling the model: %w", err)
 		}
 		a.metrics.ModelRequest(a.cfg.Model, time.Since(start), &resp.Usage, nil)
 		u := resp.Usage
-		spent += weightedTokens(u.InputTokens, u.CacheReadInputTokens, u.CacheCreationInputTokens, u.OutputTokens)
+		spent += weightedTokens(u.InputTokens, u.CacheReadTokens, u.CacheWriteTokens, u.OutputTokens)
 		logger(ctx).Info("model response",
 			"round", round,
 			"stop_reason", resp.StopReason,
 			"input_tokens", u.InputTokens,
-			"cache_read_tokens", u.CacheReadInputTokens,
-			"cache_write_tokens", u.CacheCreationInputTokens,
+			"cache_read_tokens", u.CacheReadTokens,
+			"cache_write_tokens", u.CacheWriteTokens,
 			"output_tokens", u.OutputTokens,
 			"question_tokens", spent)
 
-		// Keep the assistant turn exactly as returned (thinking blocks included)
-		// before answering its tool calls.
-		messages = append(messages, resp.ToParam())
-
 		switch resp.StopReason {
-		case anthropic.StopReasonRefusal:
+		case stopRefusal:
 			return Answer{Text: "Sorry, I can't help with that one.", Refused: true, Tokens: spent}, nil
-		case anthropic.StopReasonToolUse:
+		case stopToolUse:
 			// handled below
 		default:
-			text := collectText(resp)
-			if resp.StopReason == anthropic.StopReasonMaxTokens {
+			text := resp.Text
+			if resp.StopReason == stopMaxTokens {
 				text = strings.TrimSpace(text + "\n\n_(My answer got cut off. Try asking for less at once.)_")
 				limit = "output"
 			}
@@ -299,11 +274,11 @@ func (a *Agent) Answer(ctx context.Context, guildID string, history []Turn) (Ans
 		if finishing {
 			// The model was told to answer without more lookups but asked for
 			// one anyway; return what it said rather than looping.
-			text := collectText(resp)
+			text := resp.Text
 			if text == "" {
 				text = "That needed more lookups than I'm allowed for one question. Try narrowing it down."
 			}
-			a.skipTools(resp)
+			a.skipTools(resp.ToolCalls)
 			return Answer{Text: polishReply(text, tc.names), Draft: tc.draft, Limit: limit, Tokens: spent, ToolsUsed: tc.tools, Heatmap: tc.heatmap, Playback: tc.playback}, nil
 		}
 
@@ -316,14 +291,14 @@ func (a *Agent) Answer(ctx context.Context, guildID string, history []Turn) (Ans
 		// left alone: changing it would invalidate the cached conversation and
 		// bill the final call in full; the "Not run" results tell the model to
 		// answer instead.
-		var results []anthropic.ContentBlockParamUnion
+		var results []llmToolResult
 		reason := ""
 		if round >= a.cfg.MaxToolRounds {
 			reason = "rounds"
 		} else {
 			var resultTokens int64
-			results, resultTokens = a.runTools(ctx, tc, resp)
-			sofar := u.InputTokens + u.CacheReadInputTokens + u.CacheCreationInputTokens + u.OutputTokens
+			results, resultTokens = a.runTools(ctx, tc, resp.ToolCalls)
+			sofar := u.InputTokens + u.CacheReadTokens + u.CacheWriteTokens + u.OutputTokens
 			nextContext := sofar + resultTokens
 			// The next call reads everything so far from the cache and writes the new results.
 			nextCost := weightedTokens(0, sofar, resultTokens, 0)
@@ -339,19 +314,21 @@ func (a *Agent) Answer(ctx context.Context, guildID string, history []Turn) (Ans
 			logger(ctx).Warn("question limit reached", "limit", reason, "round", round, "question_tokens", spent)
 			limit = reason
 			if reason == "rounds" {
-				a.skipTools(resp) // never run; budget/context calls ran but are withheld
+				a.skipTools(resp.ToolCalls) // never run; budget/context calls ran but are withheld
 			}
 			results = nil
-			for _, block := range resp.Content {
-				if use, ok := block.AsAny().(anthropic.ToolUseBlock); ok {
-					results = append(results, anthropic.NewToolResultBlock(use.ID,
-						"Not run: this question has reached its lookup limit. Answer now with what you already have, "+
-							"and say briefly what you couldn't check, so the user can ask about it separately. Don't mention limits or lookups.", true))
-				}
+			for _, call := range resp.ToolCalls {
+				results = append(results, llmToolResult{
+					ID:   call.ID,
+					Name: call.Name,
+					Content: "Not run: this question has reached its lookup limit. Answer now with what you already have, " +
+						"and say briefly what you couldn't check, so the user can ask about it separately. Don't mention limits or lookups.",
+					IsError: true,
+				})
 			}
 			finishing = true
 		}
-		messages = append(messages, anthropic.NewUserMessage(results...))
+		chat.AppendToolResults(results)
 	}
 }
 
@@ -362,12 +339,10 @@ func weightedTokens(input, cacheRead, cacheWrite, output int64) int64 {
 	return input + cacheRead/10 + cacheWrite + output
 }
 
-// skipTools counts the tool calls in resp that are not being run.
-func (a *Agent) skipTools(resp *anthropic.Message) {
-	for _, block := range resp.Content {
-		if use, ok := block.AsAny().(anthropic.ToolUseBlock); ok {
-			a.metrics.ToolCall(use.Name, "skipped", 0)
-		}
+// skipTools counts the tool calls that are not being run.
+func (a *Agent) skipTools(calls []llmToolCall) {
+	for _, call := range calls {
+		a.metrics.ToolCall(call.Name, "skipped", 0)
 	}
 }
 
@@ -376,57 +351,52 @@ func (a *Agent) skipTools(resp *anthropic.Message) {
 // stopping early.
 const charsPerToken = 3
 
-// runTools executes the tool calls in resp, at most MaxToolCallsPerRound of
-// them, and returns all results together for one user turn along with an
-// estimate of their size in tokens.
-func (a *Agent) runTools(ctx context.Context, tc *toolContext, resp *anthropic.Message) ([]anthropic.ContentBlockParamUnion, int64) {
-	var results []anthropic.ContentBlockParamUnion
+// runTools executes the tool calls, at most MaxToolCallsPerRound of them, and
+// returns all results together for one user turn along with an estimate of
+// their size in tokens.
+func (a *Agent) runTools(ctx context.Context, tc *toolContext, calls []llmToolCall) ([]llmToolResult, int64) {
+	var results []llmToolResult
 	var chars int
-	add := func(id, content string, isError bool) {
+	add := func(id, name, content string, isError bool) {
 		chars += len(content) + 64 // plus the tool_result wrapper
-		results = append(results, anthropic.NewToolResultBlock(id, content, isError))
+		results = append(results, llmToolResult{ID: id, Name: name, Content: content, IsError: isError})
 	}
 
 	ran := 0
-	for _, block := range resp.Content {
-		use, ok := block.AsAny().(anthropic.ToolUseBlock)
-		if !ok {
-			continue
-		}
+	for _, call := range calls {
 		if a.cfg.MaxToolCallsPerRound > 0 && ran >= a.cfg.MaxToolCallsPerRound {
-			a.metrics.ToolCall(use.Name, "skipped", 0)
-			add(use.ID, fmt.Sprintf("Not run: at most %d lookups at a time. Use the results you have, then ask for more if still needed.",
+			a.metrics.ToolCall(call.Name, "skipped", 0)
+			add(call.ID, call.Name, fmt.Sprintf("Not run: at most %d lookups at a time. Use the results you have, then ask for more if still needed.",
 				a.cfg.MaxToolCallsPerRound), true)
 			continue
 		}
 		ran++
 
-		input := json.RawMessage(use.JSON.Input.Raw())
 		start := time.Now()
-		out, err := a.tools.Run(ctx, tc, use.Name, input)
-		logger(ctx).Info("tool call", "tool", use.Name, "input", string(input),
+		out, err := a.tools.Run(ctx, tc, call.Name, call.Input)
+		logger(ctx).Info("tool call", "tool", call.Name, "input", string(call.Input),
 			"duration_ms", time.Since(start).Milliseconds(), "error", errString(err))
 		result := "ok"
 		if err != nil {
 			result = "error"
 		}
-		a.metrics.ToolCall(use.Name, result, time.Since(start))
+		a.metrics.ToolCall(call.Name, result, time.Since(start))
 		if err != nil {
-			tc.tools = append(tc.tools, use.Name+" (failed)")
-			add(use.ID, "Error: "+err.Error(), true)
+			tc.tools = append(tc.tools, call.Name+" (failed)")
+			add(call.ID, call.Name, "Error: "+err.Error(), true)
 			continue
 		}
 		encoded, err := encodeToolResult(out)
 		if err != nil {
-			tc.tools = append(tc.tools, use.Name+" (failed)")
-			add(use.ID, "Error: could not encode result", true)
+			tc.tools = append(tc.tools, call.Name+" (failed)")
+			add(call.ID, call.Name, "Error: could not encode result", true)
 			continue
 		}
-		tc.tools = append(tc.tools, use.Name)
+		tc.tools = append(tc.tools, call.Name)
 		if tc.names != nil {
 			collectNameMarkdown(encoded, tc.names)
 		}
-		add(use.ID, encoded, false)
+		add(call.ID, call.Name, encoded, false)
 	}
 	return results, int64(chars/charsPerToken + 1)
 }
@@ -442,65 +412,6 @@ func encodeToolResult(v any) (string, error) {
 		return "", err
 	}
 	return strings.TrimSuffix(b.String(), "\n"), nil
-}
-
-// buildMessages turns the Discord history into alternating user/assistant
-// messages. Consecutive messages from the same side are merged (several users
-// can talk in one thread), and the conversation must start and end with a
-// user message. Each user message carries its own posting time, so the same
-// history renders to the same bytes on every turn (for the prompt cache).
-func buildMessages(history []Turn) []anthropic.MessageParam {
-	type merged struct {
-		fromBot bool
-		parts   []string
-	}
-	var turns []merged
-	for _, t := range history {
-		text := strings.TrimSpace(t.Text)
-		if text == "" {
-			continue
-		}
-		if !t.FromBot {
-			to := ""
-			if t.ToBot {
-				to = " [to you]"
-			}
-			text = fmt.Sprintf("[%s UTC] [%s]%s: %s", t.Posted.UTC().Format("2006-01-02 15:04"), t.Author, to, text)
-		}
-		if n := len(turns); n > 0 && turns[n-1].fromBot == t.FromBot {
-			turns[n-1].parts = append(turns[n-1].parts, text)
-			continue
-		}
-		if len(turns) == 0 && t.FromBot {
-			continue // a leading bot message has nothing to answer
-		}
-		turns = append(turns, merged{fromBot: t.FromBot, parts: []string{text}})
-	}
-	// The last message must be the user's question.
-	for len(turns) > 0 && turns[len(turns)-1].fromBot {
-		turns = turns[:len(turns)-1]
-	}
-
-	messages := make([]anthropic.MessageParam, 0, len(turns))
-	for _, t := range turns {
-		text := strings.Join(t.parts, "\n\n")
-		if t.fromBot {
-			messages = append(messages, anthropic.NewAssistantMessage(anthropic.NewTextBlock(text)))
-		} else {
-			messages = append(messages, anthropic.NewUserMessage(anthropic.NewTextBlock(text)))
-		}
-	}
-	return messages
-}
-
-func collectText(resp *anthropic.Message) string {
-	var parts []string
-	for _, block := range resp.Content {
-		if t, ok := block.AsAny().(anthropic.TextBlock); ok && strings.TrimSpace(t.Text) != "" {
-			parts = append(parts, strings.TrimSpace(t.Text))
-		}
-	}
-	return strings.Join(parts, "\n\n")
 }
 
 func errString(err error) string {

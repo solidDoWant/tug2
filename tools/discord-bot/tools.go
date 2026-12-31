@@ -12,8 +12,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/anthropics/anthropic-sdk-go/v2"
 )
 
 // toolContext is the per-question state the tools share: who is asking, and
@@ -39,8 +37,8 @@ type toolContext struct {
 // tool_result; an error is sent back as an error result for the model to
 // recover from, never shown raw to users.
 type tool struct {
-	param anthropic.ToolParam
-	run   func(ctx context.Context, tc *toolContext, input json.RawMessage) (any, error)
+	def llmToolDef
+	run func(ctx context.Context, tc *toolContext, input json.RawMessage) (any, error)
 }
 
 // Toolset builds the tool definitions once (so the request prefix, and with it
@@ -48,9 +46,9 @@ type tool struct {
 // exception is query_stats, whose description is rebuilt from the database
 // and replaced only when its text changes (see refreshQueryStatsDoc).
 type Toolset struct {
-	mu     sync.RWMutex
-	tools  map[string]tool
-	params []anthropic.ToolUnionParam
+	mu    sync.RWMutex
+	tools map[string]tool
+	defs  []llmToolDef
 
 	// query_stats state, for refreshing its description.
 	queryDB      statsDB
@@ -153,14 +151,13 @@ func NewToolset(cfg *Config, stats *StatsClient, issues *IssueTracker, channels 
 }
 
 // buildParams renders the tool list in a stable order. It always makes a new
-// slice, so one returned by Params earlier is never changed under its holder.
+// slice, so one returned by Defs earlier is never changed under its holder.
 func (ts *Toolset) buildParams() {
-	params := make([]anthropic.ToolUnionParam, 0, len(ts.tools))
+	defs := make([]llmToolDef, 0, len(ts.tools))
 	for _, name := range sortedKeys(ts.tools) {
-		p := ts.tools[name].param
-		params = append(params, anthropic.ToolUnionParam{OfTool: &p})
+		defs = append(defs, ts.tools[name].def)
 	}
-	ts.params = params
+	ts.defs = defs
 }
 
 // setDescription replaces a tool's description, reporting whether it changed.
@@ -170,10 +167,10 @@ func (ts *Toolset) setDescription(name, description string) bool {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 	t, ok := ts.tools[name]
-	if !ok || t.param.Description.Value == description {
+	if !ok || t.def.Description == description {
 		return false
 	}
-	t.param.Description = anthropic.String(description)
+	t.def.Description = description
 	ts.tools[name] = t
 	ts.buildParams()
 	return true
@@ -182,25 +179,22 @@ func (ts *Toolset) setDescription(name, description string) bool {
 func (ts *Toolset) add(name, description string, properties map[string]any, required []string,
 	run func(ctx context.Context, tc *toolContext, input json.RawMessage) (any, error)) {
 	ts.tools[name] = tool{
-		param: anthropic.ToolParam{
+		def: llmToolDef{
 			Name:        name,
-			Description: anthropic.String(description),
-			InputSchema: anthropic.ToolInputSchemaParam{
-				Properties:  properties,
-				Required:    required,
-				ExtraFields: map[string]any{"additionalProperties": false},
-			},
+			Description: description,
+			Properties:  properties,
+			Required:    required,
 		},
 		run: run,
 	}
 }
 
-// Params returns the tool definitions for the request. Take them once per
+// Defs returns the tool definitions for the request. Take them once per
 // question, so a refresh never changes the tools between its rounds.
-func (ts *Toolset) Params() []anthropic.ToolUnionParam {
+func (ts *Toolset) Defs() []llmToolDef {
 	ts.mu.RLock()
 	defer ts.mu.RUnlock()
-	return ts.params
+	return ts.defs
 }
 
 // Run executes one tool call.

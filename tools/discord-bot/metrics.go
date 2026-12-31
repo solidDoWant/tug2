@@ -10,6 +10,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"google.golang.org/genai"
 )
 
 // Metrics are the bot's Prometheus series, served on METRICS_ADDR. Labels are
@@ -83,16 +84,16 @@ func NewMetrics(cfg *Config) *Metrics {
 		}),
 		modelRequests: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "discordbot_model_requests_total",
-			Help: "Claude API requests by model and result: ok, rate_limited (429), overloaded (529), server_error (5xx), client_error (4xx), network (no response).",
+			Help: "LLM API requests by model and result: ok, rate_limited (429), overloaded (529), server_error (5xx), client_error (4xx), network (no response).",
 		}, []string{"model", "result"}),
 		modelRequestDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "discordbot_model_request_duration_seconds",
-			Help:    "Claude API request latency by model.",
+			Help:    "LLM API request latency by model.",
 			Buckets: []float64{0.5, 1, 2, 3, 5, 8, 13, 20, 30, 60, 120},
 		}, []string{"model"}),
 		modelTokens: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "discordbot_model_tokens_total",
-			Help: "Tokens billed by the Claude API by model and type: input (uncached), cache_read, cache_write, output (thinking included). Multiply by the model's prices for spend.",
+			Help: "Tokens billed by the LLM API by model and type: input (uncached), cache_read, cache_write, output (thinking included). Multiply by the model's prices for spend.",
 		}, []string{"model", "type"}),
 		toolCalls: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "discordbot_tool_calls_total",
@@ -125,9 +126,9 @@ func NewMetrics(cfg *Config) *Metrics {
 	info := prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "discordbot_info",
 		Help: "Always 1; labels carry the running configuration.",
-	}, []string{"model", "effort", "tokens_per_question", "issues_enabled", "auth"})
+	}, []string{"provider", "model", "effort", "tokens_per_question", "issues_enabled", "auth"})
 	reg.MustRegister(info)
-	info.WithLabelValues(cfg.Model, cfg.Effort, strconv.Itoa(cfg.TokensPerQuestion), strconv.FormatBool(cfg.IssuesEnabled), cfg.AnthropicAuth).Set(1)
+	info.WithLabelValues(cfg.LLMProvider, cfg.Model, cfg.Effort, strconv.Itoa(cfg.TokensPerQuestion), strconv.FormatBool(cfg.IssuesEnabled), cfg.LLMAuth).Set(1)
 
 	// Pre-create the common series so rates start at 0 instead of absent.
 	for _, o := range []string{outcomeAnswered, outcomeLimited, outcomeRefused, outcomeError, outcomeRateLimited, outcomeBusy, outcomeSilent} {
@@ -176,8 +177,8 @@ func (m *Metrics) QuestionStarted() func() {
 	return m.questionsActive.Dec
 }
 
-// ModelRequest records one Claude API call: its result, latency and usage.
-func (m *Metrics) ModelRequest(model string, d time.Duration, usage *anthropic.Usage, err error) {
+// ModelRequest records one LLM API call: its result, latency and usage.
+func (m *Metrics) ModelRequest(model string, d time.Duration, usage *llmUsage, err error) {
 	if m == nil {
 		return
 	}
@@ -185,27 +186,37 @@ func (m *Metrics) ModelRequest(model string, d time.Duration, usage *anthropic.U
 	m.modelRequestDuration.WithLabelValues(model).Observe(d.Seconds())
 	if usage != nil {
 		m.modelTokens.WithLabelValues(model, "input").Add(float64(usage.InputTokens))
-		m.modelTokens.WithLabelValues(model, "cache_read").Add(float64(usage.CacheReadInputTokens))
-		m.modelTokens.WithLabelValues(model, "cache_write").Add(float64(usage.CacheCreationInputTokens))
+		m.modelTokens.WithLabelValues(model, "cache_read").Add(float64(usage.CacheReadTokens))
+		m.modelTokens.WithLabelValues(model, "cache_write").Add(float64(usage.CacheWriteTokens))
 		m.modelTokens.WithLabelValues(model, "output").Add(float64(usage.OutputTokens))
 	}
 }
 
-// modelResult classifies a Claude API error by HTTP status.
+// modelResult classifies an LLM API error by HTTP status.
 func modelResult(err error) string {
 	if err == nil {
 		return "ok"
 	}
-	var apiErr *anthropic.Error
-	if !errors.As(err, &apiErr) {
+	var status int
+	var anthropicErr *anthropic.Error
+	var geminiErr genai.APIError
+	var geminiErrPtr *genai.APIError
+	switch {
+	case errors.As(err, &anthropicErr):
+		status = anthropicErr.StatusCode
+	case errors.As(err, &geminiErr):
+		status = geminiErr.Code
+	case errors.As(err, &geminiErrPtr):
+		status = geminiErrPtr.Code
+	default:
 		return "network"
 	}
 	switch {
-	case apiErr.StatusCode == http.StatusTooManyRequests:
+	case status == http.StatusTooManyRequests:
 		return "rate_limited"
-	case apiErr.StatusCode == 529:
+	case status == 529:
 		return "overloaded"
-	case apiErr.StatusCode >= 500:
+	case status >= 500:
 		return "server_error"
 	default:
 		return "client_error"

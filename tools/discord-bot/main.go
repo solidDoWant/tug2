@@ -82,7 +82,10 @@ func run(ctx context.Context) error {
 		tools.AddSavedLoadoutsTool(cfg, pg)
 	}
 	tools.WatchQueryStatsDoc(ctx, schemaRefreshInterval)
-	agent := NewAgent(cfg, tools, issues != nil, metrics)
+	agent, err := NewAgent(cfg, tools, issues != nil, metrics)
+	if err != nil {
+		return err
+	}
 
 	checkCtx, cancelCheck := context.WithTimeout(ctx, 30*time.Second)
 	err = agent.CheckAccess(checkCtx)
@@ -90,14 +93,14 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	slog.Info("Claude API access confirmed", "auth", cfg.AnthropicAuth, "model", cfg.Model)
+	slog.Info("LLM API access confirmed", "provider", cfg.LLMProvider, "auth", cfg.LLMAuth, "model", cfg.Model)
 	bot := NewBot(ctx, cfg, session, agent, issues, metrics, channels)
 	if err := bot.Open(); err != nil {
 		return fmt.Errorf("connecting to Discord: %w", err)
 	}
 	defer bot.Close()
 
-	slog.Info("started", "model", cfg.Model, "effort", cfg.Effort, "servers", cfg.ServerOrder,
+	slog.Info("started", "provider", cfg.LLMProvider, "model", cfg.Model, "effort", cfg.Effort, "servers", cfg.ServerOrder,
 		"channels", cfg.ChannelIDs, "issues", issues != nil, "query_stats", cfg.statsDBServers(), "saved_loadouts", cfg.loadoutDBServers(),
 		"channel_descriptions", len(cfg.ChannelDescriptions), "user_limit_overrides", len(cfg.UserLimits))
 

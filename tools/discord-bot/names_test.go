@@ -136,7 +136,7 @@ func TestFindPlayersConfidence(t *testing.T) {
 	}}
 	cfg := nameTestConfig()
 	ts := NewToolset(cfg, NewStatsClient(cfg.Servers), nil, nil, db)
-	if !strings.Contains(ts.tools["find_players"].param.Description.Value, "forgiving") {
+	if !strings.Contains(ts.tools["find_players"].def.Description, "forgiving") {
 		t.Error("find_players doesn't describe the forgiving match")
 	}
 
@@ -245,7 +245,7 @@ func TestFindPlayersWithoutDatabase(t *testing.T) {
 	}, &searched)
 	cfg := &Config{Servers: map[string]GameServer{"main": {Name: "main", StatsAPIURL: "unused"}}, ServerOrder: []string{"main"}}
 	ts := NewToolset(cfg, stats, nil, nil, nil)
-	if strings.Contains(ts.tools["find_players"].param.Description.Value, "forgiving") {
+	if strings.Contains(ts.tools["find_players"].def.Description, "forgiving") {
 		t.Error("find_players claims the forgiving match without a database")
 	}
 	for _, c := range []struct{ name, confidence, first string }{
@@ -280,7 +280,7 @@ func TestFindPlayersWithoutDatabase(t *testing.T) {
 func TestPlayerSQLRule(t *testing.T) {
 	cfg := nameTestConfig()
 	ts := NewToolset(cfg, NewStatsClient(cfg.Servers), nil, nil, &fakeNameDB{})
-	desc := ts.tools["query_stats"].param.Description.Value
+	desc := ts.tools["query_stats"].def.Description
 	if !strings.Contains(desc, playerSQLRule) || !strings.Contains(playerSQLRule, "find_players") || !strings.Contains(playerSQLRule, "steam_id") {
 		t.Errorf("query_stats description lacks the player rule: %q", desc)
 	}

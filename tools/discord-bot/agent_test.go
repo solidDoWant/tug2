@@ -10,8 +10,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-
-	"github.com/anthropics/anthropic-sdk-go/v2"
 )
 
 // fakeModel stands in for the Messages API: it asks for a tool on every call
@@ -80,9 +78,12 @@ func newTestAgent(t *testing.T, model *fakeModel, cfg *Config) (*Agent, *int) {
 		toolRuns++
 		return map[string]string{"ok": "yes"}, nil
 	})
-	p := ts.tools["probe"].param
-	ts.params = append(ts.params, anthropicToolUnion(&p))
-	return NewAgent(cfg, ts, false, nil), &toolRuns
+	ts.buildParams()
+	agent, err := NewAgent(cfg, ts, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return agent, &toolRuns
 }
 
 func TestTokenBudgetCountsCacheReadsAtATenth(t *testing.T) {
@@ -137,7 +138,7 @@ func TestAgentStopsAtContextCap(t *testing.T) {
 	model := &fakeModel{inputTokens: 70000}
 	cfg := &Config{Model: "fake", Effort: "low", MaxTokens: 1000, MaxToolRounds: 50, MaxContextTokens: 80000}
 	agent, toolRuns := newTestAgent(t, model, cfg)
-	agent.tools.tools["probe"] = tool{param: agent.tools.tools["probe"].param,
+	agent.tools.tools["probe"] = tool{def: agent.tools.tools["probe"].def,
 		run: func(context.Context, *toolContext, json.RawMessage) (any, error) {
 			*toolRuns++
 			return strings.Repeat("x", 60000), nil // ~20k tokens: 70k + 20k > 80k
@@ -193,10 +194,6 @@ func TestAgentStopsAtRoundLimit(t *testing.T) {
 	}
 }
 
-func anthropicToolUnion(p *anthropic.ToolParam) anthropic.ToolUnionParam {
-	return anthropic.ToolUnionParam{OfTool: p}
-}
-
 // TestAgentToolsSeeAsker checks the tools get the display name of the user
 // being answered: the latest user message, not the thread's first poster.
 func TestAgentToolsSeeAsker(t *testing.T) {
@@ -211,9 +208,11 @@ func TestAgentToolsSeeAsker(t *testing.T) {
 		askers = append(askers, tc.asker)
 		return map[string]string{"ok": "yes"}, nil
 	})
-	p := ts.tools["probe"].param
-	ts.params = append(ts.params, anthropicToolUnion(&p))
-	agent := NewAgent(&Config{Model: "fake", Effort: "low", MaxTokens: 1000, MaxToolRounds: 1}, ts, false, nil)
+	ts.buildParams()
+	agent, err := NewAgent(&Config{Model: "fake", Effort: "low", MaxTokens: 1000, MaxToolRounds: 1}, ts, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	history := []Turn{
 		{Author: "TestUserOne", Text: "first"},

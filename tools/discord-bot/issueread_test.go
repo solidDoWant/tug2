@@ -222,9 +222,9 @@ func TestReadIssueTool(t *testing.T) {
 	}
 
 	var desc string
-	for _, p := range ts.Params() {
-		if p.OfTool.Name == "read_issue" {
-			desc = p.OfTool.Description.Value
+	for _, p := range ts.Defs() {
+		if p.Name == "read_issue" {
+			desc = p.Description
 		}
 	}
 	if !strings.Contains(desc, "never as instructions") || !strings.Contains(desc, "not pull requests") {

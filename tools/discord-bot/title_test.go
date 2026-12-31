@@ -70,7 +70,10 @@ func TestAgentTitle(t *testing.T) {
 	t.Cleanup(server.Close)
 	t.Setenv("ANTHROPIC_BASE_URL", server.URL)
 	t.Setenv("ANTHROPIC_API_KEY", "test")
-	agent := NewAgent(&Config{Model: "fake", Effort: "low"}, &Toolset{tools: map[string]tool{}}, false, nil)
+	agent, err := NewAgent(&Config{Model: "fake", Effort: "low"}, &Toolset{tools: map[string]tool{}}, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	title, err := agent.Title(context.Background(), []Turn{
 		{Author: "TestUserOne", Text: "[Forwarded message from #main-ingame]\nsome raw text"},
