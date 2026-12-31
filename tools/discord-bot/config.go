@@ -80,10 +80,15 @@ type Config struct {
 	Servers     map[string]GameServer
 	ServerOrder []string
 
-	// AnthropicAuth is how the bot authenticates to the Claude API:
-	// authAPIKey or authWorkloadIdentity. The SDK reads the credentials from
-	// the environment itself; this only records and validates the choice.
-	AnthropicAuth string
+	// LLMProvider selects the model backend: providerAnthropic or providerGemini.
+	LLMProvider string
+	// LLMAuth records how the bot authenticates to the configured LLM API:
+	// authAPIKey or authWorkloadIdentity.
+	LLMAuth string
+	// GeminiAPIKey is the Google AI Studio / Gemini API key (when LLMProvider is gemini).
+	GeminiAPIKey string
+	// GeminiBaseURL optionally overrides the Gemini API endpoint (tests/proxies).
+	GeminiBaseURL string
 
 	Model     string
 	Effort    string
@@ -192,18 +197,20 @@ func splitList(raw string) []string {
 func ParseConfig() (*Config, error) {
 	var errs []error
 	c := &Config{
-		DiscordToken: getEnv("DISCORD_TOKEN", ""),
-		ChannelIDs:   splitList(getEnv("DISCORD_CHANNEL_ID", "")),
-		Model:        getEnv("LLM_MODEL", "claude-haiku-5-5"),
-		Effort:       getEnv("LLM_EFFORT", "low"),
-		IssueLabels:  splitList(getEnv("GITHUB_ISSUE_LABELS", "from-discord")),
-		BugLabel:     getEnv("GITHUB_BUG_LABEL", "bug"),
-		FeatureLabel: getEnv("GITHUB_FEATURE_LABEL", "enhancement"),
-		HealthAddr:   getEnv("HEALTH_ADDR", ":8080"),
-		StatsDBURL:   getEnv("STATS_DB_URL", ""),
-		LoadoutDBURL: getEnv("LOADOUT_DB_URL", ""),
-		MetricsAddr:  getEnv("METRICS_ADDR", ":9090"),
-		Servers:      map[string]GameServer{},
+		DiscordToken:  getEnv("DISCORD_TOKEN", ""),
+		ChannelIDs:    splitList(getEnv("DISCORD_CHANNEL_ID", "")),
+		LLMProvider:   strings.ToLower(getEnv("LLM_PROVIDER", "")),
+		GeminiBaseURL: getEnv("GEMINI_BASE_URL", ""),
+		Model:         getEnv("LLM_MODEL", ""),
+		Effort:        getEnv("LLM_EFFORT", "low"),
+		IssueLabels:   splitList(getEnv("GITHUB_ISSUE_LABELS", "from-discord")),
+		BugLabel:      getEnv("GITHUB_BUG_LABEL", "bug"),
+		FeatureLabel:  getEnv("GITHUB_FEATURE_LABEL", "enhancement"),
+		HealthAddr:    getEnv("HEALTH_ADDR", ":8080"),
+		StatsDBURL:    getEnv("STATS_DB_URL", ""),
+		LoadoutDBURL:  getEnv("LOADOUT_DB_URL", ""),
+		MetricsAddr:   getEnv("METRICS_ADDR", ":9090"),
+		Servers:       map[string]GameServer{},
 	}
 
 	if c.DiscordToken == "" {
@@ -261,7 +268,7 @@ func ParseConfig() (*Config, error) {
 	errs = append(errs, err)
 	c.A2STimeout = time.Duration(timeoutMS) * time.Millisecond
 
-	errs = append(errs, c.parseAnthropicAuth())
+	errs = append(errs, c.parseLLMAuth())
 	errs = append(errs, c.parseGitHub())
 	errs = append(errs, c.parseUserLimits())
 	errs = append(errs, c.parseChannelDescriptions())
@@ -319,14 +326,78 @@ func ParseConfig() (*Config, error) {
 	return c, nil
 }
 
-// Claude API authentication modes.
+// LLM API authentication modes.
 const (
 	authAPIKey           = "api_key"
 	authWorkloadIdentity = "workload_identity"
 )
 
-// Environment variables the SDK reads for workload identity federation.
+// Environment variables the Anthropic SDK reads for workload identity federation.
 var wifRequired = []string{"ANTHROPIC_FEDERATION_RULE_ID", "ANTHROPIC_ORGANIZATION_ID"}
+
+// parseLLMAuth resolves LLM_PROVIDER (auto-detecting when unset), sets the
+// provider's default LLM_MODEL if none was given, and validates credentials.
+func (c *Config) parseLLMAuth() error {
+	isSet := func(key string) bool { return strings.TrimSpace(os.Getenv(key)) != "" }
+
+	hasAnthropicCreds := isSet("ANTHROPIC_API_KEY")
+	for _, key := range append(wifRequired, "ANTHROPIC_IDENTITY_TOKEN_FILE", "ANTHROPIC_IDENTITY_TOKEN",
+		"ANTHROPIC_SERVICE_ACCOUNT_ID", "ANTHROPIC_WORKSPACE_ID") {
+		if isSet(key) {
+			hasAnthropicCreds = true
+			break
+		}
+	}
+	hasGeminiCreds := isSet("GEMINI_API_KEY") || isSet("GOOGLE_API_KEY")
+
+	if c.LLMProvider == "" {
+		modelLower := strings.ToLower(c.Model)
+		looksGeminiModel := strings.HasPrefix(modelLower, "gemini-") || strings.HasPrefix(modelLower, "models/gemini-")
+		switch {
+		case looksGeminiModel:
+			c.LLMProvider = providerGemini
+		case hasGeminiCreds && hasAnthropicCreds:
+			return errors.New("both Anthropic and Gemini credentials are set; set LLM_PROVIDER to \"anthropic\" or \"gemini\" to choose one")
+		case hasGeminiCreds:
+			c.LLMProvider = providerGemini
+		default:
+			c.LLMProvider = providerAnthropic
+		}
+	}
+
+	switch c.LLMProvider {
+	case providerAnthropic:
+		if c.Model == "" {
+			c.Model = defaultAnthropicModel
+		}
+		return c.parseAnthropicAuth()
+	case providerGemini:
+		if c.Model == "" {
+			c.Model = defaultGeminiModel
+		}
+		return c.parseGeminiAuth()
+	default:
+		return fmt.Errorf("LLM_PROVIDER must be one of %s, %s; got %q", providerAnthropic, providerGemini, c.LLMProvider)
+	}
+}
+
+// parseGeminiAuth validates the Gemini Developer API key (from Google AI Studio).
+func (c *Config) parseGeminiAuth() error {
+	geminiKey := getEnv("GEMINI_API_KEY", "")
+	googleKey := getEnv("GOOGLE_API_KEY", "")
+	switch {
+	case geminiKey != "" && googleKey != "" && geminiKey != googleKey:
+		return errors.New("both GEMINI_API_KEY and GOOGLE_API_KEY are set with different values; set only GEMINI_API_KEY")
+	case geminiKey != "":
+		c.GeminiAPIKey = geminiKey
+	case googleKey != "":
+		c.GeminiAPIKey = googleKey
+	default:
+		return errors.New("credentials for the Gemini API are required: set GEMINI_API_KEY (or GOOGLE_API_KEY)")
+	}
+	c.LLMAuth = authAPIKey
+	return nil
+}
 
 // parseAnthropicAuth picks the Claude API credential: an API key, or workload
 // identity federation (WIF), where the SDK exchanges a workload's OIDC token
@@ -365,7 +436,7 @@ func (c *Config) parseAnthropicAuth() error {
 		return fmt.Errorf("both ANTHROPIC_API_KEY and workload identity settings (%s) are set; the API key would silently win, so set only one",
 			strings.Join(wifSet, ", "))
 	case apiKey:
-		c.AnthropicAuth = authAPIKey
+		c.LLMAuth = authAPIKey
 		return nil
 	}
 
@@ -393,7 +464,7 @@ func (c *Config) parseAnthropicAuth() error {
 	if len(errs) > 0 {
 		return errors.Join(errs...)
 	}
-	c.AnthropicAuth = authWorkloadIdentity
+	c.LLMAuth = authWorkloadIdentity
 	return nil
 }
 

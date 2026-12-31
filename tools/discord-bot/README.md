@@ -338,7 +338,29 @@ permissions. Discord updates the existing bot in place.
    **Integrations** → the bot → `/ask`. Elsewhere, the bot already points the
    asker to the bot channel.
 
-## Claude API authentication
+## LLM API authentication
+
+The bot supports **Anthropic Claude** and **Google Gemini** (Google AI Studio /
+Gemini Developer API).
+
+Set `LLM_PROVIDER` to `anthropic` or `gemini`, or leave it unset to auto-detect
+from `LLM_MODEL` (`gemini-*`) or whichever provider's credentials are set. If
+credentials for both providers are set, `LLM_PROVIDER` is required so one does
+not silently win.
+
+### Google Gemini (Google AI Studio)
+
+Set `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) to a Gemini API key from
+[Google AI Studio](https://aistudio.google.com/). When `LLM_PROVIDER=gemini`
+(or auto-detected), `LLM_MODEL` defaults to `gemini-3.8-flash` and can be set
+to any Gemini model ID (e.g. `gemini-3.8-flash`, `gemini-2.5-flash`,
+`gemini-2.5-pro`).
+
+If you have a personal **Google AI Pro** or **Google AI Ultra** subscription,
+you can claim your monthly Gemini API credits in Google AI Studio and link
+them to the project that owns your `GEMINI_API_KEY`.
+
+### Anthropic Claude
 
 Use **one** of these:
 
@@ -762,14 +784,17 @@ liveness probe at `/livez` and readiness at `/readyz` on `HEALTH_ADDR`.
 | ------------------------------- | ------------------ | ------------------------------------------------------------------------------------------------------------------- |
 | `DISCORD_TOKEN`                 | _(required)_       | Bot token.                                                                                                          |
 | `DISCORD_CHANNEL_ID`            | _(required)_       | The channel the bot answers mentions in, or several channel IDs separated by commas (`111,222`).                    |
-| `ANTHROPIC_API_KEY`             | _(one of)_         | Claude API key. Alternatively use workload identity federation; see [Claude API authentication](#claude-api-authentication). |
+| `LLM_PROVIDER`                  | _(auto)_           | `anthropic` or `gemini`. Auto-detected from `LLM_MODEL` (`gemini-*`) or configured credentials when unset.          |
+| `GEMINI_API_KEY`                | _(one of)_         | Google AI Studio / Gemini Developer API key (or use `GOOGLE_API_KEY`). See [LLM API authentication](#llm-api-authentication). |
+| `GEMINI_BASE_URL`               | _(empty)_          | Optional base URL override for the Gemini API (proxies/testing).                                                    |
+| `ANTHROPIC_API_KEY`             | _(one of)_         | Claude API key. Alternatively use workload identity federation; see [LLM API authentication](#llm-api-authentication). |
 | `ANTHROPIC_FEDERATION_RULE_ID`  | _(one of)_         | Workload identity federation: the federation rule's ID.                                                             |
 | `ANTHROPIC_ORGANIZATION_ID`     | _(with WIF)_       | Workload identity federation: your Anthropic organization ID.                                                       |
 | `ANTHROPIC_IDENTITY_TOKEN_FILE` | _(with WIF)_       | Workload identity federation: path to the workload's OIDC token, re-read on every exchange. Or pass the token itself in `ANTHROPIC_IDENTITY_TOKEN`. |
 | `ANTHROPIC_SERVICE_ACCOUNT_ID`  | _(optional)_       | Workload identity federation: the service account to act as, if your rule needs it.                                 |
 | `ANTHROPIC_WORKSPACE_ID`        | _(optional)_       | Workload identity federation: the workspace, if the rule spans several.                                             |
 | `SERVERS`                       | _(required)_       | JSON array of servers; see below. The first is the default when a question doesn't name one.                        |
-| `LLM_MODEL`                     | `claude-haiku-5-5` | Model ID, e.g. `claude-sonnet-5-5` or `claude-opus-5-5` for better answers at higher cost.                          |
+| `LLM_MODEL`                     | `claude-haiku-5-5` / `gemini-3.8-flash` | Model ID for the active provider (e.g. `claude-sonnet-5-5`, `gemini-3.8-flash`, `gemini-2.5-pro`). |
 | `LLM_EFFORT`                    | `low`              | `low`, `medium`, `high`, `xhigh` or `max`. Higher thinks harder and costs more.                                     |
 | `LLM_MAX_TOKENS`                | `8000`             | Output token cap per model call, thinking included.                                                                 |
 | `LLM_MAX_CONTEXT_TOKENS`        | `80000`            | Input token cap for any single model call. See [Limits per question](#limits-per-question).                         |

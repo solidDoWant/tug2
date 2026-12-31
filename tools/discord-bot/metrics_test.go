@@ -10,6 +10,7 @@ import (
 
 	"github.com/anthropics/anthropic-sdk-go/v2"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"google.golang.org/genai"
 )
 
 func TestAgentMetrics(t *testing.T) {
@@ -58,7 +59,10 @@ func TestAgentMetrics(t *testing.T) {
 func TestModelResult(t *testing.T) {
 	for status, want := range map[int]string{429: "rate_limited", 529: "overloaded", 500: "server_error", 400: "client_error"} {
 		if got := modelResult(&anthropic.Error{StatusCode: status}); got != want {
-			t.Errorf("status %d = %s, want %s", status, got, want)
+			t.Errorf("anthropic status %d = %s, want %s", status, got, want)
+		}
+		if got := modelResult(genai.APIError{Code: status}); got != want {
+			t.Errorf("gemini status %d = %s, want %s", status, got, want)
 		}
 	}
 	if got := modelResult(errors.New("dial tcp: timeout")); got != "network" {

@@ -19,7 +19,8 @@ func wifEnv(t *testing.T, set map[string]string) {
 	t.Setenv("DISCORD_TOKEN", "x")
 	t.Setenv("DISCORD_CHANNEL_ID", "1")
 	t.Setenv("SERVERS", `[{"name":"main","query_address":"h:27000"}]`)
-	for _, k := range []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE",
+	for _, k := range []string{"LLM_PROVIDER", "LLM_MODEL", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GEMINI_BASE_URL",
+		"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE",
 		"ANTHROPIC_FEDERATION_RULE_ID", "ANTHROPIC_ORGANIZATION_ID", "ANTHROPIC_SERVICE_ACCOUNT_ID",
 		"ANTHROPIC_WORKSPACE_ID", "ANTHROPIC_IDENTITY_TOKEN_FILE", "ANTHROPIC_IDENTITY_TOKEN"} {
 		t.Setenv(k, "")
@@ -85,8 +86,8 @@ func TestParseAnthropicAuth(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if cfg.AnthropicAuth != tt.want {
-				t.Errorf("auth = %q, want %q", cfg.AnthropicAuth, tt.want)
+			if cfg.LLMAuth != tt.want {
+				t.Errorf("auth = %q, want %q", cfg.LLMAuth, tt.want)
 			}
 		})
 	}
@@ -141,7 +142,10 @@ func TestWorkloadIdentityEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.Model = "fake"
-	agent := NewAgent(cfg, &Toolset{tools: map[string]tool{}}, false, nil)
+	agent, err := NewAgent(cfg, &Toolset{tools: map[string]tool{}}, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if err := agent.CheckAccess(context.Background()); err != nil {
 		t.Fatal(err)

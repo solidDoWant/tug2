@@ -8,7 +8,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/anthropics/anthropic-sdk-go/v2"
 	"github.com/bwmarrin/discordgo"
 )
 
@@ -42,24 +41,16 @@ func (a *Agent) Title(ctx context.Context, history []Turn) (string, error) {
 	}
 
 	start := time.Now()
-	resp, err := a.client.Messages.New(ctx, anthropic.MessageNewParams{
-		Model:        anthropic.Model(a.cfg.Model),
-		MaxTokens:    titleMaxTokens,
-		System:       []anthropic.TextBlockParam{{Text: titleSystemPrompt}},
-		OutputConfig: anthropic.OutputConfigParam{Effort: anthropic.OutputConfigEffortLow},
-		Messages: []anthropic.MessageParam{
-			anthropic.NewUserMessage(anthropic.NewTextBlock("<conversation>\n" + convo + "\n</conversation>")),
-		},
-	})
+	resp, err := a.llm.Title(ctx, titleSystemPrompt, convo)
 	if err != nil {
 		a.metrics.ModelRequest(a.cfg.Model, time.Since(start), nil, err)
 		return "", fmt.Errorf("calling the model for a title: %w", err)
 	}
 	a.metrics.ModelRequest(a.cfg.Model, time.Since(start), &resp.Usage, nil)
-	if resp.StopReason != anthropic.StopReasonEndTurn {
+	if resp.StopReason != stopEndTurn {
 		return "", nil
 	}
-	return cleanTitle(collectText(resp)), nil
+	return cleanTitle(resp.Text), nil
 }
 
 // cleanTitle makes the model's reply safe to use as a thread name: its first

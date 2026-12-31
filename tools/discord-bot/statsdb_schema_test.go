@@ -70,9 +70,9 @@ func TestRefreshQueryStatsDoc(t *testing.T) {
 	db := &fakeStatsDB{tables: testSchemas()}
 	ts := NewToolset(cfg, NewStatsClient(cfg.Servers), nil, nil, db)
 	description := func() string {
-		for _, p := range ts.Params() {
-			if p.OfTool.Name == "query_stats" {
-				return p.OfTool.Description.Value
+		for _, p := range ts.Defs() {
+			if p.Name == "query_stats" {
+				return p.Description
 			}
 		}
 		t.Fatal("no query_stats tool")
@@ -86,7 +86,7 @@ func TestRefreshQueryStatsDoc(t *testing.T) {
 	if changed, err := ts.refreshQueryStatsDoc(ctx); !changed || err != nil {
 		t.Fatalf("first refresh: changed=%v err=%v", changed, err)
 	}
-	loaded, params := description(), ts.Params()
+	loaded, params := description(), ts.Defs()
 	if !strings.Contains(loaded, "- smoke_warning_seen (only on test)") {
 		t.Errorf("loaded description:\n%s", loaded)
 	}
@@ -95,7 +95,7 @@ func TestRefreshQueryStatsDoc(t *testing.T) {
 	if changed, err := ts.refreshQueryStatsDoc(ctx); changed || err != nil {
 		t.Errorf("unchanged refresh: changed=%v err=%v", changed, err)
 	}
-	if after := ts.Params(); &after[0] != &params[0] {
+	if after := ts.Defs(); &after[0] != &params[0] {
 		t.Error("an unchanged refresh rebuilt the tool list")
 	}
 
@@ -112,7 +112,7 @@ func TestRefreshQueryStatsDoc(t *testing.T) {
 		t.Errorf("changed refresh:\n%s", description())
 	}
 	for _, p := range params {
-		if p.OfTool.Name == "query_stats" && p.OfTool.Description.Value != loaded {
+		if p.Name == "query_stats" && p.Description != loaded {
 			t.Error("a refresh changed a tool list handed out earlier")
 		}
 	}

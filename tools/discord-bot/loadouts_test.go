@@ -321,7 +321,7 @@ func TestSuggestLoadoutOffered(t *testing.T) {
 	if !ok {
 		t.Fatal("suggest_loadout not offered with a stats database")
 	}
-	if desc := tool.param.Description.Value; !strings.Contains(desc, "nothing is applied in game") {
+	if desc := tool.def.Description; !strings.Contains(desc, "nothing is applied in game") {
 		t.Errorf("description: %s", desc)
 	}
 	if _, ok := ts.tools["check_loadout"]; !ok {

@@ -87,8 +87,8 @@ func TestSavedLoadoutsTool(t *testing.T) {
 	ts := NewToolset(cfg, NewStatsClient(cfg.Servers), nil, nil, nil)
 	ts.AddSavedLoadoutsTool(cfg, db)
 	found := false
-	for _, p := range ts.Params() {
-		found = found || p.OfTool.Name == "get_saved_loadouts"
+	for _, p := range ts.Defs() {
+		found = found || p.Name == "get_saved_loadouts"
 	}
 	if !found {
 		t.Fatal("get_saved_loadouts not in the tool list")
