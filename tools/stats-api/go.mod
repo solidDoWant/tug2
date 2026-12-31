@@ -4,7 +4,7 @@ go 1.27.4
 
 require (
 	github.com/danielgtaylor/huma/v2 v2.41.0
-	github.com/jackc/pgx/v5 v5.13.0
+	github.com/jackc/pgx/v5 v5.14.1
 	github.com/prometheus/client_golang v1.25.0
 )
 
