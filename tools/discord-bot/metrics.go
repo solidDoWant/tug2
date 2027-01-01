@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"time"
@@ -29,6 +30,9 @@ type Metrics struct {
 	modelRequests        *prometheus.CounterVec
 	modelRequestDuration *prometheus.HistogramVec
 	modelTokens          *prometheus.CounterVec
+	modelCostUSD         *prometheus.CounterVec
+
+	pricing pricingLookup
 
 	toolCalls        *prometheus.CounterVec
 	toolCallDuration *prometheus.HistogramVec
@@ -93,7 +97,11 @@ func NewMetrics(cfg *Config) *Metrics {
 		}, []string{"model"}),
 		modelTokens: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "discordbot_model_tokens_total",
-			Help: "Tokens billed by the LLM API by model and type: input (uncached), cache_read, cache_write, output (thinking included). Multiply by the model's prices for spend.",
+			Help: "Tokens billed by the LLM API by model and type: input (uncached), cache_read, cache_write, output (thinking included).",
+		}, []string{"model", "type"}),
+		modelCostUSD: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "discordbot_model_cost_usd_total",
+			Help: "Estimated LLM API cost in USD at list prices, derived from token counts and the pricing catalog (MODEL_PRICING_URL), by model and token type.",
 		}, []string{"model", "type"}),
 		toolCalls: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "discordbot_tool_calls_total",
@@ -118,7 +126,7 @@ func NewMetrics(cfg *Config) *Metrics {
 		}, []string{"event"}),
 	}
 	reg.MustRegister(m.questions, m.questionLimits, m.questionDuration, m.questionsActive, m.questionTokens,
-		m.modelRequests, m.modelRequestDuration, m.modelTokens,
+		m.modelRequests, m.modelRequestDuration, m.modelTokens, m.modelCostUSD,
 		m.toolCalls, m.toolCallDuration, m.issues, m.discordConnected, m.discordEvents)
 
 	// Constant series describing the configuration, so the dashboard can show
@@ -136,8 +144,16 @@ func NewMetrics(cfg *Config) *Metrics {
 	}
 	for _, t := range []string{"input", "cache_read", "cache_write", "output"} {
 		m.modelTokens.WithLabelValues(cfg.Model, t)
+		m.modelCostUSD.WithLabelValues(cfg.Model, t)
 	}
 	return m
+}
+
+// SetPricing attaches a pricing catalog used to derive discordbot_model_cost_usd_total.
+func (m *Metrics) SetPricing(lookup pricingLookup) {
+	if m != nil {
+		m.pricing = lookup
+	}
 }
 
 // Handler serves /metrics.
@@ -189,6 +205,26 @@ func (m *Metrics) ModelRequest(model string, d time.Duration, usage *llmUsage, e
 		m.modelTokens.WithLabelValues(model, "cache_read").Add(float64(usage.CacheReadTokens))
 		m.modelTokens.WithLabelValues(model, "cache_write").Add(float64(usage.CacheWriteTokens))
 		m.modelTokens.WithLabelValues(model, "output").Add(float64(usage.OutputTokens))
+
+		if m.pricing != nil {
+			if rates, ok := m.pricing.Lookup(model); ok {
+				for _, entry := range []struct {
+					kind   string
+					tokens int64
+				}{
+					{"input", usage.InputTokens},
+					{"cache_read", usage.CacheReadTokens},
+					{"cache_write", usage.CacheWriteTokens},
+					{"output", usage.OutputTokens},
+				} {
+					if cost := tokenCostUSD(entry.kind, entry.tokens, rates); cost > 0 {
+						m.modelCostUSD.WithLabelValues(model, entry.kind).Add(cost)
+					}
+				}
+			} else {
+				slog.Debug("no pricing rate for model", "model", model)
+			}
+		}
 	}
 }
 

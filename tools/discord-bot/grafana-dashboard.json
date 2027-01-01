@@ -17,7 +17,7 @@
   "annotations": {
     "list": []
   },
-  "description": "Operator dashboard for the discord-bot service: Claude API spend and tokens, prompt cache hit rate, question outcomes and limits, tool calls, issue filing, and Discord connection health. Spend is estimated from token counts and the price variables (USD per million tokens); the defaults are Claude Haiku 5.5's.",
+  "description": "Operator dashboard for the discord-bot service: LLM API estimated spend and tokens, prompt cache hit rate, question outcomes and limits, tool calls, issue filing, and Discord connection health. Spend is estimated by the bot from token counts and the models.dev pricing catalog (discordbot_model_cost_usd_total).",
   "editable": true,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 1,
@@ -40,7 +40,7 @@
     {
       "type": "stat",
       "title": "Spend (range)",
-      "description": "Estimated Claude API spend over the selected time range, from token counts and the price variables at the top of the dashboard (USD per million tokens).",
+      "description": "Estimated LLM API spend over the selected time range, derived by the bot from token counts and the pricing catalog (MODEL_PRICING_URL), in US dollars (not a bill).",
       "id": 2,
       "datasource": {
         "type": "prometheus",
@@ -92,7 +92,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "(sum(increase(discordbot_model_tokens_total{job=~\"$job\", instance=~\"$instance\", type=\"input\"}[$__range])) * $price_input + sum(increase(discordbot_model_tokens_total{job=~\"$job\", instance=~\"$instance\", type=\"cache_read\"}[$__range])) * $price_cache_read + sum(increase(discordbot_model_tokens_total{job=~\"$job\", instance=~\"$instance\", type=\"cache_write\"}[$__range])) * $price_cache_write + sum(increase(discordbot_model_tokens_total{job=~\"$job\", instance=~\"$instance\", type=\"output\"}[$__range])) * $price_output) / 1e6",
+          "expr": "sum(increase(discordbot_model_cost_usd_total{job=~\"$job\", instance=~\"$instance\"}[$__range]))",
           "legendFormat": "__auto",
           "refId": "A",
           "range": true
@@ -164,7 +164,7 @@
     {
       "type": "stat",
       "title": "Cost per question",
-      "description": "Average estimated spend per question that reached the model, over the selected range.",
+      "description": "Estimated LLM API spend divided by questions answered over the selected time range, derived from discordbot_model_cost_usd_total.",
       "id": 4,
       "datasource": {
         "type": "prometheus",
@@ -216,7 +216,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "(sum(increase(discordbot_model_tokens_total{job=~\"$job\", instance=~\"$instance\", type=\"input\"}[$__range])) * $price_input + sum(increase(discordbot_model_tokens_total{job=~\"$job\", instance=~\"$instance\", type=\"cache_read\"}[$__range])) * $price_cache_read + sum(increase(discordbot_model_tokens_total{job=~\"$job\", instance=~\"$instance\", type=\"cache_write\"}[$__range])) * $price_cache_write + sum(increase(discordbot_model_tokens_total{job=~\"$job\", instance=~\"$instance\", type=\"output\"}[$__range])) * $price_output) / 1e6 / sum(increase(discordbot_questions_total{job=~\"$job\", instance=~\"$instance\", outcome=~\"answered|limited|refused|error|silent\"}[$__range]))",
+          "expr": "sum(increase(discordbot_model_cost_usd_total{job=~\"$job\", instance=~\"$instance\"}[$__range])) / sum(increase(discordbot_questions_total{job=~\"$job\", instance=~\"$instance\", outcome=~\"answered|limited|refused|error|silent\"}[$__range]))",
           "legendFormat": "__auto",
           "refId": "A",
           "range": true
@@ -541,7 +541,7 @@
     {
       "type": "timeseries",
       "title": "Tokens per second by type",
-      "description": "Raw token throughput by billing type.",
+      "description": "Estimated LLM API spend per hour broken down by token type, from discordbot_model_cost_usd_total.",
       "id": 10,
       "datasource": {
         "type": "prometheus",
@@ -1015,7 +1015,7 @@
     },
     {
       "type": "row",
-      "title": "Claude API",
+      "title": "LLM API",
       "collapsed": false,
       "id": 18,
       "panels": [],
@@ -1029,7 +1029,7 @@
     {
       "type": "timeseries",
       "title": "Requests by result",
-      "description": "Claude API requests per minute: ok, rate_limited (429), overloaded (529), server_error, client_error, network.",
+      "description": "LLM API requests per minute: ok, rate_limited (429), overloaded (529), server_error, client_error, network.",
       "id": 19,
       "datasource": {
         "type": "prometheus",
@@ -1089,7 +1089,7 @@
     {
       "type": "timeseries",
       "title": "Request latency",
-      "description": "Claude API request latency percentiles (one request per tool round).",
+      "description": "LLM API request latency percentiles (one request per tool round).",
       "id": 20,
       "datasource": {
         "type": "prometheus",
@@ -2120,90 +2120,6 @@
         "skipUrlSync": false,
         "sort": 1,
         "type": "query"
-      },
-      {
-        "current": {
-          "selected": false,
-          "text": "0.10",
-          "value": "0.10"
-        },
-        "description": "USD per million uncached input tokens. Default: Claude Haiku 5.5.",
-        "hide": 0,
-        "label": "$/MTok input",
-        "name": "price_input",
-        "options": [
-          {
-            "selected": true,
-            "text": "0.10",
-            "value": "0.10"
-          }
-        ],
-        "query": "0.10",
-        "skipUrlSync": false,
-        "type": "textbox"
-      },
-      {
-        "current": {
-          "selected": false,
-          "text": "0.01",
-          "value": "0.01"
-        },
-        "description": "USD per million tokens read from the prompt cache (0.1x input on Haiku 5.5).",
-        "hide": 0,
-        "label": "$/MTok cache read",
-        "name": "price_cache_read",
-        "options": [
-          {
-            "selected": true,
-            "text": "0.01",
-            "value": "0.01"
-          }
-        ],
-        "query": "0.01",
-        "skipUrlSync": false,
-        "type": "textbox"
-      },
-      {
-        "current": {
-          "selected": false,
-          "text": "0.125",
-          "value": "0.125"
-        },
-        "description": "USD per million tokens written to the 5-minute prompt cache (1.25x input).",
-        "hide": 0,
-        "label": "$/MTok cache write",
-        "name": "price_cache_write",
-        "options": [
-          {
-            "selected": true,
-            "text": "0.125",
-            "value": "0.125"
-          }
-        ],
-        "query": "0.125",
-        "skipUrlSync": false,
-        "type": "textbox"
-      },
-      {
-        "current": {
-          "selected": false,
-          "text": "0.50",
-          "value": "0.50"
-        },
-        "description": "USD per million output tokens, thinking included. Default: Claude Haiku 5.5.",
-        "hide": 0,
-        "label": "$/MTok output",
-        "name": "price_output",
-        "options": [
-          {
-            "selected": true,
-            "text": "0.50",
-            "value": "0.50"
-          }
-        ],
-        "query": "0.50",
-        "skipUrlSync": false,
-        "type": "textbox"
       }
     ]
   },
