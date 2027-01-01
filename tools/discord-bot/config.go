@@ -148,7 +148,11 @@ type Config struct {
 	HealthAddr string
 	// MetricsAddr serves Prometheus /metrics, kept off the health listener.
 	MetricsAddr string
-	A2STimeout  time.Duration
+	// ModelPricingURL is a models.dev-compatible JSON catalog used to derive
+	// discordbot_model_cost_usd_total. Empty disables cost estimation.
+	ModelPricingURL     string
+	ModelPricingRefresh time.Duration
+	A2STimeout          time.Duration
 }
 
 func getEnv(key, fallback string) string {
@@ -207,10 +211,11 @@ func ParseConfig() (*Config, error) {
 		BugLabel:      getEnv("GITHUB_BUG_LABEL", "bug"),
 		FeatureLabel:  getEnv("GITHUB_FEATURE_LABEL", "enhancement"),
 		HealthAddr:    getEnv("HEALTH_ADDR", ":8080"),
-		StatsDBURL:    getEnv("STATS_DB_URL", ""),
-		LoadoutDBURL:  getEnv("LOADOUT_DB_URL", ""),
-		MetricsAddr:   getEnv("METRICS_ADDR", ":9090"),
-		Servers:       map[string]GameServer{},
+		StatsDBURL:      getEnv("STATS_DB_URL", ""),
+		LoadoutDBURL:    getEnv("LOADOUT_DB_URL", ""),
+		MetricsAddr:     getEnv("METRICS_ADDR", ":9090"),
+		ModelPricingURL: getEnv("MODEL_PRICING_URL", defaultModelPricingURL),
+		Servers:         map[string]GameServer{},
 	}
 
 	if c.DiscordToken == "" {
@@ -267,6 +272,25 @@ func ParseConfig() (*Config, error) {
 	timeoutMS, err := getEnvInt("A2S_TIMEOUT_MS", 3000)
 	errs = append(errs, err)
 	c.A2STimeout = time.Duration(timeoutMS) * time.Millisecond
+
+	if strings.EqualFold(c.ModelPricingURL, "none") || strings.EqualFold(c.ModelPricingURL, "off") {
+		c.ModelPricingURL = ""
+	}
+	if c.ModelPricingURL != "" {
+		u, err := url.Parse(c.ModelPricingURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			errs = append(errs, fmt.Errorf("MODEL_PRICING_URL must be an http or https URL with a host, got %q", c.ModelPricingURL))
+		}
+	}
+	c.ModelPricingRefresh = defaultModelPricingRefresh
+	if rawRefresh := getEnv("MODEL_PRICING_REFRESH", ""); rawRefresh != "" {
+		d, err := time.ParseDuration(rawRefresh)
+		if err != nil || d < minModelPricingRefresh {
+			errs = append(errs, fmt.Errorf("MODEL_PRICING_REFRESH must be a duration of at least %s, got %q", minModelPricingRefresh, rawRefresh))
+		} else {
+			c.ModelPricingRefresh = d
+		}
+	}
 
 	errs = append(errs, c.parseLLMAuth())
 	errs = append(errs, c.parseGitHub())

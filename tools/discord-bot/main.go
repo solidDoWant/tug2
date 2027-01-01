@@ -40,6 +40,11 @@ func run(ctx context.Context) error {
 	}
 
 	metrics := NewMetrics(cfg)
+	if cfg.ModelPricingURL != "" {
+		catalog := newPricingCatalog(cfg.ModelPricingURL, cfg.ModelPricingRefresh, nil, slog.Default())
+		catalog.Start(ctx)
+		metrics.SetPricing(catalog)
+	}
 
 	var issues *IssueTracker
 	if cfg.IssuesEnabled {

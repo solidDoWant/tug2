@@ -821,6 +821,8 @@ liveness probe at `/livez` and readiness at `/readyz` on `HEALTH_ADDR`.
 | `A2S_TIMEOUT_MS`                | `3000`             | Timeout for server queries.                                                                                         |
 | `HEALTH_ADDR`                   | `:8080`            | Serves `/livez` (process up) and `/readyz` (connected to Discord).                                                  |
 | `METRICS_ADDR`                  | `:9090`            | Serves Prometheus `/metrics`; see [Metrics and dashboard](#metrics-and-dashboard).                                  |
+| `MODEL_PRICING_URL`             | `https://models.dev/api.json` | models.dev-compatible JSON pricing catalog used to derive `discordbot_model_cost_usd_total`. Set to `off` or `none` to disable. |
+| `MODEL_PRICING_REFRESH`         | `24h`              | How often to refresh `MODEL_PRICING_URL` (minimum `5m`).                                                            |
 
 `SERVERS` example, with a separate stats-api instance per server:
 
@@ -1002,23 +1004,25 @@ per-user detail is in the logs.
 | `discordbot_model_tokens_total`                | counter   | `model`, `type`    | Billed tokens: `input` (uncached), `cache_read`, `cache_write`, `output` (thinking included).            |
 | `discordbot_tool_calls_total`                  | counter   | `tool`, `result`   | `ok`, `error`, `skipped` (not run because of a limit).                                                  |
 | `discordbot_tool_call_duration_seconds`        | histogram | `tool`             |                                                                                                         |
+| `discordbot_model_cost_usd_total`              | counter   | `model`, `type`    | Estimated LLM API spend in USD at list prices, derived from `MODEL_PRICING_URL`.                       |
 | `discordbot_issues_total`                      | counter   | `kind`, `action`   | `kind` is `bug`, `feature` or `comment`; `action` is `drafted`, `filed` (posted, for comments), `cancelled`, `superseded`, `failed`, `rate_limited`. |
 | `discordbot_discord_connected`                 | gauge     |                    | 1 while the gateway connection is up.                                                                   |
 | `discordbot_discord_connection_events_total`   | counter   | `event`            | `connect`, `disconnect`, `resume`.                                                                      |
-| `discordbot_info`                              | gauge     | `model`, `effort`, `tokens_per_question`, `issues_enabled` | Always 1; the running configuration.                       |
+| `discordbot_info`                              | gauge     | `provider`, `model`, `effort`, `tokens_per_question`, `issues_enabled`, `auth` | Always 1; the running configuration. |
 | `go_*` / `process_*`                           | various   |                    | Go runtime and process collectors.                                                                      |
 
 [`grafana-dashboard.json`](grafana-dashboard.json) is a Grafana dashboard for
-these: spend, cost per question, cache hit rate, question outcomes and limits,
-time to answer, Claude API results and latency, tool calls and errors, issue
-filing, Discord connection, and runtime. Import it and pick the Prometheus
-data source.
+these: estimated spend, cost per question, cache hit rate, question outcomes
+and limits, time to answer, LLM API results and latency, tool calls and errors,
+issue filing, Discord connection, and runtime. Import it and pick the
+Prometheus data source.
 
-Spend is estimated from the token counters and four price variables at the
-top of the dashboard (USD per million tokens for input, cache reads, cache
-writes and output). They default to Claude Haiku 5.5's prices; change them if
-you change `LLM_MODEL`. Token counts come from the API's own usage figures,
-so the estimate tracks the bill closely, but the Anthropic Console is the
+Spend is estimated directly by the bot (`discordbot_model_cost_usd_total`) from
+API token counts and the pricing catalog configured in `MODEL_PRICING_URL`
+(default `https://models.dev/api.json`, refreshed every `MODEL_PRICING_REFRESH`
+using ETag caching), so switching models needs no manual price edits in
+Grafana. Token counts come from the API's own usage figures, so the estimate
+tracks list prices closely, though your provider's billing console remains the
 source of truth.
 
 Useful alert signals: `discordbot_discord_connected == 0` for a few minutes;
