@@ -20,7 +20,7 @@ ARG SOURCEMOD_DIGEST=10e91e2baf0417eb8ee1d2a378f2fc7e4375741fb823773f89f80ce85b2
 
 # Third-party plugin sources fetched from GitHub by commit.
 # renovate: datasource=git-refs depName=NullifidianSF/insurgency_public branch=main
-ARG INSURGENCY_PUBLIC_COMMIT=b7c334350eb3cb8505c79b0a81b8738efb03b29f
+ARG INSURGENCY_PUBLIC_COMMIT=38662f68e7bdd1cd4694aa59f885602a71ac677c
 # renovate: datasource=git-refs depName=thecannons/Insurgency-dy-sourcemod branch=master
 ARG INSURGENCY_DY_SOURCEMOD_COMMIT=594f5d321010da16cc0ad78478921af4d80cfa80
 
